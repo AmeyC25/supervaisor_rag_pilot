@@ -1,0 +1,99 @@
+{
+  "categories": {
+    "product": {
+      "name": "product",
+      "description": "Product-related queries, comparisons, and information requests",
+      "keywords": ["product", "item", "buy", "purchase", "price", "cost", "quality", "features", "specs", "compare", "vs", "versus"],
+      "subcategories": {
+        "footwear": {
+          "name": "footwear", 
+          "keywords": ["shoe", "shoes", "sneaker", "sneakers", "footwear", "boot", "boots"],
+          "use_cases": ["running", "training", "basketball", "lifestyle", "casual", "trail", "gym", "sport", "athletic"],
+          "attributes": ["size", "fit", "comfort", "cushioning", "support", "traction", "durability"]
+        },
+        "haircare": {
+          "name": "haircare",
+          "keywords": ["shampoo", "conditioner", "hair", "scalp", "dandruff", "treatment"],
+          "use_cases": ["dry_hair", "oily_hair", "damaged_hair", "color_treated", "sensitive_scalp"],
+          "attributes": ["ingredients", "hair_type", "scalp_condition", "sulfate_free"]
+        }
+      }
+    },
+    "general": {
+      "name": "general",
+      "description": "General conversation, greetings, and non-specific queries",
+      "keywords": ["hello", "hi", "help", "thanks", "thank you", "how are you", "what can you do"]
+    }
+  },
+  
+  "entity_detection": {
+    "brand_patterns": [
+      "\\b([A-Z][a-z]+(?:\\s+[A-Z][a-z]+)*)\\b",
+      "\\b(nike|adidas|puma|reebok|asics|new balance|brooks|saucony)\\b"
+    ],
+    "model_patterns": [
+      "\\b([a-z]+\\s+\\d+)\\b",
+      "\\b(pegasus|metcon|structure|air force|dunk|trail|giannis|immortality)\\b"
+    ],
+    "price_patterns": [
+      "\\$\\d+(?:\\.\\d{2})?",
+      "\\bunder\\s*\\$?\\d+\\b",
+      "\\bcheap\\b|\\baffordable\\b|\\bbudget\\b",
+      "\\bexpensive\\b|\\bpremium\\b"
+    ],
+    "size_patterns": [
+      "\\bsize\\s+(\\d+(?:\\.5)?)\\b",
+      "\\bUS\\s+(\\d+(?:\\.5)?)\\b",
+      "\\b(\\d+(?:\\.5)?)\\s*(?:US|uk|eu)\\b"
+    ]
+  },
+  
+  "response_templates": {
+    "system_prompts": {
+      "base": "You are a knowledgeable product expert and customer service representative.",
+      "footwear": "You specialize in footwear and athletic shoes. You understand sizing, fit, performance characteristics, and can make personalized recommendations based on customer needs.",
+      "haircare": "You specialize in hair care products and understand different hair types, scalp conditions, and ingredient benefits. You can recommend products based on specific hair needs.",
+      "general": "You are helpful with various questions and can provide general guidance."
+    },
+    "guidance": {
+      "with_docs": "Use the provided information to give helpful, accurate answers. Be conversational and professional. Include practical advice when appropriate.",
+      "without_docs": "Provide helpful general guidance based on your knowledge. Be conversational and supportive. Suggest practical next steps when appropriate."
+    }
+  },
+  
+  "tool_mapping": {
+    "price_keywords": ["price", "cost", "how much", "expensive", "cheap", "budget"],
+    "inventory_keywords": ["inventory", "available", "in stock", "out of stock", "sizes"],
+    "comparison_keywords": ["compare", "vs", "versus", "difference", "better"],
+    "size_keywords": ["size", "fit", "recommend size", "what size", "sizing"]
+  },
+  
+  "preferences": {
+    "price_sensitivity": {
+      "budget_conscious": ["cheap", "affordable", "budget", "under", "less expensive"],
+      "premium_focused": ["premium", "expensive", "high-end", "luxury", "best quality"]
+    },
+    "brand_indicators": {
+      "explicit": ["nike", "adidas", "puma", "reebok", "asics"],
+      "implicit_patterns": ["\\b([A-Z][a-z]+)\\s+(?:shoes?|brand|products?)\\b"]
+    }
+  },
+  
+  "thresholds": {
+    "cache_similarity": 0.85,
+    "entity_confidence": 0.7,
+    "category_confidence": 0.6,
+    "continuation_threshold": 0.7,
+    "topic_switch_threshold": 0.8
+  },
+  
+  "sizing_adjustments": {
+    "default": 0.0,
+    "brand_specific": {
+      "nike": 0.0,
+      "adidas": 0.5,
+      "puma": 0.0,
+      "reebok": 0.0
+    }
+  }
+}

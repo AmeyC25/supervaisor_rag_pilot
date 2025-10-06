@@ -1,0 +1,155 @@
+[
+    {
+        "sku": "NIKE_PEGASUS_41",
+        "name": "Nike Pegasus 41",
+        "price": 199,
+        "use_cases": ["running", "everyday"],
+        "brand": "Nike",
+        "benefits": ["versatile daily trainer", "balanced cushioning", "durable outsole"],
+        "priority_tag": ["cushioning", "style"],
+        "warranty": "30-day returns",
+        "rating": 4.5,
+        "stock_status": "in-stock",
+        "offers": [
+            "S$10 off with code PEG10"
+        ],
+        "inventory": {
+            "US 5": false,
+            "US 6": true,
+            "US 7": true,
+            "US 8": true,
+            "US 9": false,
+            "US 10": false
+        }
+    },
+    {
+        "sku": "NIKE_STRUCTURE_25",
+        "name": "Nike Structure 25",
+        "price": 219,
+        "use_cases": ["running", "stability"],
+        "brand": "Nike",
+        "benefits": ["stable ride for mild overpronation", "supportive upper", "reliable traction"],
+        "priority_tag": ["stability", "cushioning"],
+        "warranty": "30-day returns",
+        "rating": 4.7,
+        "stock_status": "in-stock",
+        "offers": [],
+        "inventory": {
+            "US 5": true,
+            "US 6": true,
+            "US 7": true,
+            "US 8": true,
+            "US 9": true,
+            "US 10": true
+        }
+    },
+    {
+        "sku": "NIKE_METCON_9",
+        "name": "Nike Metcon 9",
+        "price": 199,
+        "use_cases": ["training", "gym"],
+        "brand": "Nike",
+        "benefits": ["flat stable base", "great for HIIT & lifts", "durable outsole"],
+        "priority_tag": ["stability"],
+        "warranty": "30-day returns",
+        "rating": 4.8,
+        "stock_status": "in-stock",
+        "offers": [
+            "Bundle with socks at S$12"
+        ],
+        "inventory": {
+            "US 5": true,
+            "US 6": false,
+            "US 7": true,
+            "US 8": true,
+            "US 9": true,
+            "US 10": false
+        }
+    },
+    {
+        "sku": "NIKE_AIR_FORCE_1",
+        "name": "Nike Air Force 1 '07",
+        "price": 169,
+        "use_cases": ["lifestyle", "casual"],
+        "brand": "Nike",
+        "benefits": ["iconic style", "all-day comfort", "easy to pair"],
+        "priority_tag": ["style", "cushioning"],
+        "warranty": "30-day returns",
+        "rating": 4.6,
+        "stock_status": "low-stock",
+        "offers": [
+            "Popular — limited sizes"
+        ],
+        "inventory": {
+            "US 5": true,
+            "US 6": true,
+            "US 7": true,
+            "US 8": true,
+            "US 9": true,
+            "US 10": true
+        }
+    },
+    {
+        "sku": "NIKE_DUNK_LOW",
+        "name": "Nike Dunk Low",
+        "price": 159,
+        "use_cases": ["lifestyle", "casual"],
+        "brand": "Nike",
+        "benefits": ["classic look", "comfortable padding", "everyday wear"],
+        "priority_tag": ["style", "cushioning"],
+        "warranty": "30-day returns",
+        "rating": 4.2,
+        "stock_status": "in-stock",
+        "offers": [],
+        "inventory": {
+            "US 5": true,
+            "US 6": true,
+            "US 7": true,
+            "US 8": true,
+            "US 9": true,
+            "US 10": true
+        }
+    },
+    {
+        "sku": "NIKE_PEG_TRAIL_5",
+        "name": "Nike Pegasus Trail 5",
+        "price": 209,
+        "use_cases": ["trail", "running"],
+        "brand": "Nike",
+        "benefits": ["grippy outsole", "rock protection", "road-to-trail versatility"],
+        "priority_tag": ["cushioning", "stability"],
+        "warranty": "30-day returns",
+        "rating": 4.3,
+        "stock_status": "in-stock",
+        "offers": [],
+        "inventory": {
+            "US 5": true,
+            "US 6": true,
+            "US 7": false,
+            "US 8": true,
+            "US 9": true,
+            "US 10": true
+        }
+    },
+    {
+        "sku": "NIKE_GIANNIS_IMMORTALITY_3",
+        "name": "Nike Giannis Immortality 3",
+        "price": 129,
+        "use_cases": ["basketball"],
+        "brand": "Nike",
+        "benefits": ["responsive court feel", "supportive fit", "lightweight"],
+        "priority_tag": ["style"],
+        "warranty": "30-day returns",
+        "rating": 4.1,
+        "stock_status": "out-of-stock",
+        "offers": [],
+        "inventory": {
+            "US 5": true,
+            "US 6": true,
+            "US 7": true,
+            "US 8": true,
+            "US 9": true,
+            "US 10": true
+        }
+    }
+]
