@@ -1,0 +1,3 @@
+.env
+venv/
+rag_pipeline/__pycache__
