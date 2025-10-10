@@ -1,3 +1,4 @@
-numpy>=1.26
-ollama>=0.1.34
-openai>=1.40.0
+openai
+python-dotenv
+numpy
+streamlit

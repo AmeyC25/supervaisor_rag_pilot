@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
 import numpy as np
 
 from .config import MODEL_EMBED
 from .knowledge import load_product_docs_from_json
-from .providers import ollama
+from .providers import openai_client
 from .utils import cosine
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -25,7 +26,6 @@ class SemanticContextManager:
 
         self.category_keywords: Dict[str, set] = {}
         self.category_exemplars = self._build_category_exemplars()
-
         self.continuation_exemplars = [
             "what about others?",
             "tell me more",
@@ -74,24 +74,7 @@ class SemanticContextManager:
 
     def _build_category_exemplars(self) -> Dict[str, List[str]]:
         base_examples = {
-            "shoe": [
-                "Tell me about Nike running shoes",
-                "What's the heel drop on these sneakers?",
-                "How do Adidas shoes fit?",
-                "Compare running shoe cushioning",
-                "Which shoes are best for marathon training?",
-                "Show me the outsole design",
-                "What's the stack height of these runners?",
-            ],
-            "shampoo": [
-                "What shampoo is good for dry hair?",
-                "Tell me about sulfate-free hair products",
-                "Which conditioner works for color-treated hair?",
-                "Help me find dandruff shampoo",
-                "What's the best scalp treatment?",
-                "Show me gentle hair care products",
-                "Which Head & Shoulders product should I use?",
-            ],
+            
             "general": [
                 "Hello how are you?",
                 "Thank you for your help",
@@ -104,8 +87,7 @@ class SemanticContextManager:
         }
 
         self.category_keywords = {
-            "shoe": {"shoe", "sneaker", "running", "pegasus", "boston", "nike", "adidas", "trainer"},
-            "shampoo": {"hair", "shampoo", "conditioner", "scalp", "dandruff", "sulfate", "head", "supreme"},
+    
             "general": set(),
         }
 
@@ -117,38 +99,87 @@ class SemanticContextManager:
         def tokenize(text: str) -> List[str]:
             return [tok for tok in re.findall(r"[a-zA-Z]+", (text or "").lower()) if tok]
 
+        def add_example(examples: set, text: str, max_examples: int = 25) -> None:
+            if len(examples) < max_examples and text:
+                examples.add(text.strip())
+
         for doc in product_docs:
             cat = (doc.category or "general").strip().lower() or "general"
-
             examples = dynamic_examples.setdefault(cat, set())
             keywords = self.category_keywords.setdefault(cat, set())
 
-            friendly_subcat = doc.subcategory.replace("_", " ").strip() if doc.subcategory else ""
-            if friendly_subcat and len(examples) < 12:
-                examples.add(f"I'm looking for a {friendly_subcat}")
-                examples.add(f"Recommend a {friendly_subcat} for me")
-            if len(examples) < 12:
-                examples.add(f"Tell me about {doc.title}")
-            if doc.tags and len(examples) < 12:
-                examples.add(f"Do you have something for {doc.tags[0]}?")
+            friendly_cat = cat.replace("_", " ")
+            title = doc.title.strip() if doc.title else ""
+            brand = (doc.brand or "").strip()
+            price = getattr(doc, "price", 0.0)
+            rating = getattr(doc, "rating", 0.0)
+            metadata = doc.metadata or {}
+            product_type = (metadata.get("product_type") or "").replace("_", " ").strip()
+            tags = doc.tags or []
+            features = metadata.get("features", [])
+            benefits = metadata.get("benefits", [])
+            sizes = metadata.get("sizes_available", [])
+            store_location = ""
+            if metadata:
+                store_location = metadata.get("store_location") or metadata.get("store_floor") or ""
 
-            for part in [doc.title, doc.subcategory, doc.brand, doc.model]:
-                for token in tokenize(part):
+            add_example(examples, f"Tell me about {title}.")
+            add_example(examples, f"Do you carry {brand} products in {cat}?")
+            if product_type:
+                add_example(examples, f"I'm interested in {product_type} options.")
+                add_example(examples, f"Compare {title} with other {product_type} items.")
+            else:
+                add_example(examples, f"Compare {title} with other {cat} items.")
+
+            if price:
+                price_str = f"{price:.0f}" if price >= 100 else f"{price:.2f}"
+                add_example(examples, f"What is the price of {title}? It was around ${price_str}, right?")
+
+            add_example(examples, f"Which {product_type or cat} from {brand} is best for daily use?")
+
+            if features:
+                top_features = ", ".join(features[:2])
+                add_example(examples, f"What are the key features of {title}? I heard about {top_features}.")
+
+            if benefits:
+                add_example(examples, f"Explain the benefits of {title}, especially {benefits[0]}.")
+
+            if sizes:
+                add_example(examples, f"What sizes does {title} come in? I need {sizes[0]}.")
+
+            if rating:
+                rating_str = f"{rating:.1f}".rstrip("0").rstrip(".")
+                add_example(examples, f"Is {title} rated well? What's the customer rating (~{rating_str}/5)?")
+
+            if tags:
+                add_example(examples, f"Do you have something for {tags[0]} in {product_type or cat}?")
+
+            if store_location:
+                add_example(examples, f"Where in the store can I find {title}? I think it's near {store_location}.")
+
+            add_example(examples, f"I need a recommendation for {product_type or cat} that fits {brand if brand else 'a trusted brand'}.")
+
+            for part in [doc.title, product_type, doc.brand, doc.model, friendly_cat]:
+                for token in tokenize(part or ""):
                     keywords.add(token)
-            for tag in doc.tags:
+            for tag in doc.tags or []:
                 for token in tokenize(tag):
                     keywords.add(token)
-            for feature in doc.metadata.get("features", []):
+            for feature in metadata.get("features", []):
                 for token in tokenize(feature):
                     keywords.add(token)
-            for benefit in doc.metadata.get("benefits", []):
+            for benefit in metadata.get("benefits", []):
                 for token in tokenize(benefit):
                     keywords.add(token)
             for token in tokenize(doc.content):
                 if token in {"serum", "mask", "cream", "cleanser", "moisturizer"}:
                     keywords.add(token)
 
-        return {cat: list(examples) for cat, examples in dynamic_examples.items()}
+            if store_location:
+                for token in tokenize(store_location):
+                    keywords.add(token)
+
+        return {cat: sorted(examples) for cat, examples in dynamic_examples.items()}
 
     def _initialize_embeddings(self):
         print("🧠 Initializing semantic context manager...")
@@ -189,13 +220,8 @@ class SemanticContextManager:
         if text in self.embedding_cache:
             return self.embedding_cache[text]
         try:
-            result = ollama.embeddings(
-                model=self.embed_model,
-                prompt=text,
-                keep_alive="30m",
-                options={"num_gpu_layers": 9999},
-            )
-            embedding = np.array(result["embedding"], dtype=np.float32)
+            result = openai_client.embeddings.create(input=[text], model=self.embed_model)
+            embedding = np.array(result.data[0].embedding, dtype=np.float32)
             self.embedding_cache[text] = embedding
             return embedding
         except Exception as exc:  # pragma: no cover - defensive logging
@@ -210,6 +236,30 @@ class SemanticContextManager:
     ) -> Tuple[str, float]:
         if not self.category_embeddings:
             return self._classify_category_fallback(text), 0.5
+
+        # EXPLICIT KEYWORD OVERRIDES for common misclassifications
+        text_lower = text.lower()
+        
+        # Makeup products (often confused with skincare)
+        makeup_keywords = ['lipstick', 'blush', 'mascara', 'eyeliner', 'eyeshadow', 
+                          'foundation', 'concealer', 'powder', 'bronzer', 'highlighter',
+                          'lip gloss', 'lip liner', 'eye makeup', 'face makeup']
+        if any(keyword in text_lower for keyword in makeup_keywords):
+            if 'makeup' in self.category_embeddings:
+                return 'makeup', 0.95
+        
+        # Haircare products (should not be confused with other categories)
+        haircare_keywords = ['shampoo', 'conditioner', 'hair mask', 'hair oil', 
+                            'hair spray', 'hair serum', 'hair treatment']
+        if any(keyword in text_lower for keyword in haircare_keywords):
+            if 'haircare' in self.category_embeddings:
+                return 'haircare', 0.95
+        
+        # Fragrance products
+        fragrance_keywords = ['perfume', 'cologne', 'fragrance', 'scent', 'eau de']
+        if any(keyword in text_lower for keyword in fragrance_keywords):
+            if 'fragrance' in self.category_embeddings:
+                return 'fragrance', 0.95
 
         text_emb = self._get_embedding(text)
         if text_emb is None:
@@ -244,7 +294,11 @@ class SemanticContextManager:
         topic_switch_sim = 0.0
         if self.topic_switch_embeddings is not None:
             topic_switch_sim = cosine(text_emb, self.topic_switch_embeddings)
-        return max(0.0, continuation_sim - topic_switch_sim * 0.5)
+        
+        score = max(0.0, continuation_sim - topic_switch_sim * 0.5)
+        if is_anaphoric(text):
+            score = max(score, 0.8)
+        return score
 
     def detect_topic_switch_semantic(self, text: str) -> float:
         if self.topic_switch_embeddings is None:
@@ -301,6 +355,16 @@ def classify_category_nlp(
     return category, confidence, metrics
 
 
+def is_anaphoric(text: str) -> bool:
+    """Detect if a query is anaphoric (e.g., uses pronouns like 'it', 'that')."""
+    text = text.lower().strip().replace("?", "")
+    tokens = text.split()
+    if len(tokens) > 6:
+        return False
+    pronouns = {"it", "its", "they", "their", "them", "that", "this", "those", "these"}
+    return any(p in tokens for p in pronouns)
+
+
 def is_continuation_request(text: str, use_semantic: bool = True) -> bool:
     if use_semantic:
         continuation_score = semantic_context_manager.detect_continuation_semantic(text)
@@ -349,54 +413,12 @@ def is_topic_switch(text: str) -> bool:
 
 def classify_category(text: str, memory: Optional["Memory"] = None, recent_category: Optional[str] = None) -> str:
     t = text.lower()
-    shoe_keywords = [
-        "shoe",
-        "sneaker",
-        "runner",
-        "running",
-        "pegasus",
-        "boston",
-        "nike",
-        "adidas",
-        "sizing",
-        "fit",
-        "cushioning",
-        "drop",
-        "heel",
-        "stack",
-        "outsole",
-        "midsole",
-        "training",
-        "tempo",
-        "race",
-        "marathon",
-    ]
-    hair_keywords = [
-        "shampoo",
-        "conditioner",
-        "hair",
-        "scalp",
-        "dandruff",
-        "head & shoulders",
-        "supreme",
-        "color-treated",
-        "sulfate",
-        "dry hair",
-        "oily hair",
-    ]
 
-    shoe_score = sum(1 for kw in shoe_keywords if kw in t)
-    hair_score = sum(1 for kw in hair_keywords if kw in t)
-
-    if shoe_score > hair_score:
-        return "shoe"
-    if hair_score > 0:
-        return "shampoo"
     if is_topic_switch(text):
         return "general"
     if recent_category and recent_category != "general" and is_continuation_request(text):
         return recent_category
-    if recent_category and recent_category != "general" and len(t.split()) <= 5 and shoe_score == 0 and hair_score == 0:
+    if recent_category and recent_category != "general" and len(t.split()) <= 5:
         ambiguous_patterns = [
             r"\b(it|that|this|they|those|these)\b",
             r"\b(good|bad|better|worse|best|worst)\b",
@@ -409,53 +431,540 @@ def classify_category(text: str, memory: Optional["Memory"] = None, recent_categ
     return "general"
 
 
+class IntentClassifier:
+    """Small-footprint intent classifier using heuristics with embedding fallback."""
+
+    def __init__(self, embed_model: str = MODEL_EMBED):
+        self.embed_model = embed_model
+        self.intent_exemplars: Dict[str, List[str]] = {
+            "chitchat": [
+                "hi there",
+                "hello!",
+                "thanks so much",
+                "cool, appreciate it",
+                "good morning",
+                "good evening",
+                "nice talking to you",
+                "hey, how's it going",
+                "that's awesome, thank you",
+                "lol that's funny",
+            ],
+            "RAG": [
+                "what is the price of the nike pegasus 40",
+                "compare adidas boston 12 versus nike pegasus 40",
+                "recommend a shampoo for dry hair",
+                "how does the outsole perform on wet roads",
+                "which size should I buy for a marathon shoe",
+                "check inventory for size 10",
+                "does this work for color treated hair",
+                "what's the cushioning like on the pegasus 40",
+                "list the key features of nike pegasus",
+            ],
+        }
+
+        self.greeting_prefixes: Tuple[str, ...] = (
+            "hi",
+            "hello",
+            "hey",
+            "hola",
+            "yo",
+            "good morning",
+            "good afternoon",
+            "good evening",
+        )
+        self.short_acknowledgements: Set[str] = {
+            "thanks",
+            "thank you",
+            "thank u",
+            "thx",
+            "cool",
+            "great",
+            "awesome",
+            "nice",
+            "sweet",
+            "ok",
+            "okay",
+            "ok thanks",
+            "sure",
+            "yep",
+            "yup",
+            "yep thanks",
+            "alright",
+            "sounds good",
+            "makes sense",
+            "got it",
+            "understood",
+            "appreciate it",
+            "cheers",
+        }
+        self.check_in_starters: Set[str] = {
+            "yes",
+            "no",
+            "maybe",
+            "hmm",
+            "huh",
+            "hmmm",
+            "hahaha",
+            "haha",
+            "lol",
+            "cool",
+            "thanks",
+            "ok",
+            "okay",
+            "sure",
+            "great",
+            "awesome",
+        }
+        self.question_triggers: Set[str] = {
+            "what",
+            "how",
+            "why",
+            "when",
+            "where",
+            "which",
+            "who",
+            "does",
+            "do",
+            "is",
+            "are",
+            "can",
+            "could",
+            "would",
+            "should",
+            "will",
+            "did",
+            "list",
+        }
+        self.command_triggers: Set[str] = {
+            "give",
+            "show",
+            "tell",
+            "list",
+            "describe",
+            "recommend",
+            "compare",
+            "summarize",
+            "explain",
+            "suggest",
+            "find",
+            "search",
+            "check",
+            "analyze",
+            "estimate",
+            "provide",
+            "share",
+        }
+        self.intent_embeddings: Dict[str, np.ndarray] = {}
+        self.embedding_cache: Dict[str, np.ndarray] = {}
+
+        self._initialize_embeddings()
+
+    def _initialize_embeddings(self) -> None:
+        try:
+            for intent, examples in self.intent_exemplars.items():
+                embeddings = []
+                for example in examples:
+                    emb = self._get_embedding(example)
+                    if emb is not None:
+                        embeddings.append(emb)
+                if embeddings:
+                    self.intent_embeddings[intent] = np.mean(embeddings, axis=0)
+        except Exception as exc:  # pragma: no cover - defensive
+            print(f"⚠️ Intent classifier initialization failed: {exc}")
+            self.intent_embeddings = {}
+
+    def _get_embedding(self, text: str) -> Optional[np.ndarray]:
+        key = text.strip().lower()
+        if not key:
+            return None
+        if key in self.embedding_cache:
+            return self.embedding_cache[key]
+        try:
+            result = openai_client.embeddings.create(input=[text], model=self.embed_model)
+            embedding = np.array(result.data[0].embedding, dtype=np.float32)
+            self.embedding_cache[key] = embedding
+            return embedding
+        except Exception as exc:  # pragma: no cover - defensive
+            print(f"⚠️ Intent embedding error: {exc}")
+            return None
+
+    def _heuristic_intent(self, text: str) -> Optional[str]:
+        stripped = text.strip()
+        if not stripped:
+            return "chitchat"
+
+        lowered = stripped.lower()
+        normalized = re.sub(r"[.!?\s]+$", "", lowered)
+        tokens = [tok for tok in re.findall(r"[a-zA-Z']+", lowered)]
+
+        # Strong product/action keywords - always RAG
+        # product_action_keywords = ['suggest', 'recommend', 'show', 'find', 'search', 
+        #                            'looking for', 'want', 'need', 'get me', 'give me',
+        #                            'compare', 'which', 'what', 'how']
+        # if any(keyword in lowered for keyword in product_action_keywords):
+        #     return "RAG"
+
+        if normalized in self.short_acknowledgements:
+            return "chitchat"
+
+        if tokens and tokens[0] in self.question_triggers:
+            return "RAG"
+
+        if "?" in stripped:
+            return "RAG"
+
+        if tokens and tokens[0] in self.command_triggers:
+            return "RAG"
+
+        if len(tokens) <= 3 and tokens and tokens[0] in self.check_in_starters:
+            # Very short acknowledgements or follow-ups
+            return "chitchat"
+
+        # Greeting-based detection with short remainder
+        for prefix in self.greeting_prefixes:
+            if lowered.startswith(prefix):
+                remainder = lowered[len(prefix):].strip(" ,.!?")
+                if not remainder:
+                    return "chitchat"
+                if remainder in self.short_acknowledgements:
+                    return "chitchat"
+                remainder_tokens = remainder.split()
+                if remainder_tokens and remainder_tokens[0] in self.question_triggers:
+                    return "RAG"
+                if len(remainder_tokens) <= 3 and not any(
+                    token in self.command_triggers or token in self.question_triggers for token in remainder_tokens
+                ):
+                    return "chitchat"
+                break
+
+        # Detect if the first few tokens clearly contain an information request.
+        if any(token in self.question_triggers for token in tokens[1:4]):
+            return "RAG"
+
+        return None
+
+    def predict(self, text: str) -> str:
+        heuristic = self._heuristic_intent(text)
+        if heuristic:
+            return heuristic
+
+        if not self.intent_embeddings:
+            return "RAG"
+
+        query_embedding = self._get_embedding(text)
+        if query_embedding is None:
+            return "RAG"
+
+        scores = {
+            intent: float(cosine(query_embedding, centroid))
+            for intent, centroid in self.intent_embeddings.items()
+            if centroid is not None
+        }
+        if not scores:
+            return "RAG"
+
+        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+        best_intent, best_score = ranked[0]
+
+        if best_intent == "chitchat":
+            rag_score = scores.get("RAG", -1.0)
+            if best_score < 0.25:
+                return "RAG"
+            if rag_score >= best_score - 0.05 and ("?" in text or len(text.split()) > 4):
+                return "RAG"
+
+        elif best_score < 0.15:
+            return "RAG"
+
+        return best_intent
+
+
+intent_classifier = IntentClassifier()
+
+
 def classify_intent(text: str) -> str:
-    t = text.strip().lower()
-    chitchat_patterns = ["hi", "hello", "hey", "thanks", "thank you", "ok", "okay", "cool", "great", "awesome"]
-    if len(t) <= 5 or any(t.startswith(p) for p in chitchat_patterns):
-        return "chitchat"
-    question_patterns = [
-        "what",
-        "how",
-        "why",
-        "when",
-        "where",
-        "which",
-        "compare",
-        "vs",
-        "versus",
-        "recommend",
-        "suggest",
-        "best",
-        "price",
-        "cost",
-        "size",
-        "fit",
-    ]
-    if any(pattern in t for pattern in question_patterns):
+    """Classify a user utterance as chitchat vs. knowledge-seeking (RAG)."""
+    try:
+        return intent_classifier.predict(text)
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"⚠️ Intent classification fallback due to error: {exc}")
         return "RAG"
-    return "RAG"
+
+
+@dataclass
+class EntityEntry:
+    doc_id: str
+    name: str
+    brand: str
+    category: str
+    product_type: str
+    model: str
+    tags: List[str]
+    metadata: Dict[str, Any]
+    aliases: List[str]
+    token_sets: List[Set[str]]
+    brand_tokens: Set[str]
+
+
+GENERIC_ENTITY_TOKENS = {
+    "price",
+    "cost",
+    "size",
+    "rating",
+    "ratings",
+    "review",
+    "reviews",
+    "details",
+    "info",
+    "information",
+    "compare",
+    "versus",
+    "vs",
+    "difference",
+    "this",
+    "that",
+    "it",
+    "they",
+    "them",
+    "item",
+    "product",
+    "products",
+    "thing",
+    "stuff",
+    "option",
+    "options",
+}
+
+
+class EntityResolver:
+    """Lightweight entity matcher leveraging product.json metadata."""
+
+    def __init__(self):
+        product_json_path = os.path.join(os.path.dirname(__file__), "..", "product.json")
+        product_json_path = os.path.abspath(product_json_path)
+        self.by_category: Dict[str, List[EntityEntry]] = {}
+        self.brand_lookup: Dict[str, Set[str]] = {}
+        self.by_id: Dict[str, EntityEntry] = {}
+        self._load_entities(product_json_path)
+
+    @staticmethod
+    def _normalize(text: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+    @staticmethod
+    def _tokenize(text: str) -> Set[str]:
+        return {token for token in re.findall(r"[a-z0-9]+", text.lower()) if token}
+
+    def _load_entities(self, json_path: str) -> None:
+        product_docs = load_product_docs_from_json(json_path, verbose=False)
+        for doc in product_docs:
+            category = (doc.category or "general").strip().lower() or "general"
+            aliases: List[str] = []
+            brand = (doc.brand or "").strip()
+            title = (doc.title or doc.model or doc.id).strip()
+            aliases.append(title)
+            model = (doc.model or "").strip()
+            if model and model.lower() not in {a.lower() for a in aliases}:
+                aliases.append(model)
+
+            product_type = (
+                doc.metadata.get("product_type")
+                or getattr(doc, "subcategory", "")
+                or getattr(doc, "product_type", "")
+                or ""
+            ).replace("_", " ").strip()
+            if product_type:
+                aliases.append(product_type)
+
+            if brand:
+                aliases.append(f"{brand} {product_type}".strip())
+
+            metadata = doc.metadata or {}
+
+            for tag in doc.tags or []:
+                clean_tag = tag.replace("_", " ").strip()
+                if clean_tag and clean_tag.lower() not in {a.lower() for a in aliases}:
+                    aliases.append(clean_tag)
+
+            for key in ["features", "benefits", "sizes_available", "meta_keywords"]:
+                values = metadata.get(key)
+                if isinstance(values, list):
+                    for value in values:
+                        clean_value = str(value).replace("_", " ").strip()
+                        if clean_value and len(clean_value.split()) <= 6:
+                            aliases.append(clean_value)
+                elif isinstance(values, str):
+                    parts = [segment.strip() for segment in values.split(",") if segment.strip()]
+                    for part in parts:
+                        if part and len(part.split()) <= 6:
+                            aliases.append(part)
+
+            unique_aliases: List[str] = []
+            seen = set()
+            for alias in aliases:
+                norm = alias.lower()
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    unique_aliases.append(alias)
+
+            token_sets = [self._tokenize(alias) for alias in unique_aliases]
+            brand_tokens = self._tokenize(brand) if brand else set()
+
+            entry = EntityEntry(
+                doc_id=doc.id,
+                name=title,
+                brand=brand,
+                category=category,
+                product_type=product_type,
+                model=(doc.model or ""),
+                tags=list(doc.tags or []),
+                metadata=dict(metadata),
+                aliases=unique_aliases,
+                token_sets=token_sets,
+                brand_tokens=brand_tokens,
+            )
+
+            self.by_category.setdefault(category, []).append(entry)
+            if brand_tokens:
+                brand_key = " ".join(sorted(brand_tokens))
+                self.brand_lookup.setdefault(brand_key, set()).add(category)
+            self.by_id[entry.doc_id] = entry
+
+    def match(self, text: str, category: str) -> Optional[EntityEntry]:
+        t = self._normalize(text)
+        if not t:
+            return None
+
+        tokens = self._tokenize(t)
+        filtered_query_tokens = tokens - GENERIC_ENTITY_TOKENS
+        candidates = list(self.by_category.get(category, []))
+        if not candidates:
+            for entries in self.by_category.values():
+                candidates.extend(entries)
+            if not candidates:
+                return None
+
+        best_entry: Optional[EntityEntry] = None
+        best_score = 0.0
+
+        for entry in candidates:
+            # Exact alias substring check
+            for alias in entry.aliases:
+                norm_alias = self._normalize(alias)
+                alias_tokens = self._tokenize(alias)
+                if norm_alias and norm_alias in t and alias_tokens - GENERIC_ENTITY_TOKENS:
+                    return entry
+
+            # Token overlap scoring
+            for token_set in entry.token_sets:
+                if not token_set:
+                    continue
+                candidate_tokens = token_set - GENERIC_ENTITY_TOKENS
+                if not candidate_tokens:
+                    continue
+                query_tokens = filtered_query_tokens or tokens
+                overlap = len(query_tokens & candidate_tokens)
+                if overlap == 0:
+                    continue
+                precision = overlap / len(candidate_tokens)
+                recall = overlap / len(query_tokens)
+                score = (2 * precision * recall) / (precision + recall) if (precision + recall) else 0.0
+                if score > best_score:
+                    best_score = score
+                    best_entry = entry
+
+            # Brand-only fallback
+            if entry.brand_tokens and entry.brand_tokens.issubset(tokens):
+                if best_score < 0.2:
+                    best_entry = entry
+                    best_score = 0.2
+
+        if best_entry and best_score >= 0.25:
+            return best_entry
+
+        return None
+
+    def detect(self, text: str, category: str) -> Optional[str]:
+        entry = self.match(text, category)
+        return entry.name if entry else None
+
+    def infer_brand(self, text: str, category: Optional[str] = None) -> Optional[str]:
+        normalized = self._normalize(text)
+        if not normalized:
+            return None
+        tokens = self._tokenize(normalized)
+        candidate_entries: List[EntityEntry] = []
+        if category and category in self.by_category:
+            candidate_entries.extend(self.by_category[category])
+        else:
+            for entries in self.by_category.values():
+                candidate_entries.extend(entries)
+
+        best_brand: Optional[str] = None
+        best_score = 0
+        for entry in candidate_entries:
+            if not entry.brand or not entry.brand_tokens:
+                continue
+            if entry.brand_tokens.issubset(tokens):
+                score = len(entry.brand_tokens)
+                if score > best_score:
+                    best_brand = entry.brand
+                    best_score = score
+        return best_brand
+
+    def get_by_id(self, doc_id: Optional[str]) -> Optional[EntityEntry]:
+        if not doc_id:
+            return None
+        return self.by_id.get(doc_id)
+
+
+entity_resolver = EntityResolver()
+
+
+def resolve_entity(text: str, category: str) -> Optional[EntityEntry]:
+    """Return the detailed entity match (if any) for downstream use."""
+    try:
+        normalized_category = category.lower() if category else "general"
+        return entity_resolver.match(text, normalized_category)
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"⚠️ Entity resolution error: {exc}")
+        return None
 
 
 def detect_entity(text: str, category: str) -> Optional[str]:
-    t = text.lower()
-    if category == "shoe":
-        for model in ["pegasus 40", "boston 12", "pegasus", "boston"]:
-            if model in t:
-                return model
-        for brand in ["nike", "adidas"]:
-            if brand in t:
-                return brand
-    elif category == "shampoo":
-        for product in ["head & shoulders supreme", "supreme", "head & shoulders", "classic clean"]:
-            if product in t:
-                return product
-    return None
+    """Resolve entities using metadata-driven matching."""
+    try:
+        return entity_resolver.detect(text, category.lower() if category else "general")
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"⚠️ Entity detection fallback due to error: {exc}")
+        return None
+
+
+def infer_brand(text: str, category: Optional[str] = None) -> Optional[str]:
+    """Infer brand mention from free-form text."""
+    try:
+        normalized_category = category.lower() if category else None
+        return entity_resolver.infer_brand(text, normalized_category)
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"⚠️ Brand inference error: {exc}")
+        return None
+
+
+def get_entity_by_id(doc_id: Optional[str]) -> Optional[EntityEntry]:
+    return entity_resolver.get_by_id(doc_id)
 
 
 __all__ = [
     "SemanticContextManager",
     "semantic_context_manager",
+    "IntentClassifier",
+    "intent_classifier",
+    "EntityEntry",
+    "EntityResolver",
+    "entity_resolver",
+    "resolve_entity",
+    "infer_brand",
+    "get_entity_by_id",
     "classify_category_nlp",
     "classify_category",
     "classify_intent",

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 
 @dataclass
@@ -15,10 +15,22 @@ class Turn:
 
 
 @dataclass
+class CachedToolContext:
+    query: str
+    query_embedding: List[float]
+    category: str
+    recommendations: List[Dict[str, Any]]
+    timestamp: float
+
+
+@dataclass
 class CatState:
     turns: List[Turn] = field(default_factory=list)
     rolling_summary: Optional[str] = None
     last_entity: Optional[str] = None
+    last_entity_id: Optional[str] = None
+    last_docs: List[Any] = field(default_factory=list)
+    recent_tool_contexts: List[CachedToolContext] = field(default_factory=list)
 
 
 class Memory:
@@ -61,6 +73,35 @@ class Memory:
             "category": cat,
             "timestamp": time.time(),
         })
+
+    def store_tool_context(
+        self,
+        cat: str,
+        query: str,
+        query_embedding: List[float],
+        recommendations: List[Dict[str, Any]],
+        max_entries: int = 3,
+    ) -> None:
+        state = self.get(cat)
+        context = CachedToolContext(
+            query=query,
+            query_embedding=query_embedding,
+            category=cat,
+            recommendations=recommendations,
+            timestamp=time.time(),
+        )
+        state.recent_tool_contexts.insert(0, context)
+        if len(state.recent_tool_contexts) > max_entries:
+            state.recent_tool_contexts = state.recent_tool_contexts[:max_entries]
+
+    def get_recent_tool_contexts(self, cat: str) -> List[CachedToolContext]:
+        return list(self.get(cat).recent_tool_contexts)
+
+    def get_all_recent_tool_contexts(self) -> List[CachedToolContext]:
+        contexts: List[CachedToolContext] = []
+        for state in self.by_cat.values():
+            contexts.extend(state.recent_tool_contexts)
+        return contexts
 
     def get_recent_categories(self, n: int = 3) -> List[str]:
         if not self.conversation_history:

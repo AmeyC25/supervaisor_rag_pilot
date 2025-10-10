@@ -23,12 +23,4 @@ except Exception as exc:  # pragma: no cover - defensive logging
     print("Note: You can still run the script, but you'll need to set OPENAI_API_KEY")
 
 
-try:
-    import ollama  # type: ignore
-
-    print("✅ Ollama client initialized for embeddings and small tasks")
-except Exception as exc:  # pragma: no cover - defensive logging
-    raise SystemExit("This script needs the 'ollama' Python package. Install with: pip install ollama") from exc
-
-
-__all__ = ["openai_client", "ollama"]
+__all__ = ["openai_client"]

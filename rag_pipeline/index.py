@@ -1,16 +1,19 @@
-"""Vector index built on Ollama embeddings."""
+"""Vector index built on OpenAI embeddings."""
 
 from __future__ import annotations
 
+import hashlib
+import pickle
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from enhanced_knowledge_base import ProductDoc
 
-from .providers import ollama
+from .providers import openai_client
 
 
 @dataclass
@@ -27,6 +30,8 @@ class EnhancedVectorIndex:
         self.model = embed_model
         self.docs: List[Doc] = []
         self.mat: Optional[np.ndarray] = None
+        self.cache_dir = Path(__file__).resolve().parent / ".." / "cache"
+        self.cache_dir.mkdir(exist_ok=True)
 
     def add_product_docs(self, product_docs: List[ProductDoc]):
         """Convert ProductDoc objects to Doc objects and add them."""
@@ -49,45 +54,77 @@ class EnhancedVectorIndex:
                 id=pdoc.id,
                 text=full_content,
                 meta={
+                    "title": pdoc.title,
                     "category": pdoc.category,
+                    "subcategory": pdoc.subcategory,
                     "brand": pdoc.brand,
                     "model": pdoc.model,
                     "price": pdoc.price,
                     "rating": pdoc.rating,
                     "tags": pdoc.tags,
+                    "product_type": pdoc.metadata.get("product_type"),
                     **pdoc.metadata,
                 },
             )
             self.docs.append(doc)
 
+    def _cache_key(self) -> Path:
+        """Generate a stable cache key based on model and document content."""
+        # Create a stable hash from document content
+        content_parts = []
+        for doc in sorted(self.docs, key=lambda d: d.id):  # Sort by ID for stability
+            content_parts.append(f"{doc.id}:{doc.text[:100]}")  # Use first 100 chars
+        
+        content_str = "||".join(content_parts)
+        content_hash = hashlib.md5(f"{self.model}:{content_str}".encode()).hexdigest()
+        
+        return self.cache_dir / f"index_{content_hash}.embeddings.pkl"
+
     def build(self):
-        """Build embeddings using Ollama API."""
+        """Build embeddings and persist them for reuse."""
         t0 = time.perf_counter()
-        embs = []
-        for doc in self.docs:
-            embedding = ollama.embeddings(
-                model=self.model,
-                prompt=doc.text,
-                keep_alive="30m",
-                options={"num_gpu_layers": 9999},
-            )["embedding"]
-            embs.append(np.array(embedding, dtype=np.float32))
+        embs: List[np.ndarray] = []
+        texts_to_embed = [doc.text for doc in self.docs]
+        cache_file = self._cache_key()
+
+        cached = None
+        cache_hit = False
+        if cache_file.exists():
+            try:
+                with open(cache_file, "rb") as handle:
+                    cached = pickle.load(handle)
+                    print(f"📦 Found cached embeddings: {cache_file.name}")
+            except Exception as e:
+                print(f"⚠️  Failed to load cache: {e}")
+                cached = None
+
+        if cached and cached.get("model") == self.model and len(cached.get("embeddings", [])) == len(texts_to_embed):
+            embs = [np.array(vec, dtype=np.float32) for vec in cached["embeddings"]]
+            cache_hit = True
+            print(f"✅ Reusing cached embeddings for {len(embs)} documents")
+        else:
+            if texts_to_embed:
+                print(f"🔄 Generating new embeddings for {len(texts_to_embed)} documents...")
+                res = openai_client.embeddings.create(input=texts_to_embed, model=self.model)
+                for i, doc in enumerate(self.docs):
+                    embs.append(np.array(res.data[i].embedding, dtype=np.float32))
+                try:
+                    with open(cache_file, "wb") as handle:
+                        pickle.dump({"model": self.model, "embeddings": [e.tolist() for e in embs]}, handle)
+                    print(f"💾 Cached embeddings saved to: {cache_file.name}")
+                except Exception as e:
+                    print(f"⚠️  Failed to save cache: {e}")
+
         self.mat = np.vstack(embs) if embs else np.zeros((0, 1), dtype=np.float32)
         elapsed = (time.perf_counter() - t0) * 1000
-        print(f"[hybrid_index] built {len(self.docs)} docs in {elapsed:.1f} ms with Ollama model='{self.model}'")
+        status = "from cache" if cache_hit else "newly generated"
+        print(f"[hybrid_index] built {len(self.docs)} docs in {elapsed:.1f} ms ({status}) with OpenAI model='{self.model}'")
 
     def search(self, query: str, filters: Dict[str, Any], topk: int) -> List[Tuple[Doc, float]]:
         assert self.mat is not None, "Index not built"
 
-        qe = np.array(
-            ollama.embeddings(
-                model=self.model,
-                prompt=query,
-                keep_alive="30m",
-                options={"num_gpu_layers": 9999},
-            )["embedding"],
-            dtype=np.float32,
-        )
+        res = openai_client.embeddings.create(input=[query], model=self.model)
+        qe = np.array(res.data[0].embedding, dtype=np.float32)
 
         sims = np.dot(self.mat, qe) / (np.linalg.norm(self.mat, axis=1) * np.linalg.norm(qe) + 1e-9)
 
@@ -95,10 +132,26 @@ class EnhancedVectorIndex:
         for key, value in (filters or {}).items():
             if key == "category":
                 mask &= np.array([doc.meta.get("category", "") == value for doc in self.docs], dtype=bool)
+            elif key == "product_type":
+                mask &= np.array([doc.meta.get("product_type", "") == value for doc in self.docs], dtype=bool)
             elif key == "brand":
                 mask &= np.array([value.lower() in doc.meta.get("brand", "").lower() for doc in self.docs], dtype=bool)
             elif key == "model":
                 mask &= np.array([value.lower() in doc.meta.get("model", "").lower() for doc in self.docs], dtype=bool)
+            elif key == "doc_id":
+                mask &= np.array([doc.id == value for doc in self.docs], dtype=bool)
+            elif key == "tags":
+                required_tags = {tag.lower() for tag in (value if isinstance(value, list) else [value])}
+                mask &= np.array(
+                    [required_tags.issubset({t.lower() for t in doc.meta.get("tags", [])}) for doc in self.docs],
+                    dtype=bool,
+                )
+            elif key == "any_tag":
+                candidate_tags = {tag.lower() for tag in (value if isinstance(value, list) else [value])}
+                mask &= np.array(
+                    [bool(candidate_tags & {t.lower() for t in doc.meta.get("tags", [])}) for doc in self.docs],
+                    dtype=bool,
+                )
 
         idxs = np.argsort(-sims)
         results: List[Tuple[Doc, float]] = []

@@ -2,56 +2,39 @@
 
 from __future__ import annotations
 
+import logging
+import os
+
 # ---- Config: models & thresholds ----
-# Hybrid Models: Switchable main LLM, Ollama for everything else
-MODEL_EMBED = "nomic-embed-text"  # Ollama embedding model
-MODEL_SMALL = "qwen2.5:1.5b-instruct"  # Ollama model for small tasks
+MODEL_EMBED = "text-embedding-3-small"
+MODEL_SMALL = "gpt-4o-mini"
+MODEL_MAIN = "gpt-4o"
 
-# Main LLM Options (switchable at runtime)
-OPENAI_MAIN_MODEL = "gpt-4o-mini"
-OLLAMA_MAIN_MODEL = "qwen2.5-coder:7b-instruct"
+MAX_PROMPT_TOKENS = 4096
+SUMMARIZE_THRESHOLD_TOKENS = 1024
+RAW_TURNS_KEPT = 5
 
-# Default main LLM provider ("openai" or "ollama")
-DEFAULT_MAIN_PROVIDER = "openai"  # OpenAI for tool calling demo
-
-MAX_PROMPT_TOKENS = 800   # Reduced for faster processing
-SUMMARIZE_THRESHOLD_TOKENS = 800  # Reduced threshold
-RAW_TURNS_KEPT = 2    # Fewer turns for speed
-
-CACHE_COSINE_THRESHOLD = 0.92
+CACHE_COSINE_THRESHOLD = 0.85
 CACHE_TTL_SECONDS = 14 * 24 * 3600
 
-TOPK_RETRIEVE = 10   # Reduced for faster retrieval
-TOPK_PASSAGES = 3    # Fewer passages for speed
+TOPK_RETRIEVE = 5
+TOPK_PASSAGES = 3
+
+# Pipeline logging level (default suppresses debug chatter during normal runs)
+_PIPELINE_LOG_LEVEL_NAME = os.getenv("PIPELINE_LOG_LEVEL", "INFO").upper()
+PIPELINE_LOG_LEVEL = getattr(logging, _PIPELINE_LOG_LEVEL_NAME, logging.INFO)
 
 
 class ModelConfig:
     """Runtime-configurable primary model routing."""
 
     def __init__(self):
-        self.main_provider = DEFAULT_MAIN_PROVIDER
-        self.openai_main_model = OPENAI_MAIN_MODEL
-        self.ollama_main_model = OLLAMA_MAIN_MODEL
+        self.main_provider = "openai"
+        self.main_model = MODEL_MAIN
 
     def get_main_model(self) -> str:
         """Get the current main model identifier."""
-        if self.main_provider == "openai":
-            return self.openai_main_model
-        return self.ollama_main_model
-
-    def switch_to_openai(self, model: str | None = None):
-        """Switch main LLM to OpenAI."""
-        self.main_provider = "openai"
-        if model:
-            self.openai_main_model = model
-        print(f"🔄 Switched main LLM to OpenAI: {self.openai_main_model}")
-
-    def switch_to_ollama(self, model: str | None = None):
-        """Switch main LLM to Ollama."""
-        self.main_provider = "ollama"
-        if model:
-            self.ollama_main_model = model
-        print(f"🔄 Switched main LLM to Ollama: {self.ollama_main_model}")
+        return self.main_model
 
     def get_provider(self) -> str:
         """Get current provider."""
@@ -62,8 +45,6 @@ class ModelConfig:
         return {
             "provider": self.main_provider,
             "current_model": self.get_main_model(),
-            "openai_model": self.openai_main_model,
-            "ollama_model": self.ollama_main_model,
         }
 
 
@@ -73,9 +54,7 @@ model_config = ModelConfig()
 __all__ = [
     "MODEL_EMBED",
     "MODEL_SMALL",
-    "OPENAI_MAIN_MODEL",
-    "OLLAMA_MAIN_MODEL",
-    "DEFAULT_MAIN_PROVIDER",
+    "MODEL_MAIN",
     "MAX_PROMPT_TOKENS",
     "SUMMARIZE_THRESHOLD_TOKENS",
     "RAW_TURNS_KEPT",
@@ -83,6 +62,7 @@ __all__ = [
     "CACHE_TTL_SECONDS",
     "TOPK_RETRIEVE",
     "TOPK_PASSAGES",
+    "PIPELINE_LOG_LEVEL",
     "ModelConfig",
     "model_config",
 ]

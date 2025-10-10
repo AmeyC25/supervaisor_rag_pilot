@@ -89,9 +89,7 @@ def load_product_docs_from_json(json_path: str, *, verbose: bool = True) -> List
 
         location_key_candidates = [
             category,
-            subcategory,
             category_raw.lower(),
-            subcategory_raw.lower(),
         ]
         location_info = {}
         for key in location_key_candidates:
@@ -157,6 +155,7 @@ def load_product_docs_from_json(json_path: str, *, verbose: bool = True) -> List
             "store_floor": location_info.get("floor"),
             "last_updated": product.get("last_updated"),
             "ugc_images": product.get("ugc_images"),
+            "product_type": subcategory_raw,
         }
         metadata = {k: v for k, v in metadata.items() if v not in (None, "", [], {})}
 
