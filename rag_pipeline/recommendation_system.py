@@ -265,24 +265,73 @@ class ProductRecommendationSystem:
         return set(self._tokenize(" ".join(sources)))
 
     def _load_or_create_embeddings(self, documents: List[str]) -> np.ndarray:
-        """Load embeddings from cache if valid, otherwise encode freshly."""
+        """Load embeddings from cache if valid, otherwise encode freshly.
+
+        Robustness improvements:
+        - Accept both list and numpy arrays in existing caches
+        - Validate document count in addition to signature and model
+        - Prefer a stable cache under rag_pipeline/cache with signature+model hash
+        - Seamlessly migrate a valid legacy cache (product.embeddings.pkl) to the new location
+        """
 
         assert self.embedder is not None, "Embedder must be available to create embeddings"
 
-        cache_path = Path(self.products_file_path).with_suffix(".embeddings.pkl")
-        if cache_path.exists():
+        # Legacy path (next to product.json)
+        legacy_cache_path = Path(self.products_file_path).with_suffix(".embeddings.pkl")
+
+        # Stable cache path under repo cache directory
+        cache_dir = (Path(__file__).resolve().parent / ".." / "cache").resolve()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        key = f"{self.products_file_signature}:{self.embedding_model_name}:{len(documents)}"
+        key_hash = hashlib.md5(key.encode("utf-8")).hexdigest()
+        stable_cache_path = cache_dir / f"product_index_{key_hash}.embeddings.pkl"
+
+        def _try_load(path: Path) -> Optional[np.ndarray]:
+            if not path.exists():
+                return None
             try:
-                with open(cache_path, "rb") as handle:
+                with open(path, "rb") as handle:
                     payload = pickle.load(handle)
-                if (
-                    payload.get("signature") == self.products_file_signature
-                    and payload.get("model") == self.embedding_model_name
-                    and isinstance(payload.get("embeddings"), list)
-                ):
-                    logger.info("Loaded cached embeddings from %s", cache_path)
-                    return np.array(payload["embeddings"], dtype=np.float32)
+                sig_ok = payload.get("signature") == self.products_file_signature
+                model_ok = payload.get("model") == self.embedding_model_name
+                # Accept caches that at least match length even if older schema is missing doc_count
+                embs = payload.get("embeddings")
+                if isinstance(embs, (list, np.ndarray)):
+                    arr = np.array(embs, dtype=np.float32)
+                else:
+                    arr = None
+                len_ok = arr is not None and arr.shape[0] == len(documents)
+                if (sig_ok and model_ok and len_ok) or (model_ok and len_ok and payload.get("signature") in (None, "")):
+                    logger.info("Loaded cached embeddings from %s", path)
+                    return arr  # type: ignore[return-value]
             except Exception as err:
-                logger.warning("Failed to read embedding cache %s: %s", cache_path, err)
+                logger.warning("Failed to read embedding cache %s: %s", path, err)
+            return None
+
+        # Try stable cache first
+        arr = _try_load(stable_cache_path)
+        if arr is None:
+            # Try legacy cache
+            arr = _try_load(legacy_cache_path)
+            # If legacy succeeded, migrate to stable path
+            if arr is not None:
+                try:
+                    with open(stable_cache_path, "wb") as handle:
+                        pickle.dump(
+                            {
+                                "signature": self.products_file_signature,
+                                "model": self.embedding_model_name,
+                                "doc_count": len(documents),
+                                "embeddings": arr.tolist(),
+                            },
+                            handle,
+                        )
+                    logger.info("Migrated legacy embedding cache to %s", stable_cache_path)
+                except Exception as err:
+                    logger.warning("Could not migrate legacy cache: %s", err)
+
+        if arr is not None:
+            return arr
 
         logger.info("Encoding %d products with %s", len(documents), self.embedding_model_name)
         embeddings = self.embedder.encode(
@@ -292,17 +341,19 @@ class ProductRecommendationSystem:
             normalize_embeddings=True,
         )
 
+        # Persist to stable cache path
         try:
-            with open(cache_path, "wb") as handle:
+            with open(stable_cache_path, "wb") as handle:
                 pickle.dump(
                     {
                         "signature": self.products_file_signature,
                         "model": self.embedding_model_name,
+                        "doc_count": len(documents),
                         "embeddings": embeddings.tolist(),
                     },
                     handle,
                 )
-                logger.info("Persisted embedding cache to %s", cache_path)
+            logger.info("Persisted embedding cache to %s", stable_cache_path)
         except Exception as err:
             logger.warning("Could not persist embedding cache: %s", err)
 

@@ -81,10 +81,15 @@ class EnhancedVectorIndex:
         return self.cache_dir / f"index_{content_hash}.embeddings.pkl"
 
     def build(self):
-        """Build embeddings and persist them for reuse."""
+        """Build embeddings and persist them for reuse.
+
+        Robust cache reuse: prefer matching by exact document IDs and model to avoid
+        regenerating embeddings when the dataset hasn't changed.
+        """
         t0 = time.perf_counter()
         embs: List[np.ndarray] = []
         texts_to_embed = [doc.text for doc in self.docs]
+        current_doc_ids = [doc.id for doc in self.docs]
         cache_file = self._cache_key()
 
         cached = None
@@ -98,8 +103,17 @@ class EnhancedVectorIndex:
                 print(f"⚠️  Failed to load cache: {e}")
                 cached = None
 
-        if cached and cached.get("model") == self.model and len(cached.get("embeddings", [])) == len(texts_to_embed):
-            embs = [np.array(vec, dtype=np.float32) for vec in cached["embeddings"]]
+        # Robust validation: prefer exact doc ID match, fallback to legacy length-only check
+        cached_doc_ids = (cached or {}).get("doc_ids") if cached else None
+        if (
+            cached
+            and cached.get("model") == self.model
+            and (
+                (isinstance(cached_doc_ids, list) and cached_doc_ids == current_doc_ids)
+                or (cached_doc_ids is None and len(cached.get("embeddings", [])) == len(texts_to_embed))
+            )
+        ):
+            embs = [np.array(vec, dtype=np.float32) for vec in cached.get("embeddings", [])]
             cache_hit = True
             print(f"✅ Reusing cached embeddings for {len(embs)} documents")
         else:
@@ -110,7 +124,14 @@ class EnhancedVectorIndex:
                     embs.append(np.array(res.data[i].embedding, dtype=np.float32))
                 try:
                     with open(cache_file, "wb") as handle:
-                        pickle.dump({"model": self.model, "embeddings": [e.tolist() for e in embs]}, handle)
+                        pickle.dump(
+                            {
+                                "model": self.model,
+                                "embeddings": [e.tolist() for e in embs],
+                                "doc_ids": current_doc_ids,
+                            },
+                            handle,
+                        )
                     print(f"💾 Cached embeddings saved to: {cache_file.name}")
                 except Exception as e:
                     print(f"⚠️  Failed to save cache: {e}")

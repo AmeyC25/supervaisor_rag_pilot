@@ -5,6 +5,9 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
+import hashlib
+import pickle
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
 import numpy as np
@@ -184,31 +187,80 @@ class SemanticContextManager:
     def _initialize_embeddings(self):
         print("🧠 Initializing semantic context manager...")
         try:
-            self.category_embeddings = {}
-            for category, examples in self.category_exemplars.items():
-                embeddings = []
-                for example in examples:
+            # Build a robust cache key based on model and exemplar content
+            cache_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cache"))
+            os.makedirs(cache_dir, exist_ok=True)
+
+            parts = [f"model:{self.embed_model}"]
+            for cat in sorted(self.category_exemplars.keys()):
+                examples = ",".join(self.category_exemplars[cat])
+                parts.append(f"cat:{cat}:{examples}")
+            parts.append("cont:" + ",".join(self.continuation_exemplars))
+            parts.append("switch:" + ",".join(self.topic_switch_exemplars))
+            key_str = "||".join(parts)
+            key_hash = hashlib.md5(key_str.encode("utf-8")).hexdigest()
+            cache_path = os.path.join(cache_dir, f"semantic_{key_hash}.embeddings.pkl")
+
+            loaded_from_cache = False
+            if os.path.exists(cache_path):
+                try:
+                    with open(cache_path, "rb") as f:
+                        cached = pickle.load(f)
+                    if cached.get("model") == self.embed_model:
+                        self.category_embeddings = {
+                            k: np.array(v, dtype=np.float32) for k, v in cached.get("category_embeddings", {}).items()
+                        }
+                        cont = cached.get("continuation_embeddings")
+                        self.continuation_embeddings = np.array(cont, dtype=np.float32) if cont is not None else None
+                        ts = cached.get("topic_switch_embeddings")
+                        self.topic_switch_embeddings = np.array(ts, dtype=np.float32) if ts is not None else None
+                        loaded_from_cache = True
+                        print(f"📦 Reused semantic embeddings cache: semantic_{key_hash[:8]}.embeddings.pkl")
+                except Exception as e:
+                    print(f"⚠️ Failed to load semantic cache: {e}")
+
+            if not loaded_from_cache:
+                t0 = time.perf_counter()
+                self.category_embeddings = {}
+                for category, examples in self.category_exemplars.items():
+                    embeddings = []
+                    for example in examples:
+                        emb = self._get_embedding(example)
+                        if emb is not None:
+                            embeddings.append(emb)
+                    if embeddings:
+                        self.category_embeddings[category] = np.mean(embeddings, axis=0)
+
+                cont_embeddings = []
+                for example in self.continuation_exemplars:
                     emb = self._get_embedding(example)
                     if emb is not None:
-                        embeddings.append(emb)
-                if embeddings:
-                    self.category_embeddings[category] = np.mean(embeddings, axis=0)
+                        cont_embeddings.append(emb)
+                if cont_embeddings:
+                    self.continuation_embeddings = np.mean(cont_embeddings, axis=0)
 
-            cont_embeddings = []
-            for example in self.continuation_exemplars:
-                emb = self._get_embedding(example)
-                if emb is not None:
-                    cont_embeddings.append(emb)
-            if cont_embeddings:
-                self.continuation_embeddings = np.mean(cont_embeddings, axis=0)
+                switch_embeddings = []
+                for example in self.topic_switch_exemplars:
+                    emb = self._get_embedding(example)
+                    if emb is not None:
+                        switch_embeddings.append(emb)
+                if switch_embeddings:
+                    self.topic_switch_embeddings = np.mean(switch_embeddings, axis=0)
 
-            switch_embeddings = []
-            for example in self.topic_switch_exemplars:
-                emb = self._get_embedding(example)
-                if emb is not None:
-                    switch_embeddings.append(emb)
-            if switch_embeddings:
-                self.topic_switch_embeddings = np.mean(switch_embeddings, axis=0)
+                # Persist cache
+                try:
+                    payload = {
+                        "model": self.embed_model,
+                        "category_embeddings": {k: v.tolist() for k, v in (self.category_embeddings or {}).items()},
+                        "continuation_embeddings": None if self.continuation_embeddings is None else self.continuation_embeddings.tolist(),
+                        "topic_switch_embeddings": None if self.topic_switch_embeddings is None else self.topic_switch_embeddings.tolist(),
+                    }
+                    with open(cache_path, "wb") as f:
+                        pickle.dump(payload, f)
+                    elapsed = (time.perf_counter() - t0) * 1000
+                    print(f"💾 Saved semantic embeddings cache in {elapsed:.1f} ms -> semantic_{key_hash[:8]}.embeddings.pkl")
+                except Exception as e:
+                    print(f"⚠️ Failed to save semantic cache: {e}")
 
             print(f"✅ Semantic context manager ready with {len(self.category_embeddings)} categories")
 
