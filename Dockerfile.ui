@@ -16,6 +16,6 @@ COPY . .
 
 EXPOSE 8004
 
-CMD ["streamlit", "run", "app.py", "--server.port", "8004", "--server.address", "0.0.0.0"]
+CMD ["streamlit", "run", "streamlit_rag_tester.py", "--server.port", "8004", "--server.address", "0.0.0.0"]
 
 
