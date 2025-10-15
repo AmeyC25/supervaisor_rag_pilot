@@ -5,3 +5,6 @@ streamlit
 fastapi
 uvicorn
 pydantic
+gspread 
+google-auth
+websockets
