@@ -8,3 +8,4 @@ pydantic
 gspread 
 google-auth
 websockets
+faster-whisper
