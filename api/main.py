@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-import asyncio
-import os
-from typing import Optional
+import os, sys, types, importlib.machinery
 
+import asyncio
+
+from typing import Optional
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from faster_whisper import WhisperModel  # FastWhisper
 
 from rag_pipeline.index import EnhancedVectorIndex
 from rag_pipeline.config import MODEL_EMBED
@@ -19,6 +21,11 @@ from rag_pipeline.memory import Memory
 from .schemas import ChatRequest, SessionResponse, HealthResponse
 from .session_manager import SessionStore
 
+from tts_stt.chunker import SentenceChunker
+from tts_stt.stt import stt_function
+from tts_stt.tts import tts_stream
+from tts_stt.utils import CONTEXT_SEGMENTS
+import base64
 
 app = FastAPI(title="RAG Pipeline API", version="1.0.0")
 
@@ -38,6 +45,7 @@ class AppState:
 
 
 state = AppState()
+device ="cpu"
 
 
 def build_shared_index() -> EnhancedVectorIndex:
@@ -80,7 +88,7 @@ async def create_session():
 @app.delete("/sessions/{session_id}")
 async def delete_session(session_id: str):
     assert state.session_store is not None
-    deleted = await state.session_store.delete(session_id)
+    deleted = await state.session_store.delete(session_id)  
     if not deleted:
         raise HTTPException(status_code=404, detail="Session not found")
     return JSONResponse({"deleted": True})
@@ -192,3 +200,126 @@ async def ws_chat(websocket: WebSocket):
             pass
 
 
+
+@app.websocket("/ws/voice")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    print("Client connected to WebSocket.")
+    closed = False
+    try:
+        # --- Require a valid session (same as /ws/chat) ---
+        session_id = websocket.headers.get("X-Session-Id") or websocket.query_params.get("session_id")
+        if not session_id:
+            await websocket.close(code=1008)  # Policy violation
+            return
+
+        assert state.session_store is not None
+        session = await state.session_store.get(session_id)
+        if not session:
+            await websocket.close(code=1008)
+            return
+
+        while True:
+            # 1) Receive a single audio frame from client
+            try:
+                audio_data = await websocket.receive_bytes()
+            except Exception:
+                # No audio -> close politely
+                await websocket.close(code=1000)
+                return
+
+            # Optional: debug save
+            try:
+                with open("debug_received.wav", "wb") as f:
+                    f.write(audio_data)
+            except Exception:
+                pass
+
+            # 2) STT (FastWhisper)
+            transcript = (await stt_function(audio_data)).strip()
+            print("STT Transcript:", repr(transcript))
+
+            # 3) Send user transcript to client
+            await websocket.send_json({"type": "user_transcript", "data": transcript})
+
+            # 4) Prepare pipeline streaming + TTS-on-sentences
+            queue: asyncio.Queue[str] = asyncio.Queue()
+            tokens_sent = {"n": 0}
+            full_answer_parts: list[str] = []
+            loop = asyncio.get_event_loop()
+            chunker = SentenceChunker()
+
+            def stream_callback(token: str):
+                # Called on a worker thread; hop back to the event loop
+                try:
+                    def _put():
+                        queue.put_nowait(token)
+                        tokens_sent["n"] += 1
+                    loop.call_soon_threadsafe(_put)
+                except Exception:
+                    pass
+
+            # 5) Run pipeline in executor (same pattern as /ws/chat)
+            def run_pipeline():
+                result = session.pipeline.handle(transcript, stream_callback=stream_callback)
+                # If nothing streamed (e.g., cache hit), push final answer (or its stream)
+                if tokens_sent["n"] == 0:
+                    final_stream = result.get("answer_stream") or [result.get("answer", "")]
+                    for part in final_stream:
+                        try:
+                            loop.call_soon_threadsafe(queue.put_nowait, str(part))
+                        except Exception:
+                            break
+
+            task = loop.run_in_executor(None, run_pipeline)
+
+            # 6) Drain tokens: forward text and TTS audio chunks as sentences complete
+            while True:
+                # Exit when worker is done and the queue is empty
+                if task.done() and queue.empty():
+                    break
+                try:
+                    token = await asyncio.wait_for(queue.get(), timeout=0.05)
+                except asyncio.TimeoutError:
+                    continue
+
+                if not token:
+                    continue
+
+                # 6a) Stream raw text token to client (optional UI streaming)
+                await websocket.send_json({"type": "text_chunk", "data": token})
+                full_answer_parts.append(token)
+
+                # 6b) Trigger TTS on completed sentences (strict '.' split)
+                ready_sentences = chunker.feed(token)
+                for sentence in ready_sentences:
+                    async for audio_bytes in tts_stream(sentence, segments=CONTEXT_SEGMENTS):
+                        await websocket.send_json({
+                            "type": "audio_chunk",
+                            "data": base64.b64encode(audio_bytes).decode("utf-8"),
+                        })
+
+            # 7) Do NOT TTS trailing partial without '.' (as per your policy)
+            _ = chunker.flush_unterminated()
+
+            # 8) Send final assistant transcript and turn_end marker
+            final_text = "".join(full_answer_parts).strip()
+            await websocket.send_json({"type": "assistant_transcript", "data": final_text})
+            await websocket.send_json({"type": "turn_end"})
+
+    except WebSocketDisconnect:
+        print("Client disconnected.")
+        closed = True
+        return
+    except Exception as e:
+        if not closed:
+            try:
+                await websocket.close(code=1011)
+                closed = True
+            except Exception:
+                pass
+        # print("An error occurred:", e)
+        # try:
+        #     await websocket.close(code=1011)
+        # except Exception:
+        #     pass
