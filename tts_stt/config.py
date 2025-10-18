@@ -4,7 +4,7 @@ SPEAKER = 0
 MAX_AUDIO_LENGTH_MS = 110_000
 TEMPERATURE = 0.8
 TOPK = 50
-DEVICE = "cpu"
+DEVICE = "cuda"
 
 # Context segments (load if files exist; otherwise empty)
 transcripts = [

@@ -6,10 +6,11 @@ import numpy as np
 import io
 import torch
 import torchaudio
+device_w = 'cpu'
 # ---------- FastWhisper (faster-whisper) ----------
 FASTWHISPER_MODEL = os.getenv("FASTWHISPER_MODEL", "base.en")
-_whisper_compute = "float16" if DEVICE == "cuda" else "int8"
-whisper_model = WhisperModel(FASTWHISPER_MODEL, device=DEVICE, compute_type=_whisper_compute)
+_whisper_compute = "float16" if device_w == "cuda" else "int8"
+whisper_model = WhisperModel(FASTWHISPER_MODEL, device=device_w, compute_type=_whisper_compute)
 
 
 
@@ -45,6 +46,8 @@ async def stt_function(audio_bytes: bytes) -> str:
         return " ".join(p for p in text_parts if p).strip() or " "
     except Exception:
         print("STT error")
+        import traceback
+        traceback.print_exc()
         # logger.exception("STT error")
         return " "
 

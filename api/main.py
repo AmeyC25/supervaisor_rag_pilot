@@ -1,6 +1,15 @@
 from __future__ import annotations
-
+from huggingface_hub import login
 import os, sys, types, importlib.machinery
+
+token = os.getenv("HUGGINGFACE_HUB_TOKEN")
+if token:
+    login(token=token, add_to_git_credential=True)
+
+from huggingface_hub import hf_hub_download
+print("Downloading CSM Model")
+print(hf_hub_download('sesame/csm-1b','model.safetensors', token=os.getenv('HUGGINGFACE_HUB_TOKEN')))
+
 
 import asyncio
 
@@ -45,7 +54,7 @@ class AppState:
 
 
 state = AppState()
-device ="cpu"
+device ="cuda"
 
 
 def build_shared_index() -> EnhancedVectorIndex:

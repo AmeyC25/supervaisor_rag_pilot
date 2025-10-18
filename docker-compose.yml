@@ -1,13 +1,23 @@
-version: "3.9"
-
 services:
   api:
     build:
       context: .
       dockerfile: Dockerfile.api
     container_name: rag_api
+    # ✅ request GPUs for this service
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
     environment:
       - OPENAI_API_KEY=${OPENAI_API_KEY}
+      # ✅ pass HF token at runtime (safer than baking in image)
+      - HUGGINGFACE_HUB_TOKEN=${HUGGINGFACE_HUB_TOKEN}
+      # optional but handy for HF large downloads
+      - HF_HUB_ENABLE_HF_TRANSFER=1
     ports:
       - "8003:8003"
     restart: unless-stopped
@@ -24,5 +34,3 @@ services:
     depends_on:
       - api
     restart: unless-stopped
-
-

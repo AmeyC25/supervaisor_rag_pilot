@@ -8,4 +8,5 @@ pydantic
 gspread 
 google-auth
 websockets
+soundfile
 faster-whisper
