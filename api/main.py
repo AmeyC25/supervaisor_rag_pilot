@@ -77,6 +77,7 @@ QUICK_REPLY_WAVS: dict[str, bytes] = {}
 logger.info("Quick reply phrases set up. and context segments loaded."
 )
 for key in CONTEXT_SEGMENTS:
+    # testing if audio paths exist
     print(f"Context segment loaded: {key.text[:30]}...")
 # Your SYSTEM_PROMPT (hardcode or load from RAG config; using example from old server)
 SYSTEM_PROMPT = """You are Store Assistant AI. Follow these rules strictly:
@@ -147,6 +148,7 @@ Tom Ford Oud Wood: 195 dollars | 40 stock | 4.9 stars | Woody, smoky unisex soph
 """
 
 import time, uuid
+import contextlib
 from contextlib import aclosing
 from starlette.websockets import WebSocketState
 import asyncio

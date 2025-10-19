@@ -47,12 +47,12 @@ async def tts_stream(text: str, segments: list[Segment] | None = None):
                 f.write(buf.getvalue())
             print(f"Generated {len(buf.getvalue())} bytes of audio")
             #saving audio for debugging end
-            
+
             yield buf.getvalue()
 
     except Exception:
         print("CSM TTS error")
         print(traceback.format_exc())
         # logger.exception("CSM TTS error")
-        yield b''
+        return
 

@@ -16,7 +16,7 @@ transcripts = [
     '''The Pixel 9 Pro XL often uses its AI to produce incredibly sharp, digitally enhanced zoom photos. The iPhone 15 Pro, on the other hand, is known for its high-quality optical zoom'''
 ]
 speakers = [1, 0, 1, 0, 0]
-audio_paths = [r'tts_stt\audios\User1.wav,'
+audio_paths = [r'tts_stt\audios\User1.wav',
                 r'tts_stt\audios\Bot1.wav',
                 
                 r'tts_stt\audios\User2.wav',
