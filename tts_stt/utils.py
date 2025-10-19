@@ -17,6 +17,7 @@ def _safe_load_audio(path: str) -> torch.Tensor | None:
 CONTEXT_SEGMENTS: list[Segment] = []
 for t, s, p in zip(transcripts, speakers, audio_paths):
     a = _safe_load_audio(p)
+    p
     if a is not None:
         CONTEXT_SEGMENTS.append(Segment(text=t, speaker=s, audio=a))
 

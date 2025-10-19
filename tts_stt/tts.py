@@ -5,6 +5,7 @@ from .config import DEVICE, SPEAKER, MAX_AUDIO_LENGTH_MS, TEMPERATURE, TOPK
 import torch
 import io
 import soundfile as sf
+import traceback
 
 # ---------- TTS (CSM-1B) ----------
 tts_generator: Generator = load_csm_1b(DEVICE)
@@ -45,10 +46,13 @@ async def tts_stream(text: str, segments: list[Segment] | None = None):
             with open("debug.wav", "wb") as f:
                 f.write(buf.getvalue())
             print(f"Generated {len(buf.getvalue())} bytes of audio")
+            #saving audio for debugging end
+            
             yield buf.getvalue()
 
     except Exception:
         print("CSM TTS error")
+        print(traceback.format_exc())
         # logger.exception("CSM TTS error")
         yield b''
 

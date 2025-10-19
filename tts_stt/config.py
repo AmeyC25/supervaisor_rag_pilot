@@ -15,6 +15,17 @@ transcripts = [
 
     '''The Pixel 9 Pro XL often uses its AI to produce incredibly sharp, digitally enhanced zoom photos. The iPhone 15 Pro, on the other hand, is known for its high-quality optical zoom'''
 ]
-speakers = []
-audio_paths = [
+speakers = [1, 0, 1, 0, 0]
+audio_paths = [r'tts_stt\audios\User1.wav,'
+                r'tts_stt\audios\Bot1.wav',
+                
+                r'tts_stt\audios\User2.wav',
+                r'tts_stt\audios\Bot2.wav',
+                r'tts_stt\audios\Bot3.wav',
 ]
+
+#checking if audio files exist
+import os
+for path in audio_paths:
+    if not os.path.exists(path):
+        print(f"Warning: Audio file {path} does not exist.")
