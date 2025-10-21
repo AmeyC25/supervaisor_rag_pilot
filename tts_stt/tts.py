@@ -1,27 +1,38 @@
-import os, sys, types, importlib.machinery
+import io
+import logging
+import traceback
+
+import torch
+import soundfile as sf
 
 from csm_streaming.generator import load_csm_1b, Generator, Segment
 from .config import DEVICE, SPEAKER, MAX_AUDIO_LENGTH_MS, TEMPERATURE, TOPK
-import torch
-import io
-import soundfile as sf
-import traceback
 
-# ---------- TTS (CSM-1B) ----------
-tts_generator: Generator = load_csm_1b(DEVICE)
+logger = logging.getLogger("voice-server")
 
+# Device fallback at load time
+_device = DEVICE
+if _device == "cuda" and not torch.cuda.is_available():
+    logger.warning("CUDA not available; falling back to CPU for TTS")
+    _device = "cpu"
+
+tts_generator: Generator = load_csm_1b(_device)
+
+MIN_WAV_BYTES = 44  # WAV header
 
 async def tts_stream(text: str, segments: list[Segment] | None = None):
     """
-    Async generator: yields WAV bytes (base64-encodable) for the given text.
+    Async generator: yields WAV bytes for the given text.
     """
     if not text:
         return
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
 
     try:
+        if _device == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+
+        yielded = 0
         for chunk in tts_generator.generate_stream(
             text=text,
             speaker=SPEAKER,
@@ -30,29 +41,32 @@ async def tts_stream(text: str, segments: list[Segment] | None = None):
             temperature=TEMPERATURE,
             topk=TOPK,
         ):
-            if torch.isnan(chunk).any():
+            if not isinstance(chunk, torch.Tensor):
                 continue
-            if chunk.numel() < 100:
+            if torch.isnan(chunk).any() or chunk.numel() < 100:
                 continue
 
             buf = io.BytesIO()
-            sf.write(
-                buf,
-                chunk.detach().cpu().float().numpy(),
-                tts_generator.sample_rate,
-                format="WAV",
-            )
-            # Saving audio for debugging
-            with open("debug.wav", "wb") as f:
-                f.write(buf.getvalue())
-            print(f"Generated {len(buf.getvalue())} bytes of audio")
-            #saving audio for debugging end
+            try:
+                sf.write(
+                    buf,
+                    chunk.detach().cpu().float().numpy(),
+                    tts_generator.sample_rate,
+                    format="WAV",
+                )
+                data = buf.getvalue()
+                if len(data) > MIN_WAV_BYTES:
+                    yielded += 1
+                    logger.debug(f"[TTS] yield #{yielded}, bytes={len(data)}")
+                    yield data
+                else:
+                    logger.warning(f"[TTS] too-small WAV chunk: {len(data)} bytes")
+            finally:
+                buf.close()
 
-            yield buf.getvalue()
+        if yielded == 0:
+            logger.error("[TTS] No audio chunks produced for input.")
 
     except Exception:
-        print("CSM TTS error")
-        print(traceback.format_exc())
-        # logger.exception("CSM TTS error")
-        return
-
+        logger.error("CSM TTS error:\n" + traceback.format_exc())
+        return  # do not yield empty bytes
