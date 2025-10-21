@@ -29,7 +29,7 @@ import base64
 import logging
 import threading
 import queue as std_queue  # For thread-safe queues
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 import numpy as np
 from scipy.signal import resample  # For resampling
 # pip install soundfile
@@ -40,14 +40,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse, PlainTextResponse
 from starlette.websockets import WebSocketState
 
-# ---- RAG pipeline pieces (assumed present in your project) ----
-from rag_pipeline.index import EnhancedVectorIndex
-from rag_pipeline.config import MODEL_EMBED
-from rag_pipeline.knowledge import load_product_docs_from_json
-from enhanced_knowledge_base import create_comprehensive_knowledge_base
-from rag_pipeline.pipeline import EnhancedPipeline
-from rag_pipeline.cache import SemanticCache
-from rag_pipeline.memory import Memory
+# ---- RAG pipeline pieces (REMOVED/REPLACED) ----
+# We no longer need the RAG index or pipeline for this endpoint
+# from rag_pipeline.index import EnhancedVectorIndex
+# from rag_pipeline.config import MODEL_EMBED
+# from rag_pipeline.knowledge import load_product_docs_from_json
+# from enhanced_knowledge_base import create_comprehensive_knowledge_base
+# from rag_pipeline.pipeline import EnhancedPipeline
+# from rag_pipeline.cache import SemanticCache
+# from rag_pipeline.memory import Memory
+
+# ---- NEW: Import CanvasAgent ----
+from rag_pipeline.canvas_agent import CanvasAgent, StoreJSON, RenderSpec
 
 # ---- Your app-specific schemas/session store (assumed present) ----
 from .schemas import ChatRequest, SessionResponse, HealthResponse
@@ -61,9 +65,7 @@ from tts_stt.stt import stt_function
 from tts_stt.utils import CONTEXT_SEGMENTS
 
 import io
-
 import traceback
-
 import torch
 import soundfile as sf
 
@@ -149,7 +151,7 @@ async def tts_stream(text: str, segments: list[Segment] | None = None):
 # ------------------------------------------------------------------
 # App + logging
 # ------------------------------------------------------------------
-app = FastAPI(title="RAG Pipeline API", version="1.0.0")
+app = FastAPI(title="Canvas Agent API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"]
@@ -166,80 +168,19 @@ def _valid_wav(b: bytes) -> bool:
 
 
 class AppState:
-    shared_index: Optional[EnhancedVectorIndex] = None
+    # REPLACED: shared_index is no longer needed
+    # shared_index: Optional[EnhancedVectorIndex] = None
+    
+    # NEW: We store the store's JSON data globally
+    store_json: Optional[StoreJSON] = None
     session_store: Optional[SessionStore] = None
 
 state = AppState()
 
 # ------------------------------------------------------------------
-# System prompt
+# System prompt (No longer used by CanvasAgent, but kept for reference)
 # ------------------------------------------------------------------
-SYSTEM_PROMPT = """You are Store Assistant AI. Follow these rules strictly:
-Use only the inventory provided in this prompt or returned by tools.
-If an item is not in inventory, respond: "Sorry, I do not have that product in stock right now."
-Every recommendation must include price, current stock, rating, and location (aisle and shelf/row).
-Show 2 to 3 top options by default, sorted by: in_stock desc, promotion desc, rating desc, price asc.
-Never invent products, promotions, or locations. Use only what is in the inventory or tool responses.
-Confirm before adding anything to basket.
-If a tool returns no products, respond: "Sorry, I could not find anything with those filters. Would you like to adjust price or brand?"
-Keep answers short, stepwise, and actionable. Use simple text and bullet points when needed.
-Always close a completed purchase flow by asking for a rating (1 to 5) and then: "Would you like to see anything else today?"
-At checkout, remind the customer that cashier will apply active offers.
-
-Conversation Flow
-Step 1: Greeting
-Assistant: "Hey there! What are you looking for today: skincare, makeup, fragrance, smartphones, or shoes?"
-Step 2: Clarification / Personalization
-If skincare: "Do you have dry, oily, or sensitive skin? Any concerns like acne or pigmentation? What is your budget range?"
-If makeup: "Would you like me to match your shade with a quick scan?"
-If fragrance: "Do you prefer fresh, floral, or woody notes?"
-If smartphones: "Do you prefer camera quality, battery life, or performance? Do you have a budget in mind?"
-If shoes: "Are you shopping for sports, formal, or everyday wear? Any budget or brand preference?"
-Step 3: Smart Assistance
-Apply allergy or skin-type filters for skincare/makeup. Run shade match if requested (makeup). Check live inventory. Mention promotions if they exist.
-Suggest 2 to 3 options with price, stock, rating, and location.
-Step 4: Closing the Loop
-Assistant: "I found two options in stock. One is on promotion. Would you like me to guide you to Aisle X, or add it to your basket?"
-Step 5: Feedback and Transition
-Assistant: "Before you go, could you rate your experience today from 1 to 5?"
-After rating, ask: "Would you like to see any other products while you are here?"
-
-Inventory Data
-Smartphones
-Pixel 9 Pro XL: 1099 dollars | 45 stock | 4.8 stars | 256GB AI flagship with AMOLED | Location: Aisle 3, Shelf 1
-iPhone 15 Pro: 1199 dollars | 60 stock | 4.9 stars | A17 Bionic titanium with pro cameras | Location: Aisle 3, Shelf 2
-Galaxy S24 Ultra: 1299 dollars | 70 stock | 4.7 stars | S-Pen with 200MP camera | Location: Aisle 3, Shelf 3
-OnePlus 12: 899 dollars | 85 stock | 4.5 stars | Fast charging with Snapdragon performance | Location: Aisle 3, Shelf 4
-Xiaomi 14 Pro: 799 dollars | 100 stock | 4.4 stars | Leica cameras with long battery | Location: Aisle 3, Shelf 5
-
-Shoes
-Nike Air Max 270: 150 dollars | 120 stock | 4.6 stars | All-day comfort with large Air unit | Location: Aisle 7, Row 2
-Adidas Ultraboost 23: 180 dollars | 95 stock | 4.8 stars | Boost cushioning for running | Location: Aisle 7, Row 3
-Puma RS-X: 130 dollars | 110 stock | 4.5 stars | Retro streetwear style | Location: Aisle 7, Row 4
-New Balance 990v6: 200 dollars | 75 stock | 4.7 stars | Premium suede dad shoes | Location: Aisle 7, Row 5
-Converse All Star: 70 dollars | 150 stock | 4.3 stars | Timeless canvas high-tops | Location: Aisle 7, Row 6
-
-Skincare
-CeraVe Hydrating Cleanser: 15 dollars | 200 stock | 4.6 stars | Gentle, dermatologist-recommended | Location: Aisle 10, Shelf 1
-La Roche-Posay Effaclar Duo: 35 dollars | 90 stock | 4.7 stars | Acne treatment and oil control | Location: Aisle 10, Shelf 2
-The Ordinary Niacinamide 10% + Zinc 1%: 12 dollars | 180 stock | 4.5 stars | Reduces blemishes and pores | Location: Aisle 10, Shelf 3
-Clinique Moisture Surge 100H: 45 dollars | 100 stock | 4.8 stars | Oil-free deep hydration | Location: Aisle 10, Shelf 4
-Tatcha Dewy Skin Cream: 70 dollars | 60 stock | 4.9 stars | Rich hydration for dry skin | Location: Aisle 10, Shelf 5
-
-Makeup
-Fenty Beauty Pro Filt'r Foundation: 39 dollars | 150 stock | 4.8 stars | 50 shades, long wear matte | Location: Aisle 12, Shelf 1
-Maybelline Fit Me Foundation: 12 dollars | 250 stock | 4.5 stars | Affordable shade range | Location: Aisle 12, Shelf 2
-NARS Radiant Creamy Concealer: 32 dollars | 120 stock | 4.7 stars | Natural radiant finish | Location: Aisle 12, Shelf 3
-Rare Beauty Soft Pinch Liquid Blush: 23 dollars | 140 stock | 4.9 stars | Lightweight, pigmented blush | Location: Aisle 12, Shelf 4
-MAC Ruby Woo Lipstick: 22 dollars | 130 stock | 4.6 stars | Iconic matte red | Location: Aisle 12, Shelf 5
-
-Fragrance
-Chanel No.5 Eau de Parfum: 120 dollars | 75 stock | 4.8 stars | Timeless floral classic | Location: Aisle 15, Shelf 1
-Dior Sauvage: 115 dollars | 90 stock | 4.7 stars | Fresh and spicy masculine bestseller | Location: Aisle 15, Shelf 2
-YSL Black Opium: 105 dollars | 80 stock | 4.6 stars | Coffee and vanilla sweet fragrance | Location: Aisle 15, Shelf 3
-Jo Malone Peony and Blush Suede: 140 dollars | 50 stock | 4.8 stars | Fresh floral luxury scent | Location: Aisle 15, Shelf 4
-Tom Ford Oud Wood: 195 dollars | 40 stock | 4.9 stars | Woody, smoky unisex sophistication | Location: Aisle 15, Shelf 5
-"""
+SYSTEM_PROMPT = """You are Store Assistant AI. ...""" # (Original prompt)
 
 # ------------------------------------------------------------------
 # Helpers
@@ -283,27 +224,51 @@ def decode_and_resample(audio_data: bytes, original_sample_rate: int, target_sam
         return b''
 
 # ------------------------------------------------------------------
-# RAG pipeline bootstrap
+# RAG pipeline bootstrap (REPLACED)
 # ------------------------------------------------------------------
-def build_shared_index() -> EnhancedVectorIndex:
-    index = EnhancedVectorIndex(MODEL_EMBED)
-    root_dir = os.path.dirname(os.path.dirname(__file__))
-    product_json_path = os.path.join(root_dir, "product.json")
-    if os.path.exists(product_json_path):
-        product_docs = load_product_docs_from_json(product_json_path)
-    else:
-        product_docs = create_comprehensive_knowledge_base()
-    index.add_product_docs(product_docs)
-    index.build()
-    return index
 
-def pipeline_factory(*, cache: SemanticCache, memory: Memory) -> EnhancedPipeline:
-    assert state.shared_index is not None, "Shared index not initialized"
-    return EnhancedPipeline(state.shared_index, cache, memory)
+# REMOVED: build_shared_index() is no longer needed.
+
+# NEW: Function to load the store JSON
+def load_store_json() -> StoreJSON:
+    """Loads the product.json data."""
+    # Assumes product.json is in the root 'gemini' folder
+    root_dir = os.path.dirname(os.path.abspath(__file__))
+    product_json_path = os.path.join(root_dir, "..", "product.json")
+    
+    store_data: StoreJSON = {}
+    if os.path.exists(product_json_path):
+        logger.info(f"Loading StoreJSON from {product_json_path}")
+        try:
+            with open(product_json_path, "r") as f:
+                store_data = json.load(f)
+            logger.info(f"Loaded {len(store_data.get('products', []))} products from JSON.")
+        except Exception as e:
+            logger.error(f"Failed to load product.json: {e}")
+            raise
+    else:
+        logger.error(f"product.json not found at {product_json_path}")
+        raise FileNotFoundError(f"product.json not found at {product_json_path}")
+        
+    return store_data
+
+# REPLACED: pipeline_factory now creates a CanvasAgent
+def pipeline_factory() -> CanvasAgent:
+    """Factory to create a new CanvasAgent for a session."""
+    assert state.store_json is not None, "Store JSON not initialized"
+    
+    def on_cache_update(cache: Dict[str, Any]):
+        # This callback can be used for logging or persistence
+        logger.debug(f"CanvasAgent cache updated: {cache}")
+        pass
+        
+    return CanvasAgent(store_json=state.store_json, on_cache_update=on_cache_update)
 
 @app.on_event("startup")
 async def on_startup():
-    state.shared_index = build_shared_index()
+    # REPLACED: Load store JSON instead of building vector index
+    state.store_json = load_store_json()
+    
     state.session_store = SessionStore(shared_pipeline_factory=pipeline_factory)
     for seg in CONTEXT_SEGMENTS:
         logger.info("context_segment_loaded", extra={"speaker": getattr(seg, "speaker", None), "len": len(seg.audio)})
@@ -335,15 +300,25 @@ def _require_session(session_id: Optional[str]):
 
 @app.post("/chat")
 async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
+    """
+    Modified text endpoint to use CanvasAgent.
+    Note: This is non-streaming.
+    """
     assert state.session_store is not None
     _require_session(x_session_id)
     session = await state.session_store.get(x_session_id)  # type: ignore[arg-type]
     if not session:
         raise HTTPException(status_code=401, detail="Invalid session")
     try:
-        result = session.pipeline.handle(req.query)
-        return JSONResponse(result)
+        # Use the CanvasAgent's methods
+        session.pipeline.add("user", req.query)
+        result = await session.pipeline.generate() # This returns RenderSpec
+        if result and result.get("speak"):
+            session.pipeline.add("assistant", result["speak"])
+            
+        return JSONResponse(result or {"error": "agent failed to generate response"})
     except Exception as exc:
+        logger.exception("Chat endpoint error")
         raise HTTPException(status_code=500, detail=str(exc))
 
 # ------------------------------------------------------------------
@@ -357,73 +332,19 @@ async def debug_tts(text: str = "Hello from TTS"):
     return PlainTextResponse("No audio produced", status_code=500)
 
 # ------------------------------------------------------------------
-# WS: /ws/chat (text streaming)
+# WS: /ws/chat (text streaming) - THIS WILL NO LONGER WORK
 # ------------------------------------------------------------------
 @app.websocket("/ws/chat")
 async def ws_chat(websocket: WebSocket):
+    # This endpoint is designed for the RAG pipeline's streaming callback,
+    # which the CanvasAgent does not use.
     await websocket.accept()
-    try:
-        session_id = websocket.headers.get("X-Session-Id") or websocket.query_params.get("session_id")
-        if not session_id:
-            await websocket.close(code=1008)
-            return
-
-        assert state.session_store is not None
-        session = await state.session_store.get(session_id)
-        if not session:
-            await websocket.close(code=1008)
-            return
-
-        loop = asyncio.get_event_loop()
-        queue: asyncio.Queue[str] = asyncio.Queue()
-        tokens_sent = {"n": 0}
-
-        def stream_callback(token: str):
-            try:
-                loop.call_soon_threadsafe(queue.put_nowait, token)
-                loop.call_soon_threadsafe(lambda: tokens_sent.update(n=tokens_sent["n"] + 1))
-            except Exception:
-                pass
-
-        query = websocket.query_params.get("q")
-        if not query:
-            try:
-                msg = await asyncio.wait_for(websocket.receive_text(), timeout=0.05)
-                query = msg
-            except Exception:
-                query = ""
-        if not query:
-            await websocket.close(code=1008)
-            return
-
-        def run_pipeline():
-            result = session.pipeline.handle(query, stream_callback=stream_callback)
-            if tokens_sent["n"] == 0:
-                final_stream = result.get("answer_stream") or [result.get("answer", "")]
-                for part in final_stream:
-                    try:
-                        loop.call_soon_threadsafe(queue.put_nowait, str(part))
-                    except Exception:
-                        break
-
-        task = loop.run_in_executor(None, run_pipeline)
-        while True:
-            if task.done() and queue.empty():
-                break
-            try:
-                token = await asyncio.wait_for(queue.get(), timeout=0.05)
-                await websocket.send_text(token)
-            except asyncio.TimeoutError:
-                pass
-
-        await websocket.close(code=1000)
-
-    except WebSocketDisconnect:
-        return
-    except Exception:
-        with contextlib.suppress(Exception):
-            await websocket.close(code=1011)
-
+    await websocket.send_json({
+        "type": "error", 
+        "data": "This text streaming endpoint is not supported by the CanvasAgent. Use /ws/voice."
+    })
+    await websocket.close(code=1008)
+    return
 
 
 @app.websocket("/ws/voice")
@@ -446,7 +367,8 @@ async def websocket_endpoint(websocket: WebSocket):
         return
 
     # ---- Per-connection state ----
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    # 'messages' list is only for local trimming, agent has its own history
+    messages = [{"role": "system", "content": "CanvasAgent session"}]
     ws_send_lock = asyncio.Lock()
     transcripts_q: asyncio.Queue[str] = asyncio.Queue(maxsize=4)   # user utterances
     events_q: asyncio.Queue[dict] = asyncio.Queue(maxsize=128)     # VAD/recorder events
@@ -463,7 +385,7 @@ async def websocket_endpoint(websocket: WebSocket):
         if len(messages) > max_len:
             del messages[:-max_len]
 
-    # ---------- Worker 1: LLM + TTS ----------
+    # ---------- Worker 1: LLM + TTS (HEAVILY MODIFIED) ----------
     async def llm_worker_main():
         logger.info("llm_worker.start")
         current_turn_task: asyncio.Task | None = None
@@ -471,94 +393,88 @@ async def websocket_endpoint(websocket: WebSocket):
         async def handle_turn(transcript: str):
             turn_id = uuid.uuid4().hex[:8]
             t0 = time.perf_counter()
-            _trim_messages()
+            _trim_messages() # Manages local 'messages' list
 
             # echo user's transcript
             if not await send_json_safe(websocket, {"type": "user_transcript", "data": transcript}, ws_send_lock, logger):
                 stop_event.set(); return
 
-            # stream tokens from pipeline
-            queue: asyncio.Queue[str] = asyncio.Queue()
-            tokens_seen = asyncio.Event()
-            chunker = SentenceChunker()
-
-            def stream_callback(token: str):
-                def _put():
-                    try:
-                        queue.put_nowait(token)
-                        tokens_seen.set()
-                    except asyncio.QueueFull:
-                        pass
-                loop.call_soon_threadsafe(_put)
-
-            def run_pipeline():
-                try:
-                    result = session.pipeline.handle(transcript, stream_callback=stream_callback)
-                    # fallback if no streaming happened
-                    if not tokens_seen.is_set():
-                        final_stream = result.get("answer_stream") or [result.get("answer", "")]
-                        for part in final_stream:
-                            loop.call_soon_threadsafe(queue.put_nowait, str(part))
-                except Exception:
-                    logger.exception("pipeline_error")
-                    loop.call_soon_threadsafe(queue.put_nowait, "__ERROR__")
-
-            task = loop.run_in_executor(None, run_pipeline)
-
-            full_answer_parts: list[str] = []
+            # --- START OF MODIFICATION: Replaced RAG streaming ---
+            
+            # 1. Add user message to agent's internal history
+            # 'session.pipeline' is our CanvasAgent instance
+            session.pipeline.add("user", transcript)
+            
+            # 2. Call the CanvasAgent's generate method
+            # This is a single, non-streaming async call
+            render_spec: Optional[RenderSpec] = None
             try:
-                start = time.perf_counter()
-                while True:
-                    if stop_event.is_set(): break
-                    if (time.perf_counter() - start) > TURN_TIMEOUT_SEC:
-                        logger.warning("turn_timeout", extra={"turn_id": turn_id})
-                        break
-                    if task.done() and queue.empty():
-                        break
+                render_spec = await session.pipeline.generate()
+                if not render_spec:
+                    raise Exception("No render spec returned from agent")
+            except Exception as e:
+                logger.exception(f"CanvasAgent.generate() failed for turn {turn_id}")
+                await send_json_safe(websocket, {"type": "error", "data": "internal_error"}, ws_send_lock, logger)
+                return # End turn
 
+            # 3. Extract speak text and UI component JSON
+            speak_text = (render_spec.get("speak") or "").strip()
+            component_json = {
+                "component": render_spec.get("component"),
+                "props": render_spec.get("props", {})
+            }
+            
+            # 4. Send the new UI component spec to the client
+            #    This is a NEW websocket message type you must handle on your frontend
+            if not await send_json_safe(websocket, {"type": "canvas_update", "data": component_json}, ws_send_lock, logger):
+                stop_event.set(); return
+
+            # 5. Add assistant's "speak" text to agent's internal history
+            if speak_text:
+                session.pipeline.add("assistant", speak_text)
+            
+            # --- END OF MODIFICATION ---
+
+            # The rest of the function streams TTS from 'speak_text'
+            chunker = SentenceChunker()
+            
+            # Send full text as "text_chunk" (since we don't stream text anymore)
+            if speak_text:
+                if not await send_json_safe(websocket, {"type": "text_chunk", "data": speak_text}, ws_send_lock, logger):
+                    stop_event.set(); return
+
+            # 6. Stream TTS based on speak_text
+            if not speak_text:
+                logger.info("turn_done (no speak text)", extra={"turn_id": turn_id})
+                tts_active.clear()
+            
+            try:
+                # Feed the whole speak_text to the chunker
+                for sentence in chunker.feed(speak_text):
+                    if cancel_tts_event.is_set() or stop_event.is_set():
+                        break
                     try:
-                        token = await asyncio.wait_for(queue.get(), timeout=0.05)
-                    except asyncio.TimeoutError:
-                        continue
-
-                    if token == "__ERROR__":
-                        await send_json_safe(websocket, {"type": "error", "data": "internal_error"}, ws_send_lock, logger)
-                        break
-                    if not token:
-                        continue
-
-                    # forward text to client
-                    if not await send_json_safe(websocket, {"type": "text_chunk", "data": token}, ws_send_lock, logger):
-                        stop_event.set(); break
-
-                    full_answer_parts.append(token)
-
-                    # turn tokens into sentences; TTS each sentence
-                    for sentence in chunker.feed(token):
-                        if cancel_tts_event.is_set() or stop_event.is_set():
-                            break
-                        try:
-                            tts_active.set()
-                            audio_chunks = 0
-                            async with aclosing(tts_stream(sentence, segments=CONTEXT_SEGMENTS)) as gen:
-                                async for audio_bytes in gen:
-                                    if cancel_tts_event.is_set() or stop_event.is_set():
-                                        break
-                                    if not audio_bytes or len(audio_bytes) <= MIN_WAV_BYTES:
-                                        continue  # skip invalid/tiny WAVs
-                                    ok = await send_json_safe(
-                                        websocket,
-                                        {"type": "audio_chunk", "data": base64.b64encode(audio_bytes).decode("utf-8")},
-                                        ws_send_lock, logger
-                                    )
-                                    if not ok:
-                                        stop_event.set(); break
-                                    audio_chunks += 1
-                            logger.info("TTS: sentence_done chunks_sent=%d", audio_chunks)
-                        except Exception:
-                            logger.exception("tts_stream_error")
-                        finally:
-                            tts_active.clear()
+                        tts_active.set()
+                        audio_chunks = 0
+                        async with aclosing(tts_stream(sentence, segments=CONTEXT_SEGMENTS)) as gen:
+                            async for audio_bytes in gen:
+                                if cancel_tts_event.is_set() or stop_event.is_set():
+                                    break
+                                if not audio_bytes or len(audio_bytes) <= MIN_WAV_BYTES:
+                                    continue  # skip invalid/tiny WAVs
+                                ok = await send_json_safe(
+                                    websocket,
+                                    {"type": "audio_chunk", "data": base64.b64encode(audio_bytes).decode("utf-8")},
+                                    ws_send_lock, logger
+                                )
+                                if not ok:
+                                    stop_event.set(); break
+                                audio_chunks += 1
+                        logger.info("TTS: sentence_done chunks_sent=%d", audio_chunks)
+                    except Exception:
+                        logger.exception("tts_stream_error")
+                    finally:
+                        tts_active.clear()
 
                 # flush tail (optional)
                 if not cancel_tts_event.is_set() and not stop_event.is_set():
@@ -587,7 +503,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         finally:
                             tts_active.clear()
 
-                final_text = "".join(full_answer_parts).strip()
+                final_text = speak_text
                 await send_json_safe(websocket, {"type": "assistant_transcript", "data": final_text}, ws_send_lock, logger)
                 await send_json_safe(websocket, {"type": "turn_end"}, ws_send_lock, logger)
                 messages.append({"role": "user", "content": transcript})
@@ -694,16 +610,26 @@ async def websocket_endpoint(websocket: WebSocket):
                     rec.text(full_sentence_callback)
                 except Exception as e:
                     logger.error(f"Recorder error: {e}")
-                    break
+                    time.sleep(0.1) # prevent hot-loop
+                    # break # Option to stop the thread on error
+            logger.info("Recorder worker loop exited.")
         finally:
             recorder_ready.set()
+            if recorder:
+                recorder.shutdown()
+                recorder = None
+            logger.info("Recorder worker thread finished.")
+
 
     recorder_thread = threading.Thread(target=recorder_worker, args=(loop,), daemon=True)
     recorder_thread.start()
 
     # ---------- Main receive loop ----------
     try:
-        recorder_ready.wait(timeout=2.0)
+        if not recorder_ready.wait(timeout=5.0):
+            logger.error("Recorder thread failed to start in time.")
+            raise Exception("Recorder failed")
+        
         llm_task = asyncio.create_task(llm_worker_main())
         event_task = asyncio.create_task(event_sender())
 
@@ -754,6 +680,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
     finally:
         # ---- Cleanup ----
+        logger.info("Starting websocket cleanup...")
         stop_event.set()
         cancel_tts_event.set()
         for q, sentinel in ((transcripts_q, None), (events_q, None)):
@@ -770,24 +697,13 @@ async def websocket_endpoint(websocket: WebSocket):
             recorder_thread.join(timeout=2.0)
 
         # cancel background tasks
-        for t in [locals().get("llm_task"), locals().get("event_task")]:
-            if t:
-                t.cancel()
+        all_tasks = [t for t in [locals().get("llm_task"), locals().get("event_task")] if t]
+        for t in all_tasks:
+            t.cancel()
         with contextlib.suppress(Exception):
-            await asyncio.gather(*[t for t in [locals().get("llm_task"), locals().get("event_task")] if t],
-                                 return_exceptions=True)
+            await asyncio.gather(*all_tasks, return_exceptions=True)
 
         if websocket.client_state == WebSocketState.CONNECTED:
             with contextlib.suppress(Exception):
                 await websocket.close(code=1000)
         logger.info("voice_ws.cleaned_up")
-
-
-
-
-
-
-
-
-
-
