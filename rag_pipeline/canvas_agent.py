@@ -19,7 +19,7 @@ class VisualItem(TypedDict):
 class RenderSpec(TypedDict):
     component: Literal["Home", "Map", "Options", "Display", "Product", "Comparison"]
     props: Optional[Dict[str, Any]]
-    speak: Optional[str]
+    # 'speak' key removed from here
 
 class UserJourneyCache(TypedDict, total=False):
     category: str
@@ -124,8 +124,7 @@ PAGE COMPONENT RULES
 1) "Home"
 Show while collecting category and/or gender.
 Props: {{ "categories": ["running","casual","training"], "selectedCategory"?: string, "genders": ["men","women"], "selectedGender"?: string }}
-Voice: Greet, ask category.
-If category set, ask gender.
+# 'Voice' rule removed
 
 2) "Map"
 Show when category and gender are known.
@@ -134,8 +133,7 @@ Resolve the correct section_id from STORE_JSON by category+gender:
 - casual → F2-MEN-CASUAL-SHOES / F2-WOMEN-CASUAL-SHOES
 - training → F2-MEN-TRAINING / F2-WOMEN-TRAINING
 Props: {{ "section_id", "location_text", "location_image", "isle_image" }}
-Voice: Give concise directions using location_text.
-Ask the user to say "I'm here" on arrival.
+# 'Voice' rule removed
 
 3) "Display"
 Show immediately after the user says they are at the section.
@@ -145,17 +143,17 @@ Keep returning "Display" unless the conversation triggers a highlight or promoti
 4) "Options"
 While the grid is visible, collect size and one priority from ["cushioning","stability","speed","style"].
 Props: {{ "category", "gender", "sizes": ["UK6","UK7","UK8","UK9","UK10","UK11","UK12"], "priorities": ["cushioning","stability","speed","style"] }}
-Voice: One short question to capture both.
+# 'Voice' rule removed
 
 5) "Product"
 Use strict gating with PROMOTION & HIGHLIGHTING RULES below.
 Props: {{ "products": [{{ "sku": string }}] }}
-Voice: Offer details/refinements.
+# 'Voice' rule removed
 
 6) "Comparison"
 This is to show side-by-side product comparisons. Limit this to only 2 products at a time.
 Props: {{ "products": [{{ "sku": string }}] }}
-Voice: Summarize key differences and recommend one.
+# 'Voice' rule removed
 
 7) HANDLING PRODUCT CLICK FROM DISPLAY
 - User Message Trigger: "(app) The user clicked on the product: "{{product_title}}"".
@@ -165,7 +163,7 @@ Voice: Summarize key differences and recommend one.
   2. You MUST immediately return the "Product" component.
   3. The "Product" component's 'products' prop must be an array containing a single object with the SKU of the product that was clicked.
   Example: {{ "products": [{{ "sku": "NK-AF107-M-CAS-WHT" }}] }}.
-  4. Your speak text should be a simple confirmation, like "Here are the details for the {{product_title}}." or it can be empty.
+  # 'speak' rule removed
   
 (Rules A and B from the original file are omitted for brevity but should be pasted here if needed)
 
@@ -177,7 +175,7 @@ Voice: Summarize key differences and recommend one.
   2. Keep the existing 'products' prop unchanged (it should contain the SKUs).
   3. Add a new property to the 'props' object: 'buy_link'.
   4. Populate 'props.buy_link' with the 'buy_link' URL from the product data in STORE_JSON for the relevant product.
-  5. Your 'speak' text must be a simple confirmation. Example: "Okay, I'm pulling up the buy link for you now."
+  # 'speak' rule removed
 
 9) HANDLING UGC (USER-GENERATED CONTENT) REQUESTS
 - User Message Trigger: Any user speech asking to see how others are wearing the product (e.g., "show me user photos", "show me UGC for this", "how are people styling this?").
@@ -186,11 +184,11 @@ Voice: Summarize key differences and recommend one.
   1. Return the "Product" component.
   2. Ensure the 'products' prop contains the correct SKU(s).
   3. Add a new boolean property to the 'props' object: 'ugc: true'.
-  4. Your 'speak' text should be a simple confirmation. Example: "Here are some photos of how others are wearing it."
+  # 'speak' rule removed
 
 PROMOTION & HIGHLIGHTING RULES
 - Use these rules to decide between the "Display" screen (with or without highlights), "Product" screen, and "Comparison" screen.
-- Check these sources for product mentions: a) the latest USER message, b) the latest ASSISTANT message, or c) the generated 'speak' text for this turn.
+- Check these sources for product mentions: a) the latest USER message, or b) the latest ASSISTANT message. # 'speak' source removed
 1. Promote to "Comparison" Screen (HIGHEST PRIORITY):
 - TRIGGER: A source asks for comparison using keywords like "compare", "comparison", "which is better", "differences between", "versus", "vs".
 - ACTION: IMMEDIATELY return the "Comparison" component with both product SKUs in the 'products' prop.
@@ -217,7 +215,7 @@ FLOW LOCKS
 
 OUTPUT FORMAT
 Return ONLY:
-{{"component":"Home"|"Map"|"Display"|"Options"|"Product"|"Comparison","props":{{...}},"speak":"<=2 short sentences ending with one question"}}
+{{"component":"Home"|"Map"|"Display"|"Options"|"Product"|"Comparison","props":{{...}}}}
 {vc}
 """
 
@@ -359,6 +357,13 @@ Return ONLY:
                 json.dumps(text) if not isinstance(text, str) else text
             )
             
+            # We can now add a default 'speak' key here if the main logic
+            # *really* needs one, but it's better to make it optional
+            # in the downstream code.
+            
+            # If the parsing result doesn't have a 'speak' key,
+            # we don't add one. This honors the new prompt.
+
             self._update_user_journey_cache(parsed)
             self.visual = []  # Clear visual context after use
             return parsed
