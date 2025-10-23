@@ -43,6 +43,7 @@ class CanvasAgent:
     """
     Python port of the TypeScript CanvasAgent.
     This agent controls UI state by calling an LLM with a large, rule-based prompt.
+    It no longer generates speech.
     """
     def __init__(
         self,
@@ -101,7 +102,7 @@ class CanvasAgent:
         # (All rules from the TS file are copied here)
         return f"""ROLE
 You are a canvas selector for an in-store Nike assistant.
-Choose exactly one React screen and props for each turn.
+Choose exactly one React screen and props for each turn based on the conversation.
 
 {journey_context}
 {recent_context}
@@ -124,7 +125,6 @@ PAGE COMPONENT RULES
 1) "Home"
 Show while collecting category and/or gender.
 Props: {{ "categories": ["running","casual","training"], "selectedCategory"?: string, "genders": ["men","women"], "selectedGender"?: string }}
-# 'Voice' rule removed
 
 2) "Map"
 Show when category and gender are known.
@@ -133,27 +133,23 @@ Resolve the correct section_id from STORE_JSON by category+gender:
 - casual → F2-MEN-CASUAL-SHOES / F2-WOMEN-CASUAL-SHOES
 - training → F2-MEN-TRAINING / F2-WOMEN-TRAINING
 Props: {{ "section_id", "location_text", "location_image", "isle_image" }}
-# 'Voice' rule removed
 
 3) "Display"
 Show immediately after the user says they are at the section.
 Props: {{ "section_id" }}
 Keep returning "Display" unless the conversation triggers a highlight or promotion per the rules below.
 
-4) "Options"
+4. "Options"
 While the grid is visible, collect size and one priority from ["cushioning","stability","speed","style"].
 Props: {{ "category", "gender", "sizes": ["UK6","UK7","UK8","UK9","UK10","UK11","UK12"], "priorities": ["cushioning","stability","speed","style"] }}
-# 'Voice' rule removed
 
 5) "Product"
 Use strict gating with PROMOTION & HIGHLIGHTING RULES below.
 Props: {{ "products": [{{ "sku": string }}] }}
-# 'Voice' rule removed
 
 6) "Comparison"
 This is to show side-by-side product comparisons. Limit this to only 2 products at a time.
 Props: {{ "products": [{{ "sku": string }}] }}
-# 'Voice' rule removed
 
 7) HANDLING PRODUCT CLICK FROM DISPLAY
 - User Message Trigger: "(app) The user clicked on the product: "{{product_title}}"".
@@ -163,7 +159,6 @@ Props: {{ "products": [{{ "sku": string }}] }}
   2. You MUST immediately return the "Product" component.
   3. The "Product" component's 'products' prop must be an array containing a single object with the SKU of the product that was clicked.
   Example: {{ "products": [{{ "sku": "NK-AF107-M-CAS-WHT" }}] }}.
-  # 'speak' rule removed
   
 (Rules A and B from the original file are omitted for brevity but should be pasted here if needed)
 
@@ -175,7 +170,6 @@ Props: {{ "products": [{{ "sku": string }}] }}
   2. Keep the existing 'products' prop unchanged (it should contain the SKUs).
   3. Add a new property to the 'props' object: 'buy_link'.
   4. Populate 'props.buy_link' with the 'buy_link' URL from the product data in STORE_JSON for the relevant product.
-  # 'speak' rule removed
 
 9) HANDLING UGC (USER-GENERATED CONTENT) REQUESTS
 - User Message Trigger: Any user speech asking to see how others are wearing the product (e.g., "show me user photos", "show me UGC for this", "how are people styling this?").
@@ -184,11 +178,10 @@ Props: {{ "products": [{{ "sku": string }}] }}
   1. Return the "Product" component.
   2. Ensure the 'products' prop contains the correct SKU(s).
   3. Add a new boolean property to the 'props' object: 'ugc: true'.
-  # 'speak' rule removed
 
 PROMOTION & HIGHLIGHTING RULES
 - Use these rules to decide between the "Display" screen (with or without highlights), "Product" screen, and "Comparison" screen.
-- Check these sources for product mentions: a) the latest USER message, or b) the latest ASSISTANT message. # 'speak' source removed
+- Check these sources for product mentions: a) the latest USER message, or b) the latest ASSISTANT message.
 1. Promote to "Comparison" Screen (HIGHEST PRIORITY):
 - TRIGGER: A source asks for comparison using keywords like "compare", "comparison", "which is better", "differences between", "versus", "vs".
 - ACTION: IMMEDIATELY return the "Comparison" component with both product SKUs in the 'products' prop.
@@ -327,7 +320,7 @@ Return ONLY:
 
     async def generate(self) -> Optional[RenderSpec]:
         messages = self._build_messages()
-        prompt = self._to_prompt_string(messages)
+        prompt = self.to_prompt_string(messages)
         
         headers = {
             "Content-Type": "application/json",
@@ -357,13 +350,6 @@ Return ONLY:
                 json.dumps(text) if not isinstance(text, str) else text
             )
             
-            # We can now add a default 'speak' key here if the main logic
-            # *really* needs one, but it's better to make it optional
-            # in the downstream code.
-            
-            # If the parsing result doesn't have a 'speak' key,
-            # we don't add one. This honors the new prompt.
-
             self._update_user_journey_cache(parsed)
             self.visual = []  # Clear visual context after use
             return parsed
