@@ -757,7 +757,7 @@ async def websocket_endpoint(websocket: WebSocket):
             rag_future = loop.run_in_executor(None, functools.partial(rag_pipeline.handle, transcript, _stream_cb))
 
             # -------- chunker consumer: tokens -> chunks -> tts_q --------
-            chunker = SentenceChunker()
+            chunker = SentenceChunker( min_chunk_words= 1, max_chunk_words= 11)
 
             async def chunker_consumer():
                 buf = []

@@ -310,6 +310,74 @@ async def tts_stream(text: str, segments: list[Segment] | None = None):
 # ------------------------------------------------------------------
 # App + logging
 # ------------------------------------------------------------------
+
+
+
+'''ALTOGETHER SCRIPT'''
+
+# async def tts_stream_full(text: str, segments: list[Segment] | None = None):
+#     """
+#     Async generator that yields **one** WAV (entire utterance).
+#     Easiest approach: collect frames in RAM, then write a single WAV.
+#     """
+#     if not text:
+#         return
+#     try:
+#         if _device == "cuda" and torch.cuda.is_available():
+#             torch.cuda.empty_cache()
+#             torch.cuda.synchronize()
+
+#         context = segments if segments is not None else CONTEXT_SEGMENTS
+#         max_ms = _estimate_max_ms(text)
+#         sr = tts_generator.sample_rate
+
+#         frames = []  # list of float32 numpy arrays
+
+#         for chunk in tts_generator.generate_stream(
+#             text=text,
+#             speaker=SPEAKER,
+#             context=context,
+#             max_audio_length_ms=max_ms,
+#             temperature=TEMPERATURE,
+#             topk=TOPK,
+#         ):
+#             if not isinstance(chunk, torch.Tensor):
+#                 continue
+#             if chunk.numel() < 100 or torch.isnan(chunk).any():
+#                 continue
+#             x = chunk.detach().cpu().float().numpy()
+#             frames.append(x)
+
+#         if not frames:
+#             logger.error("TTS: no audio produced for text=%r", text[:120])
+#             return
+
+#         # Concatenate and (optionally) normalize lightly for consistent loudness
+#         audio = np.concatenate(frames, dtype=np.float32)
+#         # optional RMS leveling
+#         # rms = float(np.sqrt(np.mean(audio**2)) + 1e-8)
+#         # if rms > 1e-4:
+#         #     audio = np.clip(audio * (0.05 / rms), -1.0, 1.0)
+
+#         buf = io.BytesIO()
+#         sf.write(buf, audio, sr, format="WAV")
+#         data = buf.getvalue()
+#         buf.close()
+
+#         if len(data) > MIN_WAV_BYTES:
+#             yield data
+#         else:
+#             logger.warning("TTS: final WAV too small (%d bytes)", len(data))
+
+#     except Exception:
+#         logger.error("TTS(full): exception\n%s", traceback.format_exc())
+#         return
+
+'''Altogether Script'''
+
+
+
+
 app = FastAPI(title="Canvas Agent API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
@@ -581,7 +649,7 @@ async def ws_chat(websocket: WebSocket):
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     logger.info("voice_ws.accepted")
-
+    start_time = time.time()
     loop = asyncio.get_running_loop()
 
     # ---- Session guard ----
@@ -641,9 +709,13 @@ async def websocket_endpoint(websocket: WebSocket):
             speak_text = ""
             try:
                 loop = asyncio.get_running_loop()
+                time_for_rag_start = time.perf_counter()    
+                logger.info(f"Calling RAG Pipeline .handle() for turn {turn_id}")
                 rag_result = await loop.run_in_executor(
                     None, functools.partial(rag_pipeline.handle, transcript)
                 )
+                # answer_stream =rag_result.get("answer_streamed")  # discard streamed answer if any
+                logger.info(f"RAG Pipeline .handle() completed for turn {turn_id} in {time.perf_counter() - time_for_rag_start:.2f}s")
                 speak_text = (rag_result.get("answer") or "").strip()
                 
                 # Optional: Log RAG metadata
@@ -668,15 +740,18 @@ async def websocket_endpoint(websocket: WebSocket):
             
             # 3. Call the CanvasAgent to get the UI update
             render_spec: Optional[RenderSpec] = None
+
             try:
+                time_for_canvas_start = time.perf_counter()
                 render_spec = await canvas_agent.generate()
+                logger.info(f"CanvasAgent.generate() completed for turn {turn_id} in {time.perf_counter() - time_for_canvas_start:.2f}s")
                 if not render_spec:
                     raise Exception("No render spec returned from agent")
             except Exception as e:
                 logger.exception(f"CanvasAgent.generate() failed for turn {turn_id}")
                 await send_json_safe(websocket, {"type": "error", "data": "canvas_agent_error"}, ws_send_lock, logger)
                 # Don't return here; we might still have speak_text to say
-                
+            
             # 4. Extract UI component JSON
             # speak_text is already known from step 1
             if render_spec:
@@ -720,12 +795,15 @@ async def websocket_endpoint(websocket: WebSocket):
             
             try:
                 # Feed the whole speak_text to the chunker
+                time_for_tts_start = time.perf_counter()
                 for sentence in chunker.feed(speak_text):
+
                     if cancel_tts_event.is_set() or stop_event.is_set():
                         break
                     try:
                         tts_active.set()
                         audio_chunks = 0
+                        logger.info("TTS sentence is %r", sentence)
                         async with aclosing(tts_stream(sentence, segments=CONTEXT_SEGMENTS)) as gen:
                             async for audio_bytes in gen:
                                 if cancel_tts_event.is_set() or stop_event.is_set():
@@ -741,6 +819,7 @@ async def websocket_endpoint(websocket: WebSocket):
                                     stop_event.set(); break
                                 audio_chunks += 1
                         logger.info("TTS: sentence_done chunks_sent=%d", audio_chunks)
+                        logger.info(f"TTS streaming for sentence completed in {time.perf_counter() - time_for_tts_start:.2f}s")
                     except Exception:
                         logger.exception("tts_stream_error")
                     finally:

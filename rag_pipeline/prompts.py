@@ -265,8 +265,11 @@ def get_professional_system_prompt(category: str, allow_direct_answer: bool = Fa
 
     guidance_lines = ["\n"] + guidance_common + guidance_mode
 
-    return f"{base_prompt} {specific_prompt} " + "\n".join(guidance_lines)
-
+    x = f"{base_prompt} {specific_prompt} " + "\n".join(guidance_lines)
+    print("System Prompt START!-----------")
+    print(x)
+    print("System Prompt END!-----------")
+    return x
 
 # -----------------
 # Public API export
