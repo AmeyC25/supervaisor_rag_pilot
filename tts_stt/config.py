@@ -15,13 +15,18 @@ transcripts = [
 
     "That's a great question, Both have excellent zoom but they excel in different ways",
     "The Pixel 9 Pro XL often uses its AI to produce incredibly sharp digitally enhanced zoom photos, the iphone 15 pro on the other hand is known for its high quality optical zoom",
+    "Could you clarify what products are you interested in",
+    "Would you like to know about its ingredients or price",
+
 ]
-speakers = [0, 0]
+speakers = [0, 0, 0, 0]
 
 audio_paths = [
 
     str(ASSETS_DIR / "Bot2.wav"),
     str(ASSETS_DIR / "Bot3.wav"),
+    str(ASSETS_DIR / "bot4.wav"),
+    str(ASSETS_DIR / "BOT5.wav")
 ]
 
 for path in audio_paths:
