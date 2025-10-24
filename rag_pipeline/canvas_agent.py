@@ -35,8 +35,12 @@ StoreJSON = Dict[str, Any]
 # --- Environment/Config ---
 
 # Make sure these environment variables are set in your .env or Docker environment
-VERTEX_URL = os.environ.get("EXPO_PUBLIC_VERTEX_URL", "https://your-vertex-api-endpoint.com")
-PIXEL_TOKEN = os.environ.get("EXPO_PUBLIC_PIXEL_TOKEN", "your-pixel-token")
+# VERTEX_URL = os.getenv("EXPO_PUBLIC_VERTEX_URL")
+VERTEX_URL = 'https://one-for-all2-dot-pixel-launch-demo-guides.uc.r.appspot.com/vertex'
+#  = os.environ.get(, "https://your-vertex-api-endpoint.com")
+# PIXEL_TOKEN = os.getenv("EXPO_PUBLIC_PIXEL_TOKEN")
+
+PIXEL_TOKEN  = 'roHqvjIasH1ObECaeP_xdQ'
 GEMINI_MODEL = "gemini-2.5-flash"
 
 class CanvasAgent:
@@ -87,13 +91,13 @@ class CanvasAgent:
         visible_products_str = json.dumps(visible_products) if visible_products else "none"
 
         vc_lines = [f'- "{v["label"]}" (p={v["prob"]:.2f})' for v in visual]
-        vc = f"VISUAL CONTEXT:\n{'\n'.join(vc_lines)}" if visual else "VISUAL CONTEXT: none"
+        vc = f"VISUAL CONTEXT:{''.join(vc_lines)}" if visual else "VISUAL CONTEXT: none"
 
         journey_context = f"USER JOURNEY CACHE (USER'S PROGRESS):\n{json.dumps(self.user_journey_cache, indent=2)}\n"
 
         recent_lines = [f'- {m["role"].upper()}: {m["content"]}' for m in recent]
         recent_context = (
-            f"RECENT MESSAGES (latest last, up to 5):\n{'\n'.join(recent_lines)}\n"
+            f"RECENT MESSAGES (latest last, up to 5):\n" + "\n".join(recent_lines) + "\n"
             if recent
             else "RECENT MESSAGES: none\n"
         )
@@ -320,7 +324,7 @@ Return ONLY:
 
     async def generate(self) -> Optional[RenderSpec]:
         messages = self._build_messages()
-        prompt = self.to_prompt_string(messages)
+        prompt = self._to_prompt_string(messages)
         
         headers = {
             "Content-Type": "application/json",

@@ -295,9 +295,10 @@ class EnhancedPipeline:
                 full_tokens,
             )
         )
+        allow_direct_answer = True
 
         if intent == "chitchat":
-            system = get_professional_system_prompt(cat)
+            system = get_professional_system_prompt(cat, allow_direct_answer=allow_direct_answer)
             prompt = build_professional_answer_prompt(st.rolling_summary, last_k, user_q)
             answer, gen_dt, first_latency = llm_generate(
                 MODEL_SMALL,
@@ -332,7 +333,6 @@ class EnhancedPipeline:
             }
 
         # Prepare context reuse based on similarity decision
-        allow_direct_answer = False
         top_recommendations: List[Dict[str, Any]] = []
         forced_tool_result: Optional[Dict[str, Any]] = None
 

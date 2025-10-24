@@ -82,6 +82,33 @@ if _device != DEVICE:
 
 tts_generator: Generator = load_csm_1b("cuda")
 
+
+
+
+# Tunables for streaming behavior
+_PACKET_MS = 600         # target duration per emitted WAV yield (~0.6s)
+_MIN_PACKET_MS = 300     # never emit smaller than this unless flushing tail
+_MAX_PACKET_MS = 1200    # allow bigger packets to reduce yield churn under bursty model chunks
+_FADE_MS = 0             # 0 = off; set small (e.g. 3–5) only if you ever hear clicks
+_USE_EMA_LEVELING = True # stabilize loudness a bit between yields
+_EMA_ALPHA = 0.15        # 0..1; lower = smoother/slower changes
+_TARGET_RMS = 0.05       # ~ -26 dBFS target energy (tweak to taste)
+_EPS = 1e-8
+
+def _apply_optional_fades(x: np.ndarray, sr: int, fade_ms: int) -> None:
+    """In-place very short fade-in/out to reduce clicks (disabled by default)."""
+    if fade_ms <= 0:
+        return
+    n = int(sr * fade_ms / 1000)
+    if n < 2 or x.size < 2*n:
+        return
+    # linear ramps
+    ramp_in  = np.linspace(0.0, 1.0, n, endpoint=True, dtype=np.float32)
+    ramp_out = ramp_in[::-1]
+    x[:n]  *= ramp_in
+    x[-n:] *= ramp_out
+
+
 def _estimate_max_ms(text: str,
                      wpm: int = 170,
                      headroom: float = 1.25,
@@ -93,11 +120,19 @@ def _estimate_max_ms(text: str,
     est = int((n_words / max(wpm, 1)) * 60_000 * headroom)
     return max(min_ms, min(est, max_ms))
 
+
+def _ema_level(current: float, prev: float | None) -> float:
+    if prev is None:
+        return current
+    return _EMA_ALPHA * current + (1.0 - _EMA_ALPHA) * prev
+
 async def tts_stream(text: str, segments: list[Segment] | None = None):
     """
     Async generator of WAV bytes.
-    - max_audio_length_ms is dynamic based on word count.
+    - Groups multiple model frames into ~600ms packets → far fewer mini-WAVs.
+    - Keeps context stable. Uses dynamic-but-bounded max length.
     - Skips invalid/tiny/NaN chunks.
+    - Optional EMA RMS leveling for consistent perceived loudness.
     """
     if not text:
         return
@@ -106,15 +141,65 @@ async def tts_stream(text: str, segments: list[Segment] | None = None):
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
 
+        # 1) Conditioning & duration
+        context = segments if segments is not None else CONTEXT_SEGMENTS
         max_ms = _estimate_max_ms(text)
-        yielded = 0
-        logger.info("TTS: start text_len=%d words=%d max_ms=%d",
-                    len(text), len(text.split()), max_ms)
+        # sensible bounds
+        if max_ms < 1500:   max_ms = 1500
+        if max_ms > 120_000: max_ms = 120_000
 
+        sr = tts_generator.sample_rate
+        target_packet = int(sr * _PACKET_MS / 1000)
+        min_packet    = int(sr * _MIN_PACKET_MS / 1000)
+        max_packet    = int(sr * _MAX_PACKET_MS / 1000)
+
+        logger.info("TTS: start text_len=%d words=%d max_ms=%d packet_ms~%d",
+                    len(text), len(text.split()), max_ms, _PACKET_MS)
+
+        # 2) Accumulate model chunks, emit as larger WAV packets
+        buf = []             # list[np.ndarray float32]
+        buf_samples = 0
+        yielded = 0
+        ema_rms: float | None = None
+
+        def _emit_packet(arr: np.ndarray):
+            nonlocal yielded, ema_rms
+            if arr.size == 0:
+                return None
+            # Optional EMA leveling (light touch)
+            if _USE_EMA_LEVELING:
+                rms = float(np.sqrt(np.mean(np.square(arr), dtype=np.float32)) + _EPS)
+                ema_rms = _ema_level(rms, ema_rms)
+                # bring EMA RMS toward target gently
+                if ema_rms > _EPS:
+                    gain = _TARGET_RMS / ema_rms
+                    # clamp gain to avoid pumping
+                    gain = float(np.clip(gain, 0.5, 2.0))
+                    arr = np.clip(arr * gain, -1.0, 1.0)
+
+            # Optional micro fades (disabled by default)
+            if _FADE_MS > 0:
+                _apply_optional_fades(arr, sr, _FADE_MS)
+
+            # Encode one WAV
+            mem = io.BytesIO()
+            sf.write(mem, arr.astype(np.float32), sr, format="WAV")
+            data = mem.getvalue()
+            mem.close()
+
+            if len(data) > MIN_WAV_BYTES:
+                yielded += 1
+                logger.debug("TTS: yield packet bytes=%d samples=%d", len(data), arr.size)
+                return data
+            else:
+                logger.warning("TTS: too-small WAV packet (%d bytes)", len(data))
+                return None
+
+        # 3) Stream from model
         for chunk in tts_generator.generate_stream(
             text=text,
             speaker=SPEAKER,
-            context=segments or [],
+            context=context,
             max_audio_length_ms=max_ms,
             temperature=TEMPERATURE,
             topk=TOPK,
@@ -124,23 +209,39 @@ async def tts_stream(text: str, segments: list[Segment] | None = None):
             if chunk.numel() < 100 or torch.isnan(chunk).any():
                 continue
 
-            buf = io.BytesIO()
-            try:
-                sf.write(
-                    buf,
-                    chunk.detach().cpu().float().numpy(),
-                    tts_generator.sample_rate,
-                    format="WAV",
-                )
-                data = buf.getvalue()
-                if len(data) > MIN_WAV_BYTES:
-                    yielded += 1
-                    logger.debug("TTS: yield chunk bytes=%d", len(data))
-                    yield data
-                else:
-                    logger.warning("TTS: too-small WAV chunk (%d bytes)", len(data))
-            finally:
-                buf.close()
+            x = chunk.detach().cpu().float().numpy()  # [-1,1] float32 mono
+            buf.append(x)
+            buf_samples += x.shape[0]
+
+            # Emit when we’ve got enough for a smooth packet
+            if buf_samples >= target_packet or buf_samples >= max_packet:
+                # concatenate and (optionally) split remainder if excessively long
+                packet = np.concatenate(buf, dtype=np.float32) if len(buf) > 1 else buf[0]
+                buf.clear()
+                buf_samples = 0
+
+                # If the packet got too big, sub-slice into ~target_packet sized parts
+                start = 0
+                plen = packet.shape[0]
+                while plen - start > 0:
+                    take = min(target_packet, plen - start)
+                    # avoid ultra tiny emits (unless it's last piece)
+                    if take < min_packet and (plen - start) > min_packet:
+                        take = min_packet
+                    sub = packet[start:start+take].copy()
+                    start += take
+                    wav_bytes = _emit_packet(sub)
+                    if wav_bytes is not None:
+                        yield wav_bytes
+
+        # 4) Flush tail
+        if buf_samples > 0:
+            packet = np.concatenate(buf, dtype=np.float32) if len(buf) > 1 else buf[0]
+            buf.clear()
+            sub = packet.copy()
+            wav_bytes = _emit_packet(sub)
+            if wav_bytes is not None:
+                yield wav_bytes
 
         if yielded == 0:
             logger.error("TTS: no audio produced for text=%r", text[:120])
@@ -148,6 +249,64 @@ async def tts_stream(text: str, segments: list[Segment] | None = None):
     except Exception:
         logger.error("TTS: exception\n%s", traceback.format_exc())
         return
+
+
+# async def tts_stream(text: str, segments: list[Segment] | None = None):
+#     """
+#     Async generator of WAV bytes.
+#     - max_audio_length_ms is dynamic based on word count.
+#     - Skips invalid/tiny/NaN chunks.
+#     """
+#     if not text:
+#         return
+#     try:
+#         if _device == "cuda" and torch.cuda.is_available():
+#             torch.cuda.empty_cache()
+#             torch.cuda.synchronize()
+
+#         max_ms = _estimate_max_ms(text)
+#         yielded = 0
+#         logger.info("TTS: start text_len=%d words=%d max_ms=%d",
+#                     len(text), len(text.split()), max_ms)
+
+#         for chunk in tts_generator.generate_stream(
+#             text=text,
+#             speaker=SPEAKER,
+#             context=segments or [],
+#             max_audio_length_ms=max_ms,
+#             temperature=TEMPERATURE,
+#             topk=TOPK,
+#         ):
+#             if not isinstance(chunk, torch.Tensor):
+#                 continue
+#             if chunk.numel() < 100 or torch.isnan(chunk).any():
+#                 continue
+            
+
+#             buf = io.BytesIO()
+#             try:
+#                 sf.write(
+#                     buf,
+#                     chunk.detach().cpu().float().numpy(),
+#                     tts_generator.sample_rate,
+#                     format="WAV",
+#                 )
+#                 data = buf.getvalue()
+#                 if len(data) > MIN_WAV_BYTES:
+#                     yielded += 1
+#                     logger.debug("TTS: yield chunk bytes=%d", len(data))
+#                     yield data
+#                 else:
+#                     logger.warning("TTS: too-small WAV chunk (%d bytes)", len(data))
+#             finally:
+#                 buf.close()
+
+#         if yielded == 0:
+#             logger.error("TTS: no audio produced for text=%r", text[:120])
+
+#     except Exception:
+#         logger.error("TTS: exception\n%s", traceback.format_exc())
+#         return
 # ------------------------------------------------------------------
 # App + logging
 # ------------------------------------------------------------------
