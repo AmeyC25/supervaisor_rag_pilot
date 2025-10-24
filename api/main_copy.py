@@ -789,8 +789,14 @@ async def websocket_endpoint(websocket: WebSocket):
                     try:
                         tts_active.set()
                         audio_chunks = 0
+                        gen_chunk_count = 0
+                        time_for_tts_start = time.perf_counter()
                         async with aclosing(tts_stream(ch, segments=CONTEXT_SEGMENTS)) as gen:
+
                             async for audio_bytes in gen:
+                                if gen_chunk_count == 0:
+                                    logger.info("time for first chunk of tts to_tts_start_ms=%d", int((time.perf_counter()-time_for_tts_start)*1000))
+                                    gen_chunk_count += 1
                                 if cancel_tts_event.is_set() or stop_event.is_set():
                                     break
                                 if not audio_bytes or len(audio_bytes) <= MIN_WAV_BYTES:
