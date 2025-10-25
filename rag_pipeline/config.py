@@ -9,6 +9,7 @@ import os
 MODEL_EMBED = "text-embedding-3-small"
 MODEL_SMALL = "gpt-4o-mini"
 MODEL_MAIN = "gpt-4o"
+MODEL_AUDIO = "gpt-4o-audio-preview"
 
 MAX_PROMPT_TOKENS = 4096
 SUMMARIZE_THRESHOLD_TOKENS = 1024

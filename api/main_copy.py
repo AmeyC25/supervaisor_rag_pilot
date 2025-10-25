@@ -730,7 +730,6 @@ async def ws_chat(websocket: WebSocket):
     })
     await websocket.close(code=1008)
     return
-
 @app.websocket("/ws/voice")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
@@ -755,9 +754,9 @@ async def websocket_endpoint(websocket: WebSocket):
     ws_send_lock = asyncio.Lock()
     transcripts_q: asyncio.Queue[str] = asyncio.Queue(maxsize=4)   # user utterances
     events_q: asyncio.Queue[dict] = asyncio.Queue(maxsize=128)     # VAD/recorder events
-    cancel_tts_event = asyncio.Event()                             # cancel ongoing TTS
+    cancel_tts_event = asyncio.Event()                             # now: cancel OpenAI audio stream (UI-only signal)
     stop_event = asyncio.Event()                                   # connection teardown
-    tts_active = asyncio.Event()                                   # true while we are streaming TTS
+    tts_active = asyncio.Event()                                   # kept for barge-in semantics
 
     recorder = None
     recorder_ready = threading.Event()
@@ -768,7 +767,7 @@ async def websocket_endpoint(websocket: WebSocket):
         if len(messages) > max_len:
             del messages[:-max_len]
 
-    # ---------- Worker 1: LLM + STREAMING TTS ----------
+    # ---------- Worker 1: LLM (+ OpenAI audio via _stream_cb) ----------
     async def llm_worker_main():
         logger.info("llm_worker.start")
         current_turn_task: asyncio.Task | None = None
@@ -787,110 +786,16 @@ async def websocket_endpoint(websocket: WebSocket):
             canvas_agent: CanvasAgent = session.pipeline["canvas_agent"]
 
             # -------- streaming queues --------
-            token_q: asyncio.Queue[str] = asyncio.Queue(maxsize=256)  # tokens from RAG
-            tts_q: asyncio.Queue[str]   = asyncio.Queue(maxsize=64)   # completed chunks for TTS
+            token_q: asyncio.Queue[str] = asyncio.Queue(maxsize=256)  # tokens from RAG (text)
             STREAM_END = object()
 
+            # ---- per-turn metrics
+            ttft_ms: Optional[int] = None
+            first_audio_ms: Optional[int] = None
+            ttft_trigger = False
+            first_audio_trigger = False
+
             # -------- Canvas (user-only) in parallel, emit ASAP --------
-
-            # Local message list (no assistant text added here)
-            messages.append({"role": "user", "content": transcript})
-            _trim_messages()
-
-            # -------- start RAG with stream_callback -> token_q --------
-            ttft_trigger = False  # guard for first token
-            
-            def _stream_cb(tok: str) -> None:
-                nonlocal ttft_trigger
-                if not tok:
-                    return
-                try:
-                    if not ttft_trigger:
-                        ttft_trigger = True
-                        ttft_ms = int((time.perf_counter() - t0) * 1000)
-                        logger.info("metrics.ttft_ms: %d", ttft_ms)
-
-                    
-
-                    asyncio.run_coroutine_threadsafe(token_q.put(tok), loop)
-                except Exception:
-                    pass
-
-            rag_future = loop.run_in_executor(None, functools.partial(rag_pipeline.handle, transcript, _stream_cb))
-
-            # -------- chunker consumer: tokens -> chunks -> tts_q --------
-            chunker = SentenceChunker( min_chunk_words= 1, max_chunk_words= 11)
-
-            async def chunker_consumer():
-                buf = []
-                time_start = time.perf_counter()
-                counter = 0
-                while True:
-                    counter += 1
-
-                    item = await token_q.get()
-
-                    print('LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL')
-                    print(item)
-                    print('print item above obtained in chunker_consumer in seconds :', time.perf_counter() - time_start)
-                    print('LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL')
-                    time_start = time.perf_counter()
-                    if item is STREAM_END:
-                        # flush tail
-                        tail = chunker.flush_unterminated()
-                        if tail.strip():
-                            await tts_q.put(tail.strip())
-                        await tts_q.put(STREAM_END)
-                        return
-                    buf.append(item)
-                    delta = "".join(buf)
-                    buf.clear()
-                    chunks = chunker.feed(delta)
-                    for ch in chunks:
-                        if ch and ch.strip():
-                            await tts_q.put(ch.strip())
-
-            # -------- TTS sender: read chunk strings -> stream WAV packets --------
-            async def tts_sender():
-                while True:
-                    ch = await tts_q.get()
-                    if ch is STREAM_END:
-                        break
-                    if cancel_tts_event.is_set() or stop_event.is_set():
-                        break
-                    try:
-                        tts_active.set()
-                        audio_chunks = 0
-                        gen_chunk_count = 0
-                        time_for_tts_start = time.perf_counter()
-                        async with aclosing(tts_stream(ch, segments=CONTEXT_SEGMENTS)) as gen:
-
-                            async for audio_bytes in gen:
-                                if gen_chunk_count == 0:
-                                    logger.info("time for first chunk of tts to_tts_start_ms=%d", int((time.perf_counter()-time_for_tts_start)*1000))
-                                    gen_chunk_count += 1
-                                if cancel_tts_event.is_set() or stop_event.is_set():
-                                    break
-                                if not audio_bytes or len(audio_bytes) <= MIN_WAV_BYTES:
-                                    continue
-                                ok = await send_json_safe(
-                                    websocket,
-                                    {"type": "audio_chunk", "data": base64.b64encode(audio_bytes).decode("utf-8")},
-                                    ws_send_lock, logger
-                                )
-                                if not ok:
-                                    return
-                                audio_chunks += 1
-                        logger.info("TTS: chunk_done chunks_sent=%d words=%d", audio_chunks, len(ch.split()))
-                    except Exception:
-                        logger.exception("tts_stream_error")
-                    finally:
-                        tts_active.clear()
-
-            # -------- run consumers, wait for RAG completion --------
-            chunk_task = asyncio.create_task(chunker_consumer())
-            tts_task   = asyncio.create_task(tts_sender())
-
             t_canvas = time.perf_counter()
             canvas_agent.add("user", transcript)
             ui_task = asyncio.create_task(canvas_agent.generate())
@@ -909,12 +814,82 @@ async def websocket_endpoint(websocket: WebSocket):
             if not await send_json_safe(websocket, {"type": "canvas_update", "data": component_json}, ws_send_lock, logger):
                 stop_event.set(); return
 
+            # Local message list (no assistant text added here)
+            messages.append({"role": "user", "content": transcript})
+            _trim_messages()
+
+            # -------- start RAG with stream_callback -> token_q / audio to WS --------
+            def _stream_cb(evt: Any) -> None:
+                nonlocal ttft_ms, ttft_trigger, first_audio_ms, first_audio_trigger
+                try:
+                    # AUDIO events: {"audio": "<base64>"}
+                    if isinstance(evt, dict) and "audio" in evt:
+                        if not first_audio_trigger:
+                            first_audio_trigger = True
+                            first_audio_ms = int((time.perf_counter() - t0) * 1000)
+                            first_audio_ms = int((time.perf_counter() - t0) * 1000)
+                            logger.info("metrics.first_audio_ms turn_id=%s first_audio_ms=%d", turn_id, first_audio_ms)
+                            tts_active.set()  # we are "speaking"
+                        # forward audio chunk to client
+                        loop.call_soon_threadsafe(
+                            asyncio.create_task,
+                            send_json_safe(
+                                websocket,
+                                {"type": "audio_chunk", "data": evt["audio"]},
+                                ws_send_lock,
+                                logger,
+                            )
+                        )
+                        return
+
+                    # TEXT events: str tokens
+                    if isinstance(evt, str):
+                        if not ttft_trigger:
+                            ttft_trigger = True
+                            ttft_ms = int((time.perf_counter() - t0) * 1000)
+                            logger.info("metrics.ttft_ms turn_id=%s ttft_ms=%d", turn_id, ttft_ms)
+                        loop.call_soon_threadsafe(token_q.put_nowait, evt)
+                        return
+
+                    # ignore anything else
+                except Exception as e:
+                    logger.warning("stream_cb.error turn_id=%s err=%s", turn_id, e)
+
+            # Run the RAG pipeline (synchronous in executor)
+            rag_future = loop.run_in_executor(None, functools.partial(rag_pipeline.handle, transcript, _stream_cb))
+
+            # -------- chunker consumer: tokens -> (optional) text_delta to WS --------
+            chunker = SentenceChunker(min_chunk_words=1, max_chunk_words=11)
+
+            async def chunker_consumer():
+                buf = []
+                while True:
+                    item = await token_q.get()
+                    if item is STREAM_END:
+                        # flush tail (text-only)
+                        tail = chunker.flush_unterminated().strip()
+                        if tail:
+                            await send_json_safe(websocket, {"type": "text_delta", "data": tail}, ws_send_lock, logger)
+                        return
+                    buf.append(item)
+                    delta = "".join(buf)
+                    buf.clear()
+                    chunks = chunker.feed(delta)
+                    for ch in chunks:
+                        if ch and ch.strip():
+                            # stream interim text deltas to client (optional)
+                            ok = await send_json_safe(websocket, {"type": "text_delta", "data": ch.strip()}, ws_send_lock, logger)
+                            if not ok:
+                                return
+
+            # -------- run consumer, wait for RAG completion --------
+            chunk_task = asyncio.create_task(chunker_consumer())
 
             speak_text = ""
             try:
                 rag_result = await rag_future
                 speak_text = (rag_result.get("answer") or "").strip()
-                # Optional: show full text once available
+                # Also send final full text once available
                 if speak_text:
                     await send_json_safe(websocket, {"type": "text_chunk", "data": speak_text}, ws_send_lock, logger)
             except Exception:
@@ -922,16 +897,15 @@ async def websocket_endpoint(websocket: WebSocket):
                 await send_json_safe(websocket, {"type": "error", "data": "rag_pipeline_error"}, ws_send_lock, logger)
             finally:
                 # signal end of token stream
-                try:
+                with contextlib.suppress(Exception):
                     await token_q.put(STREAM_END)
-                except Exception:
-                    pass
 
             # drain streaming pipeline
             with contextlib.suppress(asyncio.CancelledError):
                 await chunk_task
-            with contextlib.suppress(asyncio.CancelledError):
-                await tts_task
+
+            # mark speaking done if we streamed audio
+            tts_active.clear()
 
             # Final transcript + turn_end
             if speak_text:
@@ -939,7 +913,17 @@ async def websocket_endpoint(websocket: WebSocket):
             await send_json_safe(websocket, {"type": "turn_end"}, ws_send_lock, logger)
 
             cancel_tts_event.clear()
-            logger.info("turn_done", extra={"turn_id": turn_id, "latency_ms": int((time.perf_counter()-t0)*1000)})
+
+            total_ms = int((time.perf_counter() - t0) * 1000)
+            if ttft_ms is None:
+                ttft_ms = total_ms
+            if first_audio_ms is None:
+                first_audio_ms = total_ms
+
+            logger.info(
+                "turn_done turn_id=%s total_ms=%d ttft_ms=%d first_audio_ms=%d",
+                turn_id, total_ms, ttft_ms, first_audio_ms
+            )
 
         # consume transcripts
         while not stop_event.is_set():
@@ -971,7 +955,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
             etype = evt.get("type")
 
-            # Cancel TTS only when user actually starts recording a new utterance
+            # Cancel speaking only when user actually starts recording a new utterance
             if etype == "recording_start":
                 if tts_active.is_set():
                     logger.info("barge_in: recording_start -> cancel_tts")
