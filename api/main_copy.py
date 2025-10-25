@@ -111,7 +111,7 @@ def _apply_optional_fades(x: np.ndarray, sr: int, fade_ms: int) -> None:
 
 def _estimate_max_ms(text: str,
                      wpm: int = 170,
-                     headroom: float = 1.25,
+                     headroom: float = 1.65,
                      min_ms: int = 1500,
                      max_ms: int = 120_000) -> int:
     n_words = len(re.findall(r"\b[\w']+\b", text))
@@ -253,13 +253,100 @@ def _ema_level(current: float, prev: float | None) -> float:
 
 
 
+# async def tts_stream(text: str, segments: list[Segment] | None = None):
+#     """
+#     Async generator of WAV bytes (ONE SHOT).
+#     - Keeps your EMA RMS leveling and optional fades.
+#     - Writes directly into a single in-memory WAV and yields once at the end.
+#     - Same signature as tts_stream (different name to avoid breaking callers).
+#     """
+#     if not text:
+#         return
+#     try:
+#         print('NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN')
+#         print(text)
+#         print('NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN')
+#         if _device == "cuda" and torch.cuda.is_available():
+#             torch.cuda.empty_cache()
+#             torch.cuda.synchronize()
+
+#         # 1) Conditioning & duration (same bounds)
+#         context = segments if segments is not None else CONTEXT_SEGMENTS
+#         max_ms = _estimate_max_ms(text)
+#         if max_ms < 1500:    max_ms = 1500
+#         if max_ms > 120_000: max_ms = 120_000
+
+#         sr = tts_generator.sample_rate
+#         logger.info(
+#             "TTS(full): start text_len=%d words=%d max_ms=%d",
+#             len(text), len(text.split()), max_ms
+#         )
+
+#         # 2) Prepare in-memory WAV writer (constant memory)
+#         buf = io.BytesIO()
+#         wrote_any = False
+#         ema_rms: float | None = None
+
+#         with sf.SoundFile(buf, mode="w", samplerate=sr, channels=1, format="WAV", subtype="PCM_16") as wf:
+#             # 3) Consume model stream completely
+#             for chunk in tts_generator.generate_stream(
+#                 text=text,
+#                 speaker=SPEAKER,
+#                 context=context,
+#                 max_audio_length_ms=max_ms,
+#                 temperature=TEMPERATURE,
+#                 topk=TOPK,
+#             ):
+#                 if not isinstance(chunk, torch.Tensor):
+#                     continue
+#                 if chunk.numel() < 10 or torch.isnan(chunk).any():
+#                     continue
+
+#                 # float32 mono in [-1, 1]
+#                 x = chunk.detach().cpu().float().numpy()
+
+#                 # --- keep your EMA leveling exactly the same semantics ---
+#                 if _USE_EMA_LEVELING:
+#                     rms = float(np.sqrt(np.mean(np.square(x), dtype=np.float32)) + _EPS)
+#                     ema_rms = _ema_level(rms, ema_rms)
+#                     if ema_rms > _EPS:
+#                         gain = _TARGET_RMS / ema_rms
+#                         gain = float(np.clip(gain, 0.5, 2.0))  # clamp
+#                         x = np.clip(x * gain, -1.0, 1.0)
+
+#                 if _FADE_MS > 0:
+#                     _apply_optional_fades(x, sr, _FADE_MS)
+
+#                 # write straight into the one WAV file
+#                 wf.write(x)
+#                 wrote_any = True
+
+#         if not wrote_any:
+#             logger.error("TTS(full): no audio produced for text=%r", text[:120])
+#             return
+
+#         data = buf.getvalue()
+#         buf.close()
+
+#         if len(data) > MIN_WAV_BYTES:
+#             logger.debug("TTS(full): yield one packet bytes=%d", len(data))
+#             yield data
+#         else:
+#             logger.warning("TTS(full): final WAV too small (%d bytes)", len(data))
+
+#     except Exception:
+#         logger.error("TTS(full): exception\n%s", traceback.format_exc())
+#         return
+
+
+
+import io, wave
+import numpy as np
+
+
+MIN_WAV_BYTES = 6 # keep your constant
+
 async def tts_stream(text: str, segments: list[Segment] | None = None):
-    """
-    Async generator of WAV bytes (ONE SHOT).
-    - Keeps your EMA RMS leveling and optional fades.
-    - Writes directly into a single in-memory WAV and yields once at the end.
-    - Same signature as tts_stream (different name to avoid breaking callers).
-    """
     if not text:
         return
     try:
@@ -267,74 +354,55 @@ async def tts_stream(text: str, segments: list[Segment] | None = None):
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
 
-        # 1) Conditioning & duration (same bounds)
         context = segments if segments is not None else CONTEXT_SEGMENTS
         max_ms = _estimate_max_ms(text)
-        if max_ms < 1500:    max_ms = 1500
-        if max_ms > 120_000: max_ms = 120_000
+        max_ms = max(1500, min(max_ms, 120_000))
 
         sr = tts_generator.sample_rate
-        logger.info(
-            "TTS(full): start text_len=%d words=%d max_ms=%d",
-            len(text), len(text.split()), max_ms
-        )
+        frames = []  # list[np.ndarray float32]
 
-        # 2) Prepare in-memory WAV writer (constant memory)
-        buf = io.BytesIO()
-        wrote_any = False
-        ema_rms: float | None = None
+        for chunk in tts_generator.generate_stream(
+            text=text,
+            speaker=SPEAKER,
+            context=context,
+            max_audio_length_ms=max_ms,
+            temperature=TEMPERATURE,
+            topk=TOPK,
+        ):
+            if not isinstance(chunk, torch.Tensor):
+                continue
+            # accept even tiny final chunks; just ignore NaNs safely
+            x = torch.nan_to_num(chunk).detach().cpu().float().numpy()
+            if x.size == 0:
+                continue
+            frames.append(x)
 
-        with sf.SoundFile(buf, mode="w", samplerate=sr, channels=1, format="WAV", subtype="PCM_16") as wf:
-            # 3) Consume model stream completely
-            for chunk in tts_generator.generate_stream(
-                text=text,
-                speaker=SPEAKER,
-                context=context,
-                max_audio_length_ms=max_ms,
-                temperature=TEMPERATURE,
-                topk=TOPK,
-            ):
-                if not isinstance(chunk, torch.Tensor):
-                    continue
-                if chunk.numel() < 100 or torch.isnan(chunk).any():
-                    continue
-
-                # float32 mono in [-1, 1]
-                x = chunk.detach().cpu().float().numpy()
-
-                # --- keep your EMA leveling exactly the same semantics ---
-                if _USE_EMA_LEVELING:
-                    rms = float(np.sqrt(np.mean(np.square(x), dtype=np.float32)) + _EPS)
-                    ema_rms = _ema_level(rms, ema_rms)
-                    if ema_rms > _EPS:
-                        gain = _TARGET_RMS / ema_rms
-                        gain = float(np.clip(gain, 0.5, 2.0))  # clamp
-                        x = np.clip(x * gain, -1.0, 1.0)
-
-                if _FADE_MS > 0:
-                    _apply_optional_fades(x, sr, _FADE_MS)
-
-                # write straight into the one WAV file
-                wf.write(x)
-                wrote_any = True
-
-        if not wrote_any:
-            logger.error("TTS(full): no audio produced for text=%r", text[:120])
+        if not frames:
+            logger.error("TTS(A): no audio produced")
             return
 
+        audio = np.concatenate(frames, dtype=np.float32)
+        # Convert to int16 without normalization (scale [-1,1] to int16 range)
+        audio_i16 = np.clip(audio, -1.0, 1.0)
+        audio_i16 = (audio_i16 * 32767.0).astype(np.int16)
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)       # 16-bit
+            w.setframerate(sr)
+            w.writeframes(audio_i16.tobytes())
         data = buf.getvalue()
         buf.close()
 
         if len(data) > MIN_WAV_BYTES:
-            logger.debug("TTS(full): yield one packet bytes=%d", len(data))
             yield data
         else:
-            logger.warning("TTS(full): final WAV too small (%d bytes)", len(data))
+            logger.warning("TTS(A): WAV too small (%d bytes)", len(data))
 
     except Exception:
-        logger.error("TTS(full): exception\n%s", traceback.format_exc())
+        logger.error("TTS(A): exception\n%s", traceback.format_exc())
         return
-
 
 
 
@@ -724,32 +792,26 @@ async def websocket_endpoint(websocket: WebSocket):
             STREAM_END = object()
 
             # -------- Canvas (user-only) in parallel, emit ASAP --------
-            canvas_agent.add("user", transcript)
-            ui_task = asyncio.create_task(canvas_agent.generate())
-            await send_json_safe(websocket, {"type": "canvas_update", "data": {"component": "Loading", "props": {}}}, ws_send_lock, logger)
-            try:
-                render_spec = await ui_task
-            except Exception:
-                logger.exception(f"CanvasAgent.generate() failed for turn {turn_id}")
-                render_spec = None
-                await send_json_safe(websocket, {"type": "error", "data": "canvas_agent_error"}, ws_send_lock, logger)
-
-            component_json = {
-                "component": (render_spec or {}).get("component"),
-                "props": (render_spec or {}).get("props", {})
-            }
-            if not await send_json_safe(websocket, {"type": "canvas_update", "data": component_json}, ws_send_lock, logger):
-                stop_event.set(); return
 
             # Local message list (no assistant text added here)
             messages.append({"role": "user", "content": transcript})
             _trim_messages()
 
             # -------- start RAG with stream_callback -> token_q --------
+            ttft_trigger = False  # guard for first token
+            
             def _stream_cb(tok: str) -> None:
+                nonlocal ttft_trigger
                 if not tok:
                     return
                 try:
+                    if not ttft_trigger:
+                        ttft_trigger = True
+                        ttft_ms = int((time.perf_counter() - t0) * 1000)
+                        logger.info("metrics.ttft_ms: %d", ttft_ms)
+
+                    
+
                     asyncio.run_coroutine_threadsafe(token_q.put(tok), loop)
                 except Exception:
                     pass
@@ -761,8 +823,18 @@ async def websocket_endpoint(websocket: WebSocket):
 
             async def chunker_consumer():
                 buf = []
+                time_start = time.perf_counter()
+                counter = 0
                 while True:
+                    counter += 1
+
                     item = await token_q.get()
+
+                    print('LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL')
+                    print(item)
+                    print('print item above obtained in chunker_consumer in seconds :', time.perf_counter() - time_start)
+                    print('LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL')
+                    time_start = time.perf_counter()
                     if item is STREAM_END:
                         # flush tail
                         tail = chunker.flush_unterminated()
@@ -818,6 +890,25 @@ async def websocket_endpoint(websocket: WebSocket):
             # -------- run consumers, wait for RAG completion --------
             chunk_task = asyncio.create_task(chunker_consumer())
             tts_task   = asyncio.create_task(tts_sender())
+
+            t_canvas = time.perf_counter()
+            canvas_agent.add("user", transcript)
+            ui_task = asyncio.create_task(canvas_agent.generate())
+            await send_json_safe(websocket, {"type": "canvas_update", "data": {"component": "Loading", "props": {}}}, ws_send_lock, logger)
+            try:
+                render_spec = await ui_task
+            except Exception:
+                logger.exception(f"CanvasAgent.generate() failed for turn {turn_id}")
+                render_spec = None
+                await send_json_safe(websocket, {"type": "error", "data": "canvas_agent_error"}, ws_send_lock, logger)
+
+            component_json = {
+                "component": (render_spec or {}).get("component"),
+                "props": (render_spec or {}).get("props", {})
+            }
+            if not await send_json_safe(websocket, {"type": "canvas_update", "data": component_json}, ws_send_lock, logger):
+                stop_event.set(); return
+
 
             speak_text = ""
             try:
