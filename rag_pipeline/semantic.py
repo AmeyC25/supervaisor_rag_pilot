@@ -14,6 +14,7 @@ import numpy as np
 
 from .config import MODEL_EMBED
 from .knowledge import load_product_docs_from_json
+from .local_embeddings import embed_text
 from .providers import openai_client
 from .utils import cosine
 
@@ -269,8 +270,15 @@ class SemanticContextManager:
             print("Falling back to keyword-based classification")
 
     def _get_embedding(self, text: str) -> Optional[np.ndarray]:
-        if text in self.embedding_cache:
-            return self.embedding_cache[text]
+        cached = self.embedding_cache.get(text)
+        if cached is not None:
+            return cached
+
+        local_vec = embed_text(text)
+        if local_vec is not None:
+            self.embedding_cache[text] = local_vec
+            return local_vec
+
         try:
             result = openai_client.embeddings.create(input=[text], model=self.embed_model)
             embedding = np.array(result.data[0].embedding, dtype=np.float32)
@@ -299,19 +307,27 @@ class SemanticContextManager:
         if any(keyword in text_lower for keyword in makeup_keywords):
             if 'makeup' in self.category_embeddings:
                 return 'makeup', 0.95
-        
+
         # Haircare products (should not be confused with other categories)
         haircare_keywords = ['shampoo', 'conditioner', 'hair mask', 'hair oil', 
                             'hair spray', 'hair serum', 'hair treatment']
         if any(keyword in text_lower for keyword in haircare_keywords):
             if 'haircare' in self.category_embeddings:
                 return 'haircare', 0.95
-        
+
         # Fragrance products
         fragrance_keywords = ['perfume', 'cologne', 'fragrance', 'scent', 'eau de']
         if any(keyword in text_lower for keyword in fragrance_keywords):
             if 'fragrance' in self.category_embeddings:
                 return 'fragrance', 0.95
+
+        skincare_keywords = [
+            'skincare', 'skin care', 'serum', 'moisturizer', 'moisturiser', 'dry skin',
+            'hydrating', 'hydration', 'cream', 'lotion', 'cleanser', 'toner', 'essence',
+        ]
+        if any(keyword in text_lower for keyword in skincare_keywords):
+            if 'skincare' in self.category_embeddings:
+                return 'skincare', 0.95
 
         text_emb = self._get_embedding(text)
         if text_emb is None:
@@ -631,6 +647,12 @@ class IntentClassifier:
             return None
         if key in self.embedding_cache:
             return self.embedding_cache[key]
+
+        local_vec = embed_text(text)
+        if local_vec is not None:
+            self.embedding_cache[key] = local_vec
+            return local_vec
+
         try:
             result = openai_client.embeddings.create(input=[text], model=self.embed_model)
             embedding = np.array(result.data[0].embedding, dtype=np.float32)

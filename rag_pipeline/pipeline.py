@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import re
 import time
@@ -9,6 +11,8 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
+
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 from enhanced_knowledge_base import ProductDoc, create_comprehensive_knowledge_base
 
@@ -21,19 +25,22 @@ from .config import (
     SUMMARIZE_THRESHOLD_TOKENS,
     TOPK_PASSAGES,
     TOPK_RETRIEVE,
+    PIPELINE_LOG_LEVEL,
     model_config,
 )
 from .index import Doc, EnhancedVectorIndex
 from .knowledge import load_product_docs_from_json
 from .llm import llm_generate, llm_generate_with_tools, summarize_text
-from .memory import Memory
+from .local_embeddings import embed_text
+from .memory import CachedToolContext, Memory
 from .performance import performance_profiler
 from .prompts import build_professional_answer_prompt, get_professional_system_prompt
 from .providers import openai_client
 from .semantic import classify_category_nlp, classify_intent
-from .tools import tool_registry
+from .tools import tool_executor, tool_registry
 from .utils import token_count
 from .recommendation_system import ProductRecommendationSystem
+# from .canvas_agent import generate_canvas_spec
 
 
 CONTEXT_REUSE_SIM_THRESHOLD = 0.78
@@ -51,6 +58,14 @@ rec_system = ProductRecommendationSystem(
 tool_registry.add_tool_dependencies({"rec_system": rec_system, "TOPK_RETRIEVE": TOPK_RETRIEVE})
 
 
+logger = logging.getLogger(__name__)
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s | pipeline | %(levelname)s | %(message)s"))
+    logger.addHandler(handler)
+logger.setLevel(PIPELINE_LOG_LEVEL)
+
+
 class EnhancedPipeline:
     """End-to-end retrieval augmented generation pipeline."""
 
@@ -58,9 +73,15 @@ class EnhancedPipeline:
         self.index = index
         self.cache = cache
         self.memory = memory
+        # Load store_json once
+        try:
+            with open(os.path.join(os.path.dirname(__file__), "..", "product.json"), "r", encoding="utf-8") as f:
+                self.store_json = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            self.store_json = {}
 
     def _select_reusable_context(
-        self, query_emb: np.ndarray, query_text: str, recent_category: Optional[str] = None, 
+        self, query_emb: np.ndarray, query_text: str, recent_category: Optional[str] = None,
         continuation_score: float = 0.0, classified_category: Optional[str] = None
     ) -> Optional[Tuple[str, Any, float, float]]:
         """
@@ -69,117 +90,186 @@ class EnhancedPipeline:
         Returns: (category, cached_context, similarity, age_seconds) or None
         """
         from .utils import cosine
-        
+
         all_contexts = self.memory.get_all_recent_tool_contexts()
         if not all_contexts:
-            print("DEBUG: No cached contexts found for reuse")
+            logger.debug("context_reuse: none available")
             return None
 
-        print(f"DEBUG: Checking {len(all_contexts)} cached contexts for reuse")
+        logger.debug("context_reuse: inspecting %d cached contexts", len(all_contexts))
         current_time = time.time()
         best_match = None
         best_similarity = 0.0
-        
+
         # Adaptive threshold based on query characteristics
         query_words = query_text.lower().split()
         query_lower = query_text.lower()
-        is_short_query = len(query_words) <= 8  # Increased from 5 to 8
-        
-        # Check if this is a NEW product request (strong signal words)
-        new_product_signals = ['looking for', 'want', 'need', 'suggest', 'recommend', 
+        is_short_query = len(query_words) <= 8
+
+        new_product_signals = ['looking for', 'want', 'need', 'suggest', 'recommend',
                                'show me', 'find', 'get me', 'give me', 'i am looking']
         is_new_request = any(signal in query_lower for signal in new_product_signals)
-        
-        # Lower threshold for short queries that are likely follow-ups
-        # BUT NOT if it's a clear new product request
+
         adaptive_threshold = CONTEXT_REUSE_SIM_THRESHOLD
         if is_new_request:
-            # For new product requests, use high threshold to avoid reusing old context
             adaptive_threshold = CONTEXT_REUSE_SIM_THRESHOLD
-            print(f"DEBUG: New product request detected, using standard threshold: {adaptive_threshold}")
-        elif is_short_query and continuation_score > 0.10:  # Lowered from 0.15 to 0.10
-            adaptive_threshold = 0.10  # Even lower for obvious follow-ups
-            print(f"DEBUG: Short follow-up detected, using lower threshold: {adaptive_threshold}")
-        elif continuation_score > 0.25:  # Lowered from 0.3 to 0.25
-            adaptive_threshold = 0.40  # Medium threshold for continuations
-            print(f"DEBUG: Continuation detected, using medium threshold: {adaptive_threshold}")
+            logger.debug("context_reuse: new request -> threshold %.2f", adaptive_threshold)
+        elif is_short_query and continuation_score > 0.10:
+            adaptive_threshold = 0.10
+            logger.debug("context_reuse: short follow-up -> threshold %.2f", adaptive_threshold)
+        elif continuation_score > 0.25:
+            adaptive_threshold = 0.40
+            logger.debug("context_reuse: continuation -> threshold %.2f", adaptive_threshold)
 
         for ctx in all_contexts:
             age = current_time - ctx.timestamp
             if age > CONTEXT_REUSE_RECENCY_SECONDS:
-                print(f"DEBUG: Context from category={ctx.category} too old ({age:.1f}s)")
+                logger.debug("context_reuse: skipping category=%s age=%.1fs", ctx.category, age)
                 continue
 
-            # Boost similarity if category matches recent category
             cached_query_emb = np.array(ctx.query_embedding, dtype=np.float32)
             similarity = cosine(query_emb, cached_query_emb)
-            
-            # Keyword boost: if query mentions category/product type, boost that context significantly
+
             query_lower = query_text.lower()
             ctx_category_lower = ctx.category.lower()
             ctx_query_lower = ctx.query.lower()
-            
-            # Extract key product terms from both queries
-            product_keywords = ['shampoo', 'serum', 'fragrance', 'perfume', 'lipstick', 'blush', 
+
+            product_keywords = ['shampoo', 'serum', 'fragrance', 'perfume', 'lipstick', 'blush',
                               'cream', 'lotion', 'oil', 'shoe', 'mascara', 'foundation']
-            
-            # Check if query mentions specific product type from cached context
+
             keyword_matched = False
             for keyword in product_keywords:
                 if keyword in query_lower and keyword in ctx_query_lower:
                     keyword_boost = 0.30
                     original_sim = similarity
                     similarity = min(1.0, similarity + keyword_boost)
-                    print(f"DEBUG: Keyword '{keyword}' match boost: {original_sim:.3f} -> {similarity:.3f}")
+                    logger.debug(
+                        "context_reuse: keyword boost '%s' %.3f -> %.3f",
+                        keyword,
+                        original_sim,
+                        similarity,
+                    )
                     keyword_matched = True
                     break
-            
-            # IMPORTANT: Penalize if cached category doesn't match the classified category
-            # This prevents reusing skincare context when asking for fragrance
+
             if classified_category and ctx.category != classified_category and not keyword_matched:
-                # Penalize cross-category matches heavily
                 similarity *= 0.3
-                print(f"DEBUG: Cross-category penalty: cached={ctx.category} vs classified={classified_category}, similarity reduced to {similarity:.3f}")
-            
-            # If recent category matches and it's a short query, give a boost
+                logger.debug(
+                    "context_reuse: cross-category penalty cached=%s classified=%s sim=%.3f",
+                    ctx.category,
+                    classified_category,
+                    similarity,
+                )
+
             if recent_category and ctx.category == recent_category and is_short_query:
                 similarity_boost = 0.15
                 original_sim = similarity
                 similarity = min(1.0, similarity + similarity_boost)
-                print(f"DEBUG: Category match boost: {original_sim:.3f} -> {similarity:.3f}")
-            
-            print(f"DEBUG: Similarity with cached query '{ctx.query[:50]}...' = {similarity:.3f} (threshold: {adaptive_threshold:.3f})")
+                logger.debug(
+                    "context_reuse: recent category boost %.3f -> %.3f",
+                    original_sim,
+                    similarity,
+                )
+
+            logger.debug(
+                "context_reuse: similarity %.3f threshold %.3f query='%s'",
+                similarity,
+                adaptive_threshold,
+                ctx.query[:50],
+            )
 
             if similarity > best_similarity and similarity >= adaptive_threshold:
                 best_similarity = similarity
                 best_match = (ctx.category, ctx, similarity, age)
 
         if best_match:
-            print(f"DEBUG: Best match found with similarity={best_similarity:.3f}")
+            logger.debug("context_reuse: match sim=%.3f", best_similarity)
         else:
-            print(f"DEBUG: No match above threshold {adaptive_threshold:.3f}")
+            logger.debug("context_reuse: no match >= %.3f", adaptive_threshold)
 
         return best_match
 
-    def _build_forced_tool_result(
-        self, cached_context: Any, similarity: float
-    ) -> Dict[str, Any]:
-        """Build a forced tool result from cached context."""
+    def _prefetch_primary_tool(self, category: Optional[str], user_query: str) -> Optional[Dict[str, Any]]:
+        """Execute the primary recommendation tool ahead of the main LLM call.
+
+        Returns the tool result dict if successful, otherwise None.
+        """
+
+        tool = tool_registry.get_tool("product_knowledge_base_retriever")
+        if not tool:
+            return None
+
+        params: Dict[str, Any] = {"query": user_query}
+        if category:
+            params["category_hint"] = category
+
+        exec_result = tool_executor.execute_tool(tool, params)
+        result_payload = exec_result.get("result")
+        if not exec_result.get("success") or not isinstance(result_payload, dict):
+            return None
+
+        result_payload.setdefault("cached", exec_result.get("cached", False))
+        result_payload.setdefault("from_cache", False)
+
         return {
-            "tool_name": "product_knowledge_base_retriever",
-            "result": {
-                "success": True,
-                "recommendations": cached_context.recommendations,
-                "from_cache": True,
-                "cache_similarity": similarity,
-            },
-            "success": True,
+            "tool_name": tool.name,
+            "result": result_payload,
+            "success": result_payload.get("success", True),
         }
+
+    @staticmethod
+    def _is_followup_query(user_q: str, continuation_score: float) -> bool:
+        lowered = user_q.strip().lower()
+        if not lowered:
+            return False
+        phrases = (
+            "yes",
+            "yeah",
+            "yup",
+            "sure",
+            "please",
+            "tell me more",
+            "more about",
+            "more details",
+            "details",
+            "about it",
+            "about that",
+            "same one",
+            "the one",
+            "remind",
+            "which serum",
+            "what about it",
+        )
+        if any(phrase in lowered for phrase in phrases):
+            return True
+        return continuation_score >= 0.15
+
+    def _get_followup_context(self, categories: List[Optional[str]]) -> Optional[CachedToolContext]:
+        for cat in [c for c in categories if c]:
+            ctx = self.memory.get_latest_tool_context(cat)
+            if ctx:
+                return ctx
+        return None
 
     def handle(self, user_q: str, stream_callback: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
         timings: Dict[str, float] = {}
         t_start = time.perf_counter()
         answer_tokens: List[str] = []
+        request_id = f"req-{int(t_start * 1000)}"
+
+        def log_stage(stage: str, start_time: float, **extra: Any) -> float:
+            duration_ms = (time.perf_counter() - start_time) * 1000
+            meta = " ".join(f"{k}={v}" for k, v in extra.items() if v is not None)
+            logger.info(
+                "req_id=%s stage=%s duration_ms=%.2f%s",
+                request_id,
+                stage,
+                duration_ms,
+                f" {meta}" if meta else "",
+            )
+            return duration_ms
+
+        logger.info("req_id=%s event=request_start query=%r", request_id, user_q)
 
         def emit(token: str) -> None:
             if not token:
@@ -193,42 +283,40 @@ class EnhancedPipeline:
         cat, confidence, metrics = classify_category_nlp(user_q, self.memory, true_recent_category)
 
         intent = classify_intent(user_q)
-        timings["classification_ms"] = (time.perf_counter() - t0) * 1000
-        print(
-            "Step classification: user_q=%r recent_category=%s predicted_category=%s confidence=%.3f intent=%s metrics=%s timing_ms=%.2f \n\n"
-            % (
-                user_q,
-                true_recent_category,
-                cat,
-                confidence,
-                intent,
-                metrics,
-                timings["classification_ms"],
-            )
+        timings["classification_ms"] = log_stage(
+            "classification",
+            t0,
+            category=cat,
+            intent=intent,
+            recent=true_recent_category,
         )
-
         context_inherited = metrics.get("context_inherited", False)
         recent_category = metrics.get("recent_category")
 
         t0 = time.perf_counter()
-        res = openai_client.embeddings.create(input=[user_q], model=MODEL_EMBED)
-        q_emb = np.array(res.data[0].embedding, dtype=np.float32)
-        timings["embed_ms"] = (time.perf_counter() - t0) * 1000
-        print(
-            "Step embedding: category=%s intent=%s vector_shape=%s timing_ms=%.2f \n\n"
-            % (cat, intent, q_emb.shape, timings["embed_ms"])
-        )
+        q_emb = embed_text(user_q)
+        if q_emb is not None:
+            q_emb = np.array(q_emb, dtype=np.float32)
+        else:
+            res = openai_client.embeddings.create(input=[user_q], model=MODEL_EMBED)
+            q_emb = np.array(res.data[0].embedding, dtype=np.float32)
+        timings["embed_ms"] = log_stage("embedding", t0, category=cat, intent=intent, shape=q_emb.shape)
 
-        # Check for reusable context based on similarity
         continuation_score = metrics.get("continuation_score", 0.0)
         reuse_decision = self._select_reusable_context(
             q_emb, user_q, true_recent_category, continuation_score, cat
         )
+
+        followup_context: Optional[CachedToolContext] = None
+
         if reuse_decision:
-            reuse_category, reuse_context, reuse_similarity, reuse_age = reuse_decision
-            print(
-                "Step context_reuse_decision: reusing cached context from category=%s similarity=%.3f age_s=%.1f"
-                % (reuse_category, reuse_similarity, reuse_age)
+            reuse_category, _, reuse_similarity, reuse_age = reuse_decision
+            logger.debug(
+                "req_id=%s stage=context_reuse category=%s similarity=%.3f age=%.1fs",
+                request_id,
+                reuse_category,
+                reuse_similarity,
+                reuse_age,
             )
             cat = reuse_category
             metrics["context_inherited"] = True
@@ -236,20 +324,47 @@ class EnhancedPipeline:
             metrics["reuse_similarity"] = reuse_similarity
         else:
             metrics["reuse_similarity"] = 0.0
+            if self._is_followup_query(user_q, continuation_score):
+                preferred_categories: List[Optional[str]] = [
+                    metrics.get("recent_category"),
+                    recent_category,
+                    self.memory.get_last_user_category(),
+                    cat,
+                ]
+                followup_context = self._get_followup_context(preferred_categories)
+                if followup_context:
+                    cat = followup_context.category
+                    reuse_decision = (
+                        followup_context.category,
+                        followup_context,
+                        0.99,
+                        time.time() - followup_context.timestamp,
+                    )
+                    metrics["context_inherited"] = True
+                    metrics["recent_category"] = followup_context.category
+                    metrics["reuse_similarity"] = reuse_decision[2]
+                    intent = "RAG"
+                    logger.debug(
+                        "req_id=%s stage=context_followup category=%s products=%d",
+                        request_id,
+                        followup_context.category,
+                        len(followup_context.recommendations),
+                    )
 
         t0 = time.perf_counter()
         cached = self.cache.lookup(cat, q_emb)
-        timings["cache_lookup_ms"] = (time.perf_counter() - t0) * 1000
-        print(
-            "Step cache_lookup: category=%s cache_hit=%s timing_ms=%.2f"
-            % (cat, bool(cached), timings["cache_lookup_ms"])
-        )
+        timings["cache_lookup_ms"] = log_stage("cache_lookup", t0, category=cat, hit=bool(cached))
         if cached:
             t_end = time.perf_counter()
             e2e_ms = (t_end - t_start) * 1000
-            print(
-                "Step cache_return: category=%s intent=%s answer_preview=%r timing_ms=%.2f total_ms=%.2f"
-                % (cat, intent, str(cached)[:120], timings["cache_lookup_ms"], e2e_ms)
+            timings["tool_execution_ms"] = 0.0
+            timings["first_token_overall_ms"] = e2e_ms
+            log_stage(
+                "final_response",
+                t_start,
+                category=cat,
+                intent=intent,
+                cached=True,
             )
             return {
                 "category": cat,
@@ -275,31 +390,30 @@ class EnhancedPipeline:
 
         summary_time_ms = 0.0
         if use_summary and not st.rolling_summary:
-            st.rolling_summary, dt = summarize_text(full, budget_tokens=120)
+            st.rolling_summary, dt = summarize_text(full, budget_tokens=120, request_id=f"{request_id}-summary")
             summary_time_ms = dt * 1000
-            print(
-                "Step rolling_summary_build: category=%s summary_len=%d timing_ms=%.2f"
-                % (cat, len(st.rolling_summary), summary_time_ms)
+            logger.debug(
+                "req_id=%s stage=summary_build category=%s summary_len=%d duration_ms=%.2f",
+                request_id,
+                cat,
+                len(st.rolling_summary),
+                summary_time_ms,
             )
         timings["summarizer_ms"] = summary_time_ms
-        timings["context_build_ms"] = (time.perf_counter() - t0) * 1000
-        print(
-            "Step context_build: category=%s use_summary=%s summary_present=%s summary_time_ms=%.2f context_time_ms=%.2f last_k_turns=%d full_tokens=%d"
-            % (
-                cat,
-                use_summary,
-                st.rolling_summary is not None,
-                timings["summarizer_ms"],
-                timings["context_build_ms"],
-                turn_count,
-                full_tokens,
-            )
+        timings["context_build_ms"] = log_stage(
+            "context_build",
+            t0,
+            category=cat,
+            use_summary=use_summary,
+            summary_present=st.rolling_summary is not None,
+            turns=turn_count,
+            tokens=full_tokens,
         )
-        allow_direct_answer = True
 
         if intent == "chitchat":
-            system = get_professional_system_prompt(cat, allow_direct_answer=allow_direct_answer)
+            system = get_professional_system_prompt(cat)
             prompt = build_professional_answer_prompt(st.rolling_summary, last_k, user_q)
+            llm_start = time.perf_counter()
             answer, gen_dt, first_latency = llm_generate(
                 MODEL_SMALL,
                 system,
@@ -308,17 +422,34 @@ class EnhancedPipeline:
                 is_main_llm=False,
                 stream_callback=emit,
                 conversation_turns=st.turns,
+                request_id=f"{request_id}-chitchat",
             )
             self.memory.append_assistant(cat, answer)
             self.cache.write(cat, q_emb, user_q, answer)
-            
+
+            gen_dt = gen_dt if gen_dt is not None else 0.0
             first_latency = first_latency if first_latency is not None else 0.0
             timings["chitchat_first_token_ms"] = first_latency * 1000
             timings["chitchat_ms"] = max(gen_dt - first_latency, 0.0) * 1000
-            timings["e2e_ms"] = first_latency * 1000
-            print(
-                "Step chitchat_generation: category=%s answer_preview=%r timing_ms=%.2f total_ms=%.2f"
-                % (cat, str(answer)[:120], timings["chitchat_ms"], timings["e2e_ms"])
+            timings["first_token_overall_ms"] = ((llm_start - t_start) + first_latency) * 1000
+            timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
+            timings.setdefault("tool_execution_ms", 0.0)
+            log_stage(
+                "llm_call",
+                llm_start,
+                model=MODEL_SMALL,
+                enable_tools=False,
+                tool_count=0,
+                first_token_ms=round(first_latency * 1000, 1),
+                generation_ms=round(timings["chitchat_ms"], 1),
+                prompt_chars=len(prompt),
+            )
+            log_stage(
+                "final_response",
+                t_start,
+                category=cat,
+                intent=intent,
+                cached=False,
             )
             return {
                 "category": cat,
@@ -332,19 +463,82 @@ class EnhancedPipeline:
                 "answer_stream": answer_tokens or [answer],
             }
 
-        # Prepare context reuse based on similarity decision
+        allow_direct_answer = False
         top_recommendations: List[Dict[str, Any]] = []
         forced_tool_result: Optional[Dict[str, Any]] = None
+        enable_tools = True
 
         if reuse_decision:
-            reuse_category, reuse_context, reuse_similarity, reuse_age = reuse_decision
+            _, reuse_context, reuse_similarity, _ = reuse_decision
             allow_direct_answer = True
             top_recommendations = reuse_context.recommendations
-            forced_tool_result = self._build_forced_tool_result(reuse_context, reuse_similarity)
-            print(
-                "Step reuse_cached_context: category=%s cached_products=%d similarity=%.3f"
-                % (cat, len(top_recommendations), reuse_similarity)
+            enable_tools = False
+            timings["tool_execution_ms"] = 0.0
+            logger.debug(
+                "req_id=%s stage=reuse_cached_context category=%s similarity=%.3f products=%d",
+                request_id,
+                cat,
+                reuse_similarity,
+                len(top_recommendations),
             )
+        else:
+            continuation_score = metrics.get("continuation_score", 0.0)
+            user_lower = user_q.lower()
+            followup_signals = (
+                "more about",
+                "tell me more",
+                "more details",
+                "more detail",
+                "about it",
+                "about that",
+                "the one",
+                "same one",
+                "which you",
+            )
+            is_followup_query = continuation_score >= 0.2 or any(sig in user_lower for sig in followup_signals)
+
+            fallback_category = metrics.get("recent_category") or recent_category
+            fallback_context = None
+            if is_followup_query and fallback_category:
+                fallback_context = self.memory.get_latest_tool_context(fallback_category)
+                if fallback_context is None and fallback_category != cat:
+                    fallback_context = self.memory.get_latest_tool_context(cat)
+
+            if fallback_context:
+                allow_direct_answer = True
+                top_recommendations = fallback_context.recommendations
+                enable_tools = False
+                cat = fallback_context.category
+                timings["tool_execution_ms"] = 0.0
+                metrics["context_inherited"] = True
+                metrics["recent_category"] = fallback_context.category
+                logger.debug(
+                    "req_id=%s stage=reuse_fallback category=%s products=%d continuation_score=%.2f",
+                    request_id,
+                    fallback_context.category,
+                    len(top_recommendations),
+                    continuation_score,
+                )
+            else:
+                prefetch_start = time.perf_counter()
+                prefetched = self._prefetch_primary_tool(cat, user_q)
+                cached_flag = None
+                if prefetched:
+                    cached_flag = prefetched.get("result", {}).get("cached")
+                timings["tool_execution_ms"] = log_stage(
+                    "tool_prefetch",
+                    prefetch_start,
+                    success=bool(prefetched),
+                    cached=cached_flag,
+                )
+                if prefetched:
+                    forced_tool_result = prefetched
+                    enable_tools = False
+                    payload = prefetched.get("result", {}) or {}
+                    recs = payload.get("recommendations") or []
+                    if recs:
+                        top_recommendations = recs
+                        allow_direct_answer = True
 
         system = get_professional_system_prompt(cat, allow_direct_answer=allow_direct_answer)
 
@@ -354,46 +548,58 @@ class EnhancedPipeline:
             user_q,
             product_contexts=top_recommendations if top_recommendations else None,
         )
-        print(
-            "Step prompt_build: category=%s prompt_length=%d system_length=%d"
-            % (cat, len(prompt), len(system))
+        logger.debug(
+            "req_id=%s stage=prompt_build category=%s prompt_len=%d system_len=%d",
+            request_id,
+            cat,
+            len(prompt),
+            len(system),
         )
 
-        max_tokens = 1024
+        max_tokens = 60
 
+        response_model = MODEL_MAIN if enable_tools else MODEL_SMALL
+
+        llm_start = time.perf_counter()
         if forced_tool_result is None:
-            answer, tool_results, first_latency = llm_generate_with_tools(
-                MODEL_MAIN,
+            answer, tool_results, total_latency, first_latency = llm_generate_with_tools(
+                response_model,
                 system,
                 prompt,
                 max_tokens=max_tokens,
-                is_main_llm=True,
+                is_main_llm=enable_tools,
                 category=cat,
                 stream_callback=emit,
+                enable_tools=enable_tools,
                 conversation_turns=st.turns,
+                request_id=request_id,
             )
         else:
-            answer, tool_results, first_latency = llm_generate_with_tools(
-                MODEL_MAIN,
+            answer, tool_results, total_latency, first_latency = llm_generate_with_tools(
+                response_model,
                 system,
                 prompt,
                 max_tokens=max_tokens,
-                is_main_llm=True,
+                is_main_llm=enable_tools,
                 category=cat,
                 stream_callback=emit,
+                enable_tools=enable_tools,
                 forced_tool_result=forced_tool_result,
                 conversation_turns=st.turns,
+                request_id=request_id,
             )
 
-        print(
-            "Step main_llm_call: category=%s answer_preview=%r max_tokens=%d tools_invoked=%d"
-            % (cat, str(answer)[:120], max_tokens, len(tool_results))
+        logger.debug(
+            "req_id=%s stage=main_llm_call category=%s tools=%d",
+            request_id,
+            cat,
+            len(tool_results),
         )
 
-        if forced_tool_result is None and tool_results:
+        if enable_tools and tool_results:
             tool_output = tool_results[0].get("result", {})
             recommendations = tool_output.get("recommendations")
-            if tool_output.get("success") and recommendations:
+            if tool_output.get("success") and recommendations and not tool_output.get("from_cache"):
                 self.memory.store_tool_context(
                     cat,
                     user_q,
@@ -401,33 +607,89 @@ class EnhancedPipeline:
                     recommendations,
                     max_entries=3,
                 )
-                print(
-                    "Step store_tool_context: category=%s stored=%d_products"
-                    % (cat, len(recommendations))
+                logger.debug(
+                    "req_id=%s stage=store_tool_context category=%s products=%d",
+                    request_id,
+                    cat,
+                    len(recommendations),
                 )
+
+        if top_recommendations:
+            self.memory.store_tool_context(
+                cat,
+                user_q,
+                q_emb.tolist(),
+                top_recommendations,
+                max_entries=3,
+            )
 
         self.memory.append_assistant(cat, answer)
         self.cache.write(cat, q_emb, user_q, answer)
-
+        logger.debug("req_id=%s stage=tool_results count=%d", request_id, len(tool_results))
+        total_latency = total_latency if total_latency is not None else 0.0
         first_latency = first_latency if first_latency is not None else 0.0
         timings["main_llm_first_token_ms"] = first_latency * 1000
-        timings["main_llm_ms"] = 0.0
-        timings["e2e_ms"] = first_latency * 1000
-        print(
-            "Step final_response: category=%s intent=%s tools_used=%s total_ms=%.2f"
-            % (
-                cat,
-                intent,
-                [result.get("tool_name") for result in tool_results if result.get("success")],
-                timings["e2e_ms"],
-            )
-        )
+        timings["main_llm_ms"] = max(total_latency - first_latency, 0.0) * 1000
+        timings["first_token_overall_ms"] = ((llm_start - t_start) + first_latency) * 1000
+        timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
 
-        return {
+        log_stage(
+            "llm_call",
+            llm_start,
+            model=response_model,
+            enable_tools=enable_tools,
+            tool_count=len(tool_results),
+            first_token_ms=round(first_latency * 1000, 1),
+            generation_ms=round(timings["main_llm_ms"], 1),
+            prompt_chars=len(prompt),
+        )
+        log_stage(
+            "final_response",
+            t_start,
+            category=cat,
+            intent=intent,
+            tool_count=len(tool_results),
+        )
+        primary_tool_payload: Dict[str, Any] = {}
+        if tool_results:
+            primary_tool_payload = tool_results[0].get("result", {}) or {}
+
+        recommendations: List[Dict[str, Any]] = []
+        if primary_tool_payload:
+            # allow both nested {result: {recommendations: [...]}} and flat recommendations key
+            nested_result = primary_tool_payload.get("result", {}) or {}
+            recs = nested_result.get("recommendations") or primary_tool_payload.get("recommendations")
+            if isinstance(recs, list):
+                recommendations = recs
+
+        # if not recommendations:
+        #     recommendations = top_recommendations or []
+        # canvas_spec: Optional[Dict[str, Any]] = None
+        # if recommendations:
+        #     canvas_input = {
+        #         "recommendations": recommendations,
+        #         "category": cat,
+        #         "intent": intent,
+        #     }
+        #     canvas_spec = generate_canvas_spec(
+        #         store_json=self.store_json,
+        #         user_journey={},
+        #         history=self.memory.conversation_history,
+        #         visible_products=[],
+        #         rag_output=canvas_input,
+        #         user_query=user_q,
+        #         spoken_response=answer,
+        #     )
+        #     if isinstance(canvas_spec, dict):
+        #         canvas_spec.pop("speak", None)
+
+        final_result = {
             "category": cat,
             "intent": intent,
             "cached": False,
             "answer": answer,
+            "spoken_response": answer,
+            "recommendations": recommendations,
             "timings_ms": timings,
             "context_inherited": context_inherited,
             "recent_category": recent_category,
@@ -435,7 +697,12 @@ class EnhancedPipeline:
             "tools_used": [result["tool_name"] for result in tool_results if result.get("success")],
             "tool_results": tool_results,
             "answer_stream": answer_tokens or [answer],
+            # "canvas_spec": canvas_spec,
         }
+
+        performance_profiler.record_query(user_q, final_result, model_config.get_provider(), model_config.get_main_model())
+
+        return final_result
 
 
 def _load_knowledge_base() -> tuple[List[ProductDoc], str]:
@@ -490,50 +757,6 @@ def demo():
 
     total_queries = 0
     total_time = 0.0
-    # scenarios = [
-    #     "switch openai gpt-4o-mini",
-    #     "What's the current price of Nike Pegasus 40?",
-    #     "Compare Nike Pegasus 40 with Adidas Boston 12 features",
-    #     "Check inventory for Nike Pegasus 40 in size 10",
-    #     "Get size recommendation for Nike Pegasus 40 for a runner with 26cm feet",
-    #     "hey",
-    #     "you there?",
-    #     "ok listen carefully...",
-    #     "What’s the heel-to-toe drop for Nike Pegasus 40?",
-    #     "remind me again the drop on pegasus 40?",
-    #     "sorry i forgot, drop for pegasus 40 in mm please",
-    #     "pegusas 40 *typo*… the ‘dropp’ is same as v39 right?",
-    #     "actually ignore that. is the outsole good on wet roads?",
-    #     "hmm your answer sounds generic. cite the source doc id.",
-    #     "ok but if i run 5k every day, will it last 6 months? give a short estimate",
-    #     "explain like i’m 5 in 2 bullets",
-    #     "now explain like a shoe engineer, keep it short",
-    #     "tell me more about the Pegasus 40 upper #1",
-    #     "tell me more about the Pegasus 40 upper #2",
-    #     "tell me more about the Pegasus 40 upper #3",
-    #     "tell me more about the Pegasus 40 midsole #1",
-    #     "tell me more about the Pegasus 40 midsole #2",
-    #     "tell me more about the Pegasus 40 midsole #3",
-    #     "tell me more about the Pegasus 40 outsole #1",
-    #     "tell me more about the Pegasus 40 outsole #2",
-    #     "tell me more about the Pegasus 40 outsole #3",
-    #     "list 5 pros and 5 cons of Pegasus 40 for daily training",
-    #     "summarize everything we discussed on pegasus so far in 5 lines",
-    #     "fine. switch topic—Compare Adidas Boston 12 with Nike Pegasus 40 cushioning.",
-    #     "wait, only Boston 12 midsole vs Pegasus 40 midsole; 3 bullets",
-    #     "actually… which one rides firmer? one-word answer only",
-    #     "now give me details again with citations",
-    #     "i changed my mind, forget all that. what’s the drop for pegasus 40?",
-    #     "ok last time: DROP for Pegasus 40???",
-    #     "i said ignore previous, but also remember it… does that make sense?",
-    #     "btw who is the president of india today?",
-    #     "sorry sorry back to shoes.",
-    #     "Is Head & Shoulders Supreme safe for color-treated hair?",
-    #     "give me only a yes/no first",
-    #     "now explain why in one sentence",
-    #     "give 2 caveats I should know",
-    #     "cool.",
-    # ]
     scenarios= []
 
 
@@ -625,6 +848,10 @@ def demo():
 
         print()
         print(f"🤖 Assistant: {out.get('answer')}")
+        print()
+        if "canvas_spec" in out:
+            print("🎨 Canvas Specification:")
+            print(json.dumps(out["canvas_spec"], indent=2))
         print()
         print("⏱️  Timing Breakdown:")
         for key, value in timings.items():

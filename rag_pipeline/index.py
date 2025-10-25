@@ -13,6 +13,7 @@ import numpy as np
 
 from enhanced_knowledge_base import ProductDoc
 
+from .local_embeddings import embed_text, embed_texts
 from .providers import openai_client
 
 
@@ -119,9 +120,15 @@ class EnhancedVectorIndex:
         else:
             if texts_to_embed:
                 print(f"🔄 Generating new embeddings for {len(texts_to_embed)} documents...")
-                res = openai_client.embeddings.create(input=texts_to_embed, model=self.model)
-                for i, doc in enumerate(self.docs):
-                    embs.append(np.array(res.data[i].embedding, dtype=np.float32))
+                source = "local embeddings"
+                local_vectors = embed_texts(texts_to_embed)
+                if local_vectors is not None:
+                    embs = [np.array(vec, dtype=np.float32) for vec in local_vectors]
+                else:
+                    res = openai_client.embeddings.create(input=texts_to_embed, model=self.model)
+                    for i, _ in enumerate(self.docs):
+                        embs.append(np.array(res.data[i].embedding, dtype=np.float32))
+                    source = f"OpenAI model '{self.model}'"
                 try:
                     with open(cache_file, "wb") as handle:
                         pickle.dump(
@@ -135,17 +142,23 @@ class EnhancedVectorIndex:
                     print(f"💾 Cached embeddings saved to: {cache_file.name}")
                 except Exception as e:
                     print(f"⚠️  Failed to save cache: {e}")
+                else:
+                    print(f"   ↳ Embedded via {source}")
 
         self.mat = np.vstack(embs) if embs else np.zeros((0, 1), dtype=np.float32)
         elapsed = (time.perf_counter() - t0) * 1000
         status = "from cache" if cache_hit else "newly generated"
-        print(f"[hybrid_index] built {len(self.docs)} docs in {elapsed:.1f} ms ({status}) with OpenAI model='{self.model}'")
+        print(f"[hybrid_index] built {len(self.docs)} docs in {elapsed:.1f} ms ({status})")
 
     def search(self, query: str, filters: Dict[str, Any], topk: int) -> List[Tuple[Doc, float]]:
         assert self.mat is not None, "Index not built"
 
-        res = openai_client.embeddings.create(input=[query], model=self.model)
-        qe = np.array(res.data[0].embedding, dtype=np.float32)
+        qe = embed_text(query)
+        if qe is not None:
+            qe = np.array(qe, dtype=np.float32)
+        else:
+            res = openai_client.embeddings.create(input=[query], model=self.model)
+            qe = np.array(res.data[0].embedding, dtype=np.float32)
 
         sims = np.dot(self.mat, qe) / (np.linalg.norm(self.mat, axis=1) * np.linalg.norm(qe) + 1e-9)
 

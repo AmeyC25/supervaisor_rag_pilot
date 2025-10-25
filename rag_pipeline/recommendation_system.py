@@ -10,10 +10,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from openai import OpenAI
 
-try:
-    from sentence_transformers import SentenceTransformer
-except ImportError:  # pragma: no cover - fallback when dependency missing
-    SentenceTransformer = None  # type: ignore
+from .local_embeddings import DEFAULT_MODEL_ID, embed_text, embed_texts, get_embedder
 
 # Configure logging once per module
 logging.basicConfig(level=logging.INFO)
@@ -121,32 +118,18 @@ class ProductRecommendationSystem:
     
     
     
-    def _load_embedder(self) -> Tuple[Optional[SentenceTransformer], Optional[str]]:
-        """Load the local embedding model if available."""
+    def _load_embedder(self) -> Tuple[Optional[object], Optional[str]]:
+        """Load the shared local embedding model via the helper module."""
 
-        if SentenceTransformer is None:
-            logger.warning("sentence-transformers not installed; fast recommendations will use keyword scoring only")
+        embedder = get_embedder()
+        if embedder is None:
+            logger.warning(
+                "Local embedding model unavailable; fast recommendations will rely on metadata heuristics only"
+            )
             return None, None
 
-        # Prefer the fine-tuned model that ships with the repository
-        custom_model_dir = Path(__file__).resolve().parent / "custom_product_model"
-        if custom_model_dir.exists():
-            try:
-                logger.info("Loading custom embedding model from %s", custom_model_dir)
-                model = SentenceTransformer(str(custom_model_dir), device="cpu")
-                return model, "custom_product_model"
-            except Exception as err:
-                logger.warning("Failed to load custom embedding model: %s", err)
-
-        # Fall back to a lightweight public model if network/cache allows
-        fallback_model_id = "sentence-transformers/all-MiniLM-L6-v2"
-        try:
-            logger.info("Falling back to default embedding model %s", fallback_model_id)
-            model = SentenceTransformer(fallback_model_id, device="cpu")
-            return model, fallback_model_id
-        except Exception as err:
-            logger.warning("Could not load fallback embedding model: %s", err)
-            return None, None
+        model_name = getattr(embedder, "model_name_or_path", DEFAULT_MODEL_ID)
+        return embedder, str(model_name)
 
     def _build_embedding_index(self) -> None:
         """Prepare semantic representations, keyword sets, and category indices."""
@@ -274,8 +257,6 @@ class ProductRecommendationSystem:
         - Seamlessly migrate a valid legacy cache (product.embeddings.pkl) to the new location
         """
 
-        assert self.embedder is not None, "Embedder must be available to create embeddings"
-
         # Legacy path (next to product.json)
         legacy_cache_path = Path(self.products_file_path).with_suffix(".embeddings.pkl")
 
@@ -333,13 +314,17 @@ class ProductRecommendationSystem:
         if arr is not None:
             return arr
 
-        logger.info("Encoding %d products with %s", len(documents), self.embedding_model_name)
-        embeddings = self.embedder.encode(
-            documents,
-            batch_size=min(32, max(4, len(documents))),
-            show_progress_bar=False,
-            normalize_embeddings=True,
+        logger.info(
+            "Encoding %d products with %s",
+            len(documents),
+            self.embedding_model_name or DEFAULT_MODEL_ID,
         )
+        embeddings = embed_texts(documents)
+        if embeddings is None:
+            logger.warning(
+                "Local embedding encode failed; falling back to zero vectors for recommendations"
+            )
+            return np.zeros((len(documents), 1), dtype=np.float32)
 
         # Persist to stable cache path
         try:
@@ -489,13 +474,12 @@ class ProductRecommendationSystem:
 
         important_terms = self._extract_important_terms(query_tokens)
 
-        if self.product_embeddings is not None and self.embedder is not None:
-            query_embedding = self.embedder.encode(
-                [user_query],
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )[0]
-            similarity_scores = self.product_embeddings @ np.array(query_embedding, dtype=np.float32)
+        if self.product_embeddings is not None:
+            query_embedding = embed_text(user_query)
+            if query_embedding is not None:
+                similarity_scores = self.product_embeddings @ np.array(query_embedding, dtype=np.float32)
+            else:
+                similarity_scores = np.zeros(len(self.products_data), dtype=np.float32)
         else:
             similarity_scores = np.zeros(len(self.products_data), dtype=np.float32)
 

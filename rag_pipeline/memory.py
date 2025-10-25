@@ -103,6 +103,12 @@ class Memory:
             contexts.extend(state.recent_tool_contexts)
         return contexts
 
+    def get_latest_tool_context(self, cat: Optional[str]) -> Optional[CachedToolContext]:
+        if not cat:
+            return None
+        contexts = self.get(cat).recent_tool_contexts
+        return contexts[0] if contexts else None
+
     def get_recent_categories(self, n: int = 3) -> List[str]:
         if not self.conversation_history:
             return []
