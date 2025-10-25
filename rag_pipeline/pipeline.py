@@ -40,7 +40,7 @@ from .semantic import classify_category_nlp, classify_intent
 from .tools import tool_executor, tool_registry
 from .utils import token_count
 from .recommendation_system import ProductRecommendationSystem
-# from .canvas_agent import generate_canvas_spec
+from .canvas_agent import generate_canvas_spec
 
 
 CONTEXT_REUSE_SIM_THRESHOLD = 0.78
@@ -662,26 +662,26 @@ class EnhancedPipeline:
             if isinstance(recs, list):
                 recommendations = recs
 
-        # if not recommendations:
-        #     recommendations = top_recommendations or []
-        # canvas_spec: Optional[Dict[str, Any]] = None
-        # if recommendations:
-        #     canvas_input = {
-        #         "recommendations": recommendations,
-        #         "category": cat,
-        #         "intent": intent,
-        #     }
-        #     canvas_spec = generate_canvas_spec(
-        #         store_json=self.store_json,
-        #         user_journey={},
-        #         history=self.memory.conversation_history,
-        #         visible_products=[],
-        #         rag_output=canvas_input,
-        #         user_query=user_q,
-        #         spoken_response=answer,
-        #     )
-        #     if isinstance(canvas_spec, dict):
-        #         canvas_spec.pop("speak", None)
+        if not recommendations:
+            recommendations = top_recommendations or []
+        canvas_spec: Optional[Dict[str, Any]] = None
+        if recommendations:
+            canvas_input = {
+                "recommendations": recommendations,
+                "category": cat,
+                "intent": intent,
+            }
+            canvas_spec = generate_canvas_spec(
+                store_json=self.store_json,
+                user_journey={},
+                history=self.memory.conversation_history,
+                visible_products=[],
+                rag_output=canvas_input,
+                user_query=user_q,
+                spoken_response=answer,
+            )
+            if isinstance(canvas_spec, dict):
+                canvas_spec.pop("speak", None)
 
         final_result = {
             "category": cat,
@@ -697,7 +697,7 @@ class EnhancedPipeline:
             "tools_used": [result["tool_name"] for result in tool_results if result.get("success")],
             "tool_results": tool_results,
             "answer_stream": answer_tokens or [answer],
-            # "canvas_spec": canvas_spec,
+            "canvas_spec": canvas_spec,
         }
 
         performance_profiler.record_query(user_q, final_result, model_config.get_provider(), model_config.get_main_model())

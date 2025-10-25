@@ -1,127 +1,69 @@
-# In gemini/rag_pipeline/canvas_agent.py
+"""
+Python implementation of the CanvasAgent logic for generating UI specifications.
+This module translates the logic from the TypeScript canvasAgent.ts file.
+"""
 
-import os
 import json
-import re
-import httpx
-from typing import List, Dict, Any, Optional, Callable, TypedDict, Literal
+from typing import Any, Dict, List, Optional
 
-# --- Type Definitions (from TS) ---
+from .providers import openai_client
+from .config import MODEL_MAIN
 
-class HistoryItem(TypedDict):
-    role: Literal["user", "assistant"]
-    content: str
-
-class VisualItem(TypedDict):
-    label: str
-    prob: float
-
-class RenderSpec(TypedDict):
-    component: Literal["Home", "Map", "Options", "Display", "Product", "Comparison"]
-    props: Optional[Dict[str, Any]]
-    # 'speak' key removed from here
-
-class UserJourneyCache(TypedDict, total=False):
-    category: str
-    gender: str
-    location_section_id: str
-    size: str
-    priority: str
-    viewed_products: List[str]
-
-# Using Any for StoreJSON as its structure isn't fully defined
-StoreJSON = Dict[str, Any]
-
-# --- Environment/Config ---
-
-# Make sure these environment variables are set in your .env or Docker environment
-# VERTEX_URL = os.getenv("EXPO_PUBLIC_VERTEX_URL")
-VERTEX_URL = 'https://one-for-all2-dot-pixel-launch-demo-guides.uc.r.appspot.com/vertex'
-#  = os.environ.get(, "https://your-vertex-api-endpoint.com")
-# PIXEL_TOKEN = os.getenv("EXPO_PUBLIC_PIXEL_TOKEN")
-
-PIXEL_TOKEN  = 'roHqvjIasH1ObECaeP_xdQ'
-GEMINI_MODEL = "gemini-2.5-flash"
-
-class CanvasAgent:
+def build_canvas_prompt(
+    store_json: Dict[str, Any],
+    user_journey: Dict[str, Any],
+    recent_messages: List[Dict[str, Any]],
+    visible_products: List[str],
+    rag_output: Dict[str, Any],
+    spoken_response: Optional[str],
+) -> str:
     """
-    Python port of the TypeScript CanvasAgent.
-    This agent controls UI state by calling an LLM with a large, rule-based prompt.
-    It no longer generates speech.
+    Builds the system prompt for the Canvas Agent LLM call.
     """
-    def __init__(
-        self,
-        store_json: StoreJSON,
-        on_cache_update: Optional[Callable[[UserJourneyCache], None]] = None,
-    ):
-        self.store_json = store_json
-        self.visual: List[VisualItem] = []
-        self.history: List[HistoryItem] = []
-        self.user_journey_cache: UserJourneyCache = {}
-        self.on_cache_update = on_cache_update or (lambda cache: None)
-        self.http_client = httpx.AsyncClient(timeout=30.0)
+    journey_context = f"USER JOURNEY CACHE (USER'S PROGRESS):\n{json.dumps(user_journey, indent=2)}\n"
+    recent_context = "RECENT MESSAGES (latest last, up to 5):\n" + "\n".join(
+        [f"- {m['role'].upper()}: {m['text']}" for m in recent_messages]
+    ) if recent_messages else "RECENT MESSAGES: none\n"
 
-    def set_context(self, store_json: StoreJSON):
-        self.store_json = store_json
+    # NEW: Sanitize and simplify the RAG output to reduce token usage
+    simplified_recommendations = []
+    for product in rag_output.get('recommendations', []):
+        if isinstance(product, dict):
+            simplified_recommendations.append({
+                "sku": product.get("sku"),
+                "title": product.get("title"),
+                "brand": product.get("brand"),
+                "category": product.get("category"),
+                "product_type": product.get("product_type"),
+                "price": product.get("price"),
+                "rating": product.get("rating"),
+            })
 
-    def set_visual(self, items: List[VisualItem]):
-        self.visual = items if isinstance(items, list) else []
+    rag_context = f"RETRIEVED PRODUCT CONTEXT:\n{json.dumps(simplified_recommendations, indent=2)}\n"
+    spoken_context = (
+        f"VOICE RESPONSE SUMMARY (what the assistant said aloud):\n{spoken_response.strip()}\n"
+        if spoken_response and spoken_response.strip()
+        else "VOICE RESPONSE SUMMARY (what the assistant said aloud):\nAssistant asked for more details or declined to answer yet.\n"
+    )
 
-    def add(self, role: Literal["user", "assistant"], content: str):
-        self.history.append({"role": role, "content": content})
-        if len(self.history) > 50:
-            self.history = self.history[-50:]
-
-    def _sys(
-        self,
-        visual: List[VisualItem],
-        recent: List[HistoryItem],
-    ) -> str:
-        """
-        Builds the system prompt.
-        
-        NOTE: In the original TS, `visibleProducts` came from a frontend
-        `useStore.getState()`. The backend cannot access this.
-        We substitute `self.user_journey_cache.get("viewed_products", [])`
-        as the most logical replacement, making the agent self-contained.
-        """
-        
-        # Using agent's own cache for viewed products
-        visible_products = self.user_journey_cache.get("viewed_products", [])
-        visible_products_str = json.dumps(visible_products) if visible_products else "none"
-
-        vc_lines = [f'- "{v["label"]}" (p={v["prob"]:.2f})' for v in visual]
-        vc = f"VISUAL CONTEXT:{''.join(vc_lines)}" if visual else "VISUAL CONTEXT: none"
-
-        journey_context = f"USER JOURNEY CACHE (USER'S PROGRESS):\n{json.dumps(self.user_journey_cache, indent=2)}\n"
-
-        recent_lines = [f'- {m["role"].upper()}: {m["content"]}' for m in recent]
-        recent_context = (
-            f"RECENT MESSAGES (latest last, up to 5):\n" + "\n".join(recent_lines) + "\n"
-            if recent
-            else "RECENT MESSAGES: none\n"
-        )
-
-        # This is the large prompt string from canvasAgent.ts.txt
-        # (All rules from the TS file are copied here)
-        return f"""ROLE
-You are a canvas selector for an in-store Nike assistant.
-Choose exactly one React screen and props for each turn based on the conversation.
+    prompt = f"""
+ROLE:
+You are a canvas selector for an in-store assistant. Choose exactly one React screen and props for each turn.
 
 {journey_context}
 {recent_context}
+{rag_context}
+{spoken_context}
 
-DATA SOURCE
-Use only STORE_JSON for everything.
-Never invent products, SKUs, prices, images, or locations.
+DATA SOURCE:
+Use only the provided STORE_JSON and RETRIEVED PRODUCT CONTEXT for all product information. Never invent products, SKUs, or details.
 
-STORE_JSON
+STORE_JSON STRUCTURE:
 - Sections: store.floors[].sections[] with {{section_id, display_name, location_text, location_image, isle_image}}
 - Products: products[] with full metadata
 - Placements: placements[] mapping {{section_id}} -> grid_spec {{rows, cols}} and grid[] of {{position, sku}}
-{json.dumps(self.store_json or {}, indent=2)}
 
-The user is currently viewing these products: {visible_products_str}. Use this as context for subsequent questions.
+The user is currently viewing these products: {visible_products or 'none'}.Use this as context for subsequent questions.
 If you have these two and user asks for comparison, go to the Comparison screen.
 
 PAGE COMPONENT RULES
@@ -213,154 +155,58 @@ FLOW LOCKS
 OUTPUT FORMAT
 Return ONLY:
 {{"component":"Home"|"Map"|"Display"|"Options"|"Product"|"Comparison","props":{{...}}}}
-{vc}
 """
+    return prompt
 
-    def _build_messages(self) -> List[Dict[str, str]]:
-        recent = self.history[-5:]
-        chat = self.history[-7:]
-        
-        messages = [
-            {
-                "role": "system",
-                "content": self._sys(self.visual, recent),
-            },
-            *[{"role": m["role"], "content": m["content"]} for m in chat],
-            {"role": "user", "content": "Return ONLY the JSON per OUTPUT FORMAT."},
-        ]
-        return messages
+def generate_canvas_spec(
+    store_json: Dict[str, Any],
+    user_journey: Dict[str, Any],
+    history: List[Dict[str, Any]],
+    visible_products: List[str],
+    rag_output: Dict[str, Any],
+    user_query: str,
+    spoken_response: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Generates the canvas specification JSON by calling the LLM.
+    """
+    recent_messages = history[-5:]
+    system_prompt = build_canvas_prompt(
+        store_json,
+        user_journey,
+        recent_messages,
+        visible_products,
+        rag_output,
+        spoken_response,
+    )
 
-    def _to_prompt_string(self, messages: List[Dict[str, str]]) -> str:
-        return "\n\n".join(
-            [f"{m['role'].upper()}:\n{m['content']}" for m in messages]
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": (
+                f"User query: '{user_query}'.\n"
+                f"Assistant spoken response: '{spoken_response or 'N/A'}'.\n"
+                "Return ONLY the JSON per OUTPUT FORMAT (component + props only)."
+            ),
+        },
+    ]
+
+    try:
+        response = openai_client.chat.completions.create(
+            model=MODEL_MAIN,
+            messages=messages,
+            # CHANGED: Increased max_tokens to prevent truncation
+            max_tokens=1536,
+            temperature=0.1,
+            response_format={"type": "json_object"},
         )
-
-    def _strip_code_fences(self, s: str) -> str:
-        match = re.search(r"```(?:json)?\s*([\s\S]*?)```", s, re.IGNORECASE)
-        return match.group(1).strip() if match else s.strip()
-
-    def _extract_json_object_string(self, s: str) -> Optional[str]:
-        start = s.find("{")
-        if start == -1:
-            return None
-        depth = 0
-        in_str = None
-        prev = ""
-        for i in range(start, len(s)):
-            ch = s[i]
-            if in_str:
-                if ch == in_str and prev != "\\":
-                    in_str = None
-            else:
-                if ch == '"' or ch == "'":
-                    in_str = ch
-                elif ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        return s[start : i + 1]
-            prev = ch
+        content = response.choices[0].message.content
+        if content:
+            if content.strip().startswith("```json"):
+                content = content.strip()[7:-3]
+            return json.loads(content)
+    except Exception as e:
+        print(f"Error generating canvas spec: {e}")
         return None
-
-    def _try_parse_json(self, text: str) -> Optional[RenderSpec]:
-        if not text:
-            return None
-        s = self._strip_code_fences(text)
-        try:
-            return json.loads(s)
-        except json.JSONDecodeError:
-            pass
-        
-        obj = self._extract_json_object_string(s)
-        if not obj:
-            return None
-        try:
-            return json.loads(obj)
-        except json.JSONDecodeError:
-            pass
-        return None
-
-    def _update_user_journey_cache(self, spec: Optional[RenderSpec]):
-        if not spec or "props" not in spec or not spec["props"]:
-            return
-        
-        props = spec["props"]
-        component = spec["component"]
-        updated = False
-
-        def update_field(field: str, value: Any):
-            nonlocal updated
-            if value is not None and self.user_journey_cache.get(field) != value:
-                self.user_journey_cache[field] = value
-                updated = True
-
-        if "filters" in props and props["filters"]:
-            update_field("category", props["filters"].get("category"))
-            update_field("gender", props["filters"].get("gender"))
-            update_field("size", props["filters"].get("size"))
-            update_field("priority", props["filters"].get("priority"))
-        
-        update_field("category", props.get("selectedCategory"))
-        update_field("gender", props.get("selectedGender"))
-        update_field("location_section_id", props.get("section_id"))
-
-        if component == "Product" and "products" in props and isinstance(props["products"], list):
-            viewed = self.user_journey_cache.get("viewed_products", [])
-            new_skus = [
-                p["sku"] for p in props["products"] if isinstance(p, dict) and "sku" in p
-            ]
-            initial_length = len(viewed)
-            for sku in new_skus:
-                if sku not in viewed:
-                    viewed.append(sku)
-            
-            if len(viewed) > initial_length:
-                self.user_journey_cache["viewed_products"] = viewed
-                updated = True
-
-        if updated:
-            self.on_cache_update(self.user_journey_cache)
-
-    async def generate(self) -> Optional[RenderSpec]:
-        messages = self._build_messages()
-        prompt = self._to_prompt_string(messages)
-        
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "X-Access-Token": PIXEL_TOKEN,
-            "Gemini-Flash-Preview-Model": GEMINI_MODEL,
-        }
-        body = {"prompt": prompt, "user_input": ""}
-
-        try:
-            res = await self.http_client.post(VERTEX_URL, headers=headers, json=body)
-            res.raise_for_status()  # Raise exception for 4xx/5xx
-            data = res.json()
-            
-            text_candidates = [
-                data.get("choices", [{}])[0].get("message", {}).get("content"),
-                data.get("message", {}).get("content"),
-                data.get("content"),
-                data.get("output_text"),
-                data.get("text"),
-                data.get("generated_text")
-            ]
-            
-            text = next((tc for tc in text_candidates if tc), "")
-            
-            parsed = self._try_parse_json(
-                json.dumps(text) if not isinstance(text, str) else text
-            )
-            
-            self._update_user_journey_cache(parsed)
-            self.visual = []  # Clear visual context after use
-            return parsed
-        
-        except httpx.HTTPStatusError as e:
-            print(f"HTTP error calling Vertex: {e.response.text}")
-            return None
-        except Exception as e:
-            print(f"Error in CanvasAgent.generate: {e}")
-            return None
+    return None

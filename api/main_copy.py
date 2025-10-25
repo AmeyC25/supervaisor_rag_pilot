@@ -22,6 +22,7 @@ if token:
 
 from huggingface_hub import hf_hub_download
 print("Downloading CSM Model")
+
 print(hf_hub_download('sesame/csm-1b','model.safetensors', token=os.getenv('HUGGINGFACE_HUB_TOKEN')))
 
 import asyncio
@@ -51,7 +52,7 @@ from rag_pipeline.cache import SemanticCache
 from rag_pipeline.memory import Memory
 
 # ---- NEW: Import CanvasAgent ----
-from rag_pipeline.canvas_agent import CanvasAgent, StoreJSON, RenderSpec
+# from rag_pipeline.canvas_agent import CanvasAgent, StoreJSON, RenderSpec
 
 # ---- Your app-specific schemas/session store (assumed present) ----
 from .schemas import ChatRequest, SessionResponse, HealthResponse
@@ -83,7 +84,7 @@ if _device != DEVICE:
 tts_generator: Generator = load_csm_1b("cuda")
 
 
-
+StoreJSON = Dict[str, Any]
 
 # Tunables for streaming behavior
 _PACKET_MS = 600         # target duration per emitted WAV yield (~0.6s)
@@ -592,7 +593,7 @@ def load_store_json() -> StoreJSON:
 # NEW: Define a type for the combined pipeline object
 class SessionPipelines(TypedDict):
     rag_pipeline: EnhancedPipeline
-    canvas_agent: CanvasAgent
+    # canvas_agent: CanvasAgent
 
 # REPLACED: pipeline_factory now creates BOTH pipelines
 def pipeline_factory() -> SessionPipelines:
@@ -606,15 +607,15 @@ def pipeline_factory() -> SessionPipelines:
     rag_pipeline = EnhancedPipeline(state.shared_index, rag_cache, rag_memory)
     
     # 2. Create CanvasAgent
-    def on_cache_update(cache: Dict[str, Any]):
-        # This callback can be used for logging or persistence
-        logger.debug(f"CanvasAgent cache updated: {cache}")
-        pass
+    # def on_cache_update(cache: Dict[str, Any]):
+    #     # This callback can be used for logging or persistence
+    #     logger.debug(f"CanvasAgent cache updated: {cache}")
+    #     pass
         
-    canvas_agent = CanvasAgent(store_json=state.store_json, on_cache_update=on_cache_update)
+    # canvas_agent = CanvasAgent(store_json=state.store_json, on_cache_update=on_cache_update)
     
     # 3. Return both in a dictionary
-    return {"rag_pipeline": rag_pipeline, "canvas_agent": canvas_agent}
+    return {"rag_pipeline": rag_pipeline}
 
 
 @app.on_event("startup")
@@ -671,7 +672,7 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
     try:
         # session.pipeline is now a SessionPipelines (dict)
         rag_pipeline: EnhancedPipeline = session.pipeline["rag_pipeline"]
-        canvas_agent: CanvasAgent = session.pipeline["canvas_agent"]
+        # canvas_agent: CanvasAgent = session.pipeline["canvas_agent"]
 
         # 1. Get RAG response (speech)
         # Note: .handle() is sync, run in thread
@@ -680,18 +681,20 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
             None, functools.partial(rag_pipeline.handle, req.query)
         )
         speak_text = (rag_result.get("answer", "")).strip()
+        canvas_spec_pipeline = (rag_result.get("canvas_spec", "")).strip()
+
         
         # 2. Update CanvasAgent with the full turn
-        canvas_agent.add("user", req.query)
-        if speak_text:
-            canvas_agent.add("assistant", speak_text)
+        # canvas_agent.add("user", req.query)
+        # if speak_text:
+        #     canvas_agent.add("assistant", speak_text)
         
         # 3. Get CanvasAgent response (UI)
-        canvas_spec = await canvas_agent.generate() # This returns RenderSpec
+        # canvas_spec = await canvas_agent.generate() # This returns RenderSpec
 
         # 4. Combine results for the text response
         combined_response = {
-            "canvas_spec": canvas_spec,
+            "canvas_spec": canvas_spec_pipeline,
             "speak_text": speak_text,
             "rag_metadata": {
                 "intent": rag_result.get("intent"),
@@ -783,7 +786,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
             # Pipelines
             rag_pipeline: EnhancedPipeline = session.pipeline["rag_pipeline"]
-            canvas_agent: CanvasAgent = session.pipeline["canvas_agent"]
+            # canvas_agent: CanvasAgent = session.pipeline["canvas_agent"]
 
             # -------- streaming queues --------
             token_q: asyncio.Queue[str] = asyncio.Queue(maxsize=256)  # tokens from RAG (text)
@@ -797,22 +800,16 @@ async def websocket_endpoint(websocket: WebSocket):
 
             # -------- Canvas (user-only) in parallel, emit ASAP --------
             t_canvas = time.perf_counter()
-            canvas_agent.add("user", transcript)
-            ui_task = asyncio.create_task(canvas_agent.generate())
-            await send_json_safe(websocket, {"type": "canvas_update", "data": {"component": "Loading", "props": {}}}, ws_send_lock, logger)
-            try:
-                render_spec = await ui_task
-            except Exception:
-                logger.exception(f"CanvasAgent.generate() failed for turn {turn_id}")
-                render_spec = None
-                await send_json_safe(websocket, {"type": "error", "data": "canvas_agent_error"}, ws_send_lock, logger)
+            # canvas_agent.add("user", transcript)
+            # ui_task = asyncio.create_task(canvas_agent.generate())
+            # try:
+            #     render_spec = await ui_task
+            # except Exception:
+            #     logger.exception(f"CanvasAgent.generate() failed for turn {turn_id}")
+            #     render_spec = None
+            #     await send_json_safe(websocket, {"type": "error", "data": "canvas_agent_error"}, ws_send_lock, logger)
 
-            component_json = {
-                "component": (render_spec or {}).get("component"),
-                "props": (render_spec or {}).get("props", {})
-            }
-            if not await send_json_safe(websocket, {"type": "canvas_update", "data": component_json}, ws_send_lock, logger):
-                stop_event.set(); return
+            
 
             # Local message list (no assistant text added here)
             messages.append({"role": "user", "content": transcript})
@@ -887,8 +884,22 @@ async def websocket_endpoint(websocket: WebSocket):
 
             speak_text = ""
             try:
+                await send_json_safe(websocket, {"type": "canvas_update", "data": {"component": "Loading", "props": {}}}, ws_send_lock, logger)
+
                 rag_result = await rag_future
+
                 speak_text = (rag_result.get("answer") or "").strip()
+                render_spec = (rag_result.get("canvas_spec") or "").strip()
+
+                component_json = {
+
+                "component": (render_spec or {}).get("component"),
+                "props": (render_spec or {}).get("props", {})
+                
+                }
+                if not await send_json_safe(websocket, {"type": "canvas_update", "data": component_json}, ws_send_lock, logger):
+                    stop_event.set(); return
+            
                 # Also send final full text once available
                 if speak_text:
                     await send_json_safe(websocket, {"type": "text_chunk", "data": speak_text}, ws_send_lock, logger)
