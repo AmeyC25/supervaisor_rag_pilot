@@ -20,10 +20,10 @@ token = os.getenv("HUGGINGFACE_HUB_TOKEN")
 if token:
     login(token=token, add_to_git_credential=True)
 
-from huggingface_hub import hf_hub_download
-print("Downloading CSM Model")
+# from huggingface_hub import hf_hub_download
+# print("Downloading CSM Model")
 
-print(hf_hub_download('sesame/csm-1b','model.safetensors', token=os.getenv('HUGGINGFACE_HUB_TOKEN')))
+# print(hf_hub_download('sesame/csm-1b','model.safetensors', token=os.getenv('HUGGINGFACE_HUB_TOKEN')))
 
 import asyncio
 
@@ -70,7 +70,7 @@ import traceback
 import torch
 import soundfile as sf
 
-from csm_streaming.generator import load_csm_1b, Generator, Segment
+# from csm_streaming.generator import load_csm_1b, Generator, Segment
 from tts_stt.config import DEVICE, SPEAKER, MAX_AUDIO_LENGTH_MS, TEMPERATURE, TOPK
 
 logger = logging.getLogger("voice-server")
@@ -81,7 +81,7 @@ if _device != DEVICE:
     logger.warning("TTS: requested device '%s' not available; using '%s'", DEVICE, _device)
 
 
-tts_generator: Generator = load_csm_1b("cuda")
+# tts_generator: Generator = load_csm_1b("cuda")
 
 
 StoreJSON = Dict[str, Any]
@@ -346,64 +346,65 @@ import numpy as np
 
 
 MIN_WAV_BYTES = 6 # keep your constant
+##########
+# async def tts_stream(text: str, segments: list[Segment] | None = None):
+#     if not text:
+#         return
+#     try:
+#         if _device == "cuda" and torch.cuda.is_available():
+#             torch.cuda.empty_cache()
+#             torch.cuda.synchronize()
 
-async def tts_stream(text: str, segments: list[Segment] | None = None):
-    if not text:
-        return
-    try:
-        if _device == "cuda" and torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            torch.cuda.synchronize()
+#         context = segments if segments is not None else CONTEXT_SEGMENTS
+#         max_ms = _estimate_max_ms(text)
+#         max_ms = max(1500, min(max_ms, 120_000))
 
-        context = segments if segments is not None else CONTEXT_SEGMENTS
-        max_ms = _estimate_max_ms(text)
-        max_ms = max(1500, min(max_ms, 120_000))
+#         sr = tts_generator.sample_rate
+#         frames = []  # list[np.ndarray float32]
 
-        sr = tts_generator.sample_rate
-        frames = []  # list[np.ndarray float32]
+#         for chunk in tts_generator.generate_stream(
+#             text=text,
+#             speaker=SPEAKER,
+#             context=context,
+#             max_audio_length_ms=max_ms,
+#             temperature=TEMPERATURE,
+#             topk=TOPK,
+#         ):
+#             if not isinstance(chunk, torch.Tensor):
+#                 continue
+#             # accept even tiny final chunks; just ignore NaNs safely
+#             x = torch.nan_to_num(chunk).detach().cpu().float().numpy()
+#             if x.size == 0:
+#                 continue
+#             frames.append(x)
 
-        for chunk in tts_generator.generate_stream(
-            text=text,
-            speaker=SPEAKER,
-            context=context,
-            max_audio_length_ms=max_ms,
-            temperature=TEMPERATURE,
-            topk=TOPK,
-        ):
-            if not isinstance(chunk, torch.Tensor):
-                continue
-            # accept even tiny final chunks; just ignore NaNs safely
-            x = torch.nan_to_num(chunk).detach().cpu().float().numpy()
-            if x.size == 0:
-                continue
-            frames.append(x)
+#         if not frames:
+#             logger.error("TTS(A): no audio produced")
+#             return
 
-        if not frames:
-            logger.error("TTS(A): no audio produced")
-            return
+#         audio = np.concatenate(frames, dtype=np.float32)
+#         # Convert to int16 without normalization (scale [-1,1] to int16 range)
+#         audio_i16 = np.clip(audio, -1.0, 1.0)
+#         audio_i16 = (audio_i16 * 32767.0).astype(np.int16)
 
-        audio = np.concatenate(frames, dtype=np.float32)
-        # Convert to int16 without normalization (scale [-1,1] to int16 range)
-        audio_i16 = np.clip(audio, -1.0, 1.0)
-        audio_i16 = (audio_i16 * 32767.0).astype(np.int16)
+#         buf = io.BytesIO()
+#         with wave.open(buf, "wb") as w:
+#             w.setnchannels(1)
+#             w.setsampwidth(2)       # 16-bit
+#             w.setframerate(sr)
+#             w.writeframes(audio_i16.tobytes())
+#         data = buf.getvalue()
+#         buf.close()
 
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)       # 16-bit
-            w.setframerate(sr)
-            w.writeframes(audio_i16.tobytes())
-        data = buf.getvalue()
-        buf.close()
+#         if len(data) > MIN_WAV_BYTES:
+#             yield data
+#         else:
+#             logger.warning("TTS(A): WAV too small (%d bytes)", len(data))
 
-        if len(data) > MIN_WAV_BYTES:
-            yield data
-        else:
-            logger.warning("TTS(A): WAV too small (%d bytes)", len(data))
-
-    except Exception:
-        logger.error("TTS(A): exception\n%s", traceback.format_exc())
-        return
+#     except Exception:
+#         logger.error("TTS(A): exception\n%s", traceback.format_exc())
+#         return
+##########
 
 
 
@@ -681,7 +682,7 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
             None, functools.partial(rag_pipeline.handle, req.query)
         )
         speak_text = (rag_result.get("answer", "")).strip()
-        canvas_spec_pipeline = (rag_result.get("canvas_spec", "")).strip()
+        canvas_spec_pipeline = (rag_result.get("canvas_spec", ""))
 
         
         # 2. Update CanvasAgent with the full turn
@@ -889,7 +890,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 rag_result = await rag_future
 
                 speak_text = (rag_result.get("answer") or "").strip()
-                render_spec = (rag_result.get("canvas_spec") or "").strip()
+                render_spec = (rag_result.get("canvas_spec") or "")
 
                 component_json = {
 
@@ -927,9 +928,9 @@ async def websocket_endpoint(websocket: WebSocket):
 
             total_ms = int((time.perf_counter() - t0) * 1000)
             if ttft_ms is None:
-                ttft_ms = total_ms
+                ttft_ms = -1
             if first_audio_ms is None:
-                first_audio_ms = total_ms
+                first_audio_ms = -1
 
             logger.info(
                 "turn_done turn_id=%s total_ms=%d ttft_ms=%d first_audio_ms=%d",
@@ -945,6 +946,8 @@ async def websocket_endpoint(websocket: WebSocket):
             if not transcript:
                 continue
 
+            #transcript misinterpretation and other fixing layer
+            
             # barge-in: cancel prior turn if speaking
             if current_turn_task and not current_turn_task.done():
                 cancel_tts_event.set()
