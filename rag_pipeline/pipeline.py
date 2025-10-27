@@ -1,5 +1,3 @@
-"""High-level pipeline orchestration and CLI demo."""
-
 from __future__ import annotations
 
 import json
@@ -45,9 +43,10 @@ from .canvas_agent import generate_canvas_spec
 
 CONTEXT_REUSE_SIM_THRESHOLD = 0.78
 CONTEXT_REUSE_RECENCY_SECONDS = 15 * 60
+CLARIFICATION_CONFIDENCE_THRESHOLD = 0.55  # Threshold below which to ask clarifying questions
 
 NO_KB_ANSWER = (
-    "I checked our product knowledge base but couldn’t find anything on that yet. "
+    "I checked our product knowledge base but couldn't find anything on that yet. "
     "Feel free to ask about another item or provide more details."
 )
 PRODUCTS_FILE = "product.json"
@@ -67,7 +66,7 @@ logger.setLevel(PIPELINE_LOG_LEVEL)
 
 
 class EnhancedPipeline:
-    """End-to-end retrieval augmented generation pipeline."""
+    """End-to-end retrieval augmented generation pipeline with clarification support."""
 
     def __init__(self, index: EnhancedVectorIndex, cache: SemanticCache, memory: Memory):
         self.index = index
@@ -79,6 +78,155 @@ class EnhancedPipeline:
                 self.store_json = json.load(f)
         except (FileNotFoundError, json.JSONDecodeError):
             self.store_json = {}
+
+    def _should_clarify(
+        self, 
+        category: Optional[str], 
+        confidence: float, 
+        user_q: str, 
+        metrics: Dict[str, Any],
+        clarification_context: Optional[Dict[str, Any]]
+    ) -> bool:
+        """Determine if clarification is needed based on confidence and query characteristics."""
+        
+        # Never clarify if we're in the middle of a clarification process
+        if clarification_context is not None:
+            return False
+        
+        # Don't clarify for follow-up queries (they inherit context)
+        continuation_score = metrics.get("continuation_score", 0.0)
+        if continuation_score > 0.20:
+            logger.debug("clarification: skipping (continuation_score=%.2f)", continuation_score)
+            return False
+        
+        # Don't clarify if context was inherited from recent interaction
+        if metrics.get("context_inherited", False):
+            logger.debug("clarification: skipping (context_inherited=True)")
+            return False
+        
+        # Check if query is too vague (very short)
+        query_words = user_q.strip().split()
+        if len(query_words) <= 2:
+            logger.debug("clarification: needed (query_too_short=%d words)", len(query_words))
+            return True
+        
+        # Check confidence threshold
+        if category is None or confidence < CLARIFICATION_CONFIDENCE_THRESHOLD:
+            logger.debug("clarification: needed (confidence=%.2f, threshold=%.2f)", 
+                        confidence, CLARIFICATION_CONFIDENCE_THRESHOLD)
+            return True
+        
+        # Check for very generic queries
+        generic_terms = ['something', 'anything', 'product', 'item', 'thing', 'stuff']
+        query_lower = user_q.lower()
+        if any(term in query_lower for term in generic_terms) and len(query_words) <= 5:
+            logger.debug("clarification: needed (generic_query)")
+            return True
+        
+        logger.debug("clarification: not needed (confidence=%.2f, category=%s)", confidence, category)
+        return False
+
+    def _generate_clarifying_questions(
+        self, 
+        user_q: str, 
+        category: Optional[str], 
+        confidence: float, 
+        metrics: Dict[str, Any],
+        previous_responses: List[Dict[str, str]]
+    ) -> List[Dict[str, str]]:
+        """Generate 3-4 adaptive clarifying questions to narrow down product search."""
+        
+        questions = []
+        query_lower = user_q.lower()
+        answered_topics = {resp.get('topic') for resp in previous_responses if resp.get('topic')}
+        
+        # Question 1: Product category (if very uncertain)
+        if 'category' not in answered_topics and (not category or confidence < 0.3):
+            questions.append({
+                'question': 'What type of product are you looking for? For example, skincare, makeup, fragrance, or haircare?',
+                'topic': 'category',
+                'priority': 1
+            })
+        
+        # Question 2: Specific concern or need
+        concern_keywords = ['dry', 'oily', 'sensitive', 'acne', 'aging', 'wrinkle', 
+                           'dark spot', 'dull', 'hydrat', 'brighten', 'firm']
+        has_concern = any(keyword in query_lower for keyword in concern_keywords)
+        
+        if 'concern' not in answered_topics and not has_concern:
+            # Adapt based on identified category
+            if category in ['skincare', None]:
+                questions.append({
+                    'question': 'What is your main skin concern? For example, dryness, oiliness, acne, aging, or brightening?',
+                    'topic': 'concern',
+                    'priority': 2
+                })
+            elif category == 'haircare':
+                questions.append({
+                    'question': 'What is your main hair concern? For example, dryness, damage, frizz, or hair fall?',
+                    'topic': 'concern',
+                    'priority': 2
+                })
+            elif category == 'makeup':
+                questions.append({
+                    'question': 'What type of makeup are you interested in? For example, foundation, lipstick, eyeshadow, or mascara?',
+                    'topic': 'concern',
+                    'priority': 2
+                })
+        
+        # Question 3: Budget or brand preference
+        if 'budget' not in answered_topics:
+            brand_keywords = ['brand', 'expensive', 'cheap', 'affordable', 'luxury', 'budget']
+            has_budget_info = any(keyword in query_lower for keyword in brand_keywords)
+            
+            if not has_budget_info and len(questions) < 3:
+                questions.append({
+                    'question': 'Do you have a preferred brand or budget range? For example, affordable, mid-range, or luxury?',
+                    'topic': 'budget',
+                    'priority': 3
+                })
+        
+        # Question 4: Usage context or additional preferences
+        if 'usage' not in answered_topics and len(questions) < 4:
+            usage_keywords = ['daily', 'night', 'morning', 'occasion', 'work', 'party']
+            has_usage_info = any(keyword in query_lower for keyword in usage_keywords)
+            
+            if not has_usage_info:
+                questions.append({
+                    'question': 'When or how do you plan to use this? For example, daily routine, special occasions, or specific times?',
+                    'topic': 'usage',
+                    'priority': 4
+                })
+        
+        # Sort by priority and limit to 4 questions
+        questions.sort(key=lambda x: x['priority'])
+        return questions[:4]
+
+    def _enrich_query_with_clarifications(
+        self, 
+        original_query: str, 
+        clarifications: List[Dict[str, str]]
+    ) -> str:
+        """Enrich the original query with clarification responses."""
+        
+        if not clarifications:
+            return original_query
+        
+        # Build enriched query
+        enriched_parts = [original_query]
+        
+        for clarification in clarifications:
+            answer = clarification.get('answer', '').strip()
+            if answer:
+                # Clean up the answer
+                answer = answer.rstrip('.,;')
+                enriched_parts.append(answer)
+        
+        enriched_query = '. '.join(enriched_parts)
+        logger.debug("clarification: enriched query from %d chars to %d chars", 
+                    len(original_query), len(enriched_query))
+        
+        return enriched_query
 
     def _select_reusable_context(
         self, query_emb: np.ndarray, query_text: str, recent_category: Optional[str] = None,
@@ -251,7 +399,23 @@ class EnhancedPipeline:
                 return ctx
         return None
 
-    def handle(self, user_q: str, stream_callback: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    def handle(
+        self, 
+        user_q: str, 
+        stream_callback: Optional[Callable[[str], None]] = None,
+        clarification_context: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """
+        Main pipeline handler with clarification support.
+        
+        Args:
+            user_q: User query text
+            stream_callback: Optional callback for streaming responses
+            clarification_context: Context from previous clarification round
+                
+        Returns:
+            Dict with spoken_response containing either clarifying question or answer
+        """
         timings: Dict[str, float] = {}
         t_start = time.perf_counter()
         answer_tokens: List[str] = []
@@ -269,7 +433,8 @@ class EnhancedPipeline:
             )
             return duration_ms
 
-        logger.info("req_id=%s event=request_start query=%r", request_id, user_q)
+        logger.info("req_id=%s event=request_start query=%r clarification=%s", 
+                   request_id, user_q, bool(clarification_context))
 
         def emit(token: str) -> None:
             if not token:
@@ -278,6 +443,81 @@ class EnhancedPipeline:
             if stream_callback:
                 stream_callback(token)
 
+        # Handle ongoing clarification flow
+        is_clarifying = False
+        original_query = user_q
+        
+        if clarification_context is not None:
+            try:
+                original_query = clarification_context.get('original_query', user_q)
+                gathered_responses = clarification_context.get('gathered_responses', [])
+                questions = clarification_context.get('questions', [])
+                current_index = clarification_context.get('current_question_index', 0)
+                
+                # Add current response to gathered responses
+                if current_index > 0 and current_index <= len(questions):
+                    prev_question = questions[current_index - 1]
+                    gathered_responses.append({
+                        'question': prev_question.get('question', ''),
+                        'answer': user_q,
+                        'topic': prev_question.get('topic', 'general')
+                    })
+                    logger.debug("clarification: collected response #%d topic=%s", 
+                               len(gathered_responses), prev_question.get('topic'))
+                
+                # Check if more questions remain
+                if current_index < len(questions):
+                    next_question = questions[current_index]
+                    logger.debug("clarification: asking question #%d/%d", 
+                               current_index + 1, len(questions))
+                    is_clarifying = True
+                    
+                    # Prepare clarification response in final_result format
+                    clarification_response = {
+                        "category": clarification_context.get('category'),
+                        "intent": clarification_context.get('intent', 'clarification'),
+                        "cached": False,
+                        "answer": next_question.get('question'),
+                        "spoken_response": next_question.get('question'),
+                        "recommendations": [],
+                        "timings_ms": {"e2e_ms": (time.perf_counter() - t_start) * 1000},
+                        "context_inherited": False,
+                        "recent_category": clarification_context.get('category'),
+                        "nlp_metrics": clarification_context.get('metrics', {}),
+                        "tools_used": [],
+                        "tool_results": [],
+                        "answer_stream": [next_question.get('question')],
+                        "canvas_spec": None,
+                        "clarification_state": {
+                            "needs_clarification": True,
+                            "current_question_index": current_index + 1,
+                            "total_questions": len(questions),
+                            "progress": f"{current_index + 1}/{len(questions)}",
+                            "gathered_responses": gathered_responses,
+                            "original_query": original_query,
+                            "questions": questions
+                        }
+                    }
+                    
+                    # Emit the question through callback
+                    emit(next_question.get('question'))
+                    
+                    logger.info("req_id=%s event=clarification_question index=%d/%d", 
+                              request_id, current_index + 1, len(questions))
+                    return clarification_response
+                
+                # All questions answered - enrich query and continue with normal flow
+                logger.debug("clarification: complete, gathered %d responses", len(gathered_responses))
+                enriched_query = self._enrich_query_with_clarifications(original_query, gathered_responses)
+                user_q = enriched_query
+                clarification_context = None
+                
+            except Exception as e:
+                logger.error("clarification: error processing context: %s", str(e))
+                user_q = clarification_context.get('original_query', user_q) if clarification_context else user_q
+                clarification_context = None
+
+        # Classification
         t0 = time.perf_counter()
         true_recent_category = self.memory.get_last_user_category()
         cat, confidence, metrics = classify_category_nlp(user_q, self.memory, true_recent_category)
@@ -287,9 +527,59 @@ class EnhancedPipeline:
             "classification",
             t0,
             category=cat,
+            confidence=f"{confidence:.2f}",
             intent=intent,
             recent=true_recent_category,
         )
+        
+        # Check if clarification is needed (only for new queries, not during clarification)
+        if not is_clarifying and self._should_clarify(cat, confidence, user_q, metrics, clarification_context):
+            logger.info("req_id=%s event=clarification_needed confidence=%.2f category=%s", 
+                       request_id, confidence, cat)
+            
+            questions = self._generate_clarifying_questions(user_q, cat, confidence, metrics, [])
+            
+            if questions:
+                first_question = questions[0]
+                logger.debug("clarification: starting with %d questions", len(questions))
+                
+                clarification_response = {
+                    "category": cat,
+                    "intent": intent,
+                    "cached": False,
+                    "answer": first_question.get('question'),
+                    "spoken_response": first_question.get('question'),
+                    "recommendations": [],
+                    "timings_ms": {"e2e_ms": (time.perf_counter() - t_start) * 1000},
+                    "context_inherited": False,
+                    "recent_category": true_recent_category,
+                    "nlp_metrics": metrics,
+                    "tools_used": [],
+                    "tool_results": [],
+                    "answer_stream": [first_question.get('question')],
+                    "canvas_spec": None,
+                    "clarification_state": {
+                        "needs_clarification": True,
+                        "current_question_index": 1,
+                        "total_questions": len(questions),
+                        "progress": f"1/{len(questions)}",
+                        "gathered_responses": [],
+                        "original_query": user_q,
+                        "questions": questions,
+                        "category": cat,
+                        "intent": intent,
+                        "metrics": metrics
+                    }
+                }
+                
+                # Emit the question through callback
+                emit(first_question.get('question'))
+                
+                logger.info("req_id=%s event=clarification_start total_questions=%d", 
+                          request_id, len(questions))
+                return clarification_response
+        
+        # Continue with normal flow
         context_inherited = metrics.get("context_inherited", False)
         recent_category = metrics.get("recent_category")
 
@@ -371,11 +661,16 @@ class EnhancedPipeline:
                 "intent": intent,
                 "cached": True,
                 "answer": cached,
+                "spoken_response": cached,
+                "recommendations": [],
                 "timings_ms": {**timings, "e2e_ms": e2e_ms},
                 "context_inherited": context_inherited,
                 "recent_category": recent_category,
                 "nlp_metrics": metrics,
+                "tools_used": [],
+                "tool_results": [],
                 "answer_stream": [cached],
+                "canvas_spec": None,
             }
 
         st = self.memory.get(cat)
@@ -456,11 +751,16 @@ class EnhancedPipeline:
                 "intent": intent,
                 "cached": False,
                 "answer": answer,
+                "spoken_response": answer,
+                "recommendations": [],
                 "timings_ms": timings,
                 "context_inherited": context_inherited,
                 "recent_category": recent_category,
                 "nlp_metrics": metrics,
+                "tools_used": [],
+                "tool_results": [],
                 "answer_stream": answer_tokens or [answer],
+                "canvas_spec": None,
             }
 
         allow_direct_answer = False
