@@ -103,6 +103,10 @@ def llm_generate_with_tools(
         nonlocal first_token_latency
         final_text_parts: List[str] = []
         try:
+            if openai_client is None:
+                logger.debug("Audio streaming skipped: OpenAI client unavailable.")
+                return ""
+
             logger.info("req_id=%s starting audio+bimodal stream model=%s", request_id, MODEL_AUDIO)
 
             stream = openai_client.chat.completions.create(
@@ -124,19 +128,28 @@ def llm_generate_with_tools(
                     continue
 
                 # First delta (text or audio) -> TTFT
-                if not seen_any_delta and (
-                    getattr(delta, "content", None)
-                    or getattr(delta, "audio", None)
-                ):
+                has_text_delta = getattr(delta, "content", None)
+                has_audio_delta = getattr(delta, "audio", None)
+
+                if not seen_any_delta and (has_text_delta or has_audio_delta):
                     seen_any_delta = True
                     if first_token_latency is None:
                         first_token_latency = time.perf_counter() - t0
 
                 # 1) Text content (sometimes present)
-                if getattr(delta, "content", None):
-                    final_text_parts.append(delta.content)
-                    if stream_callback:
-                        stream_callback(delta.content)
+                if has_text_delta:
+                    content_block = delta.content
+                    if isinstance(content_block, list):
+                        for item in content_block:
+                            text = getattr(item, "text", None)
+                            if text:
+                                final_text_parts.append(text)
+                                if stream_callback:
+                                    stream_callback(text)
+                    elif isinstance(content_block, str):
+                        final_text_parts.append(content_block)
+                        if stream_callback:
+                            stream_callback(content_block)
 
                 # 2) Audio dict (SDK 2.6.1 shape is a dict)
                 audio_obj = getattr(delta, "audio", None)
@@ -167,7 +180,34 @@ def llm_generate_with_tools(
 
         except Exception as e:
             logger.warning("Audio+bimodal stream failed: %s", e)
-            return "".join(final_text_parts).strip()
+            return "".join(
+                part if isinstance(part, str) else str(part) for part in final_text_parts
+            ).strip()
+
+        final_text = "".join(
+            part if isinstance(part, str) else str(part) for part in final_text_parts
+        ).strip()
+
+        if not final_text:
+            try:
+                logger.debug("Audio stream produced no transcript; falling back to text-only completion.")
+                fallback_resp = openai_client.chat.completions.create(
+                    model=model_config.get_main_model(),
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=0.3,
+                    stream=False,
+                )
+                fallback_content = fallback_resp.choices[0].message.content
+                if fallback_content:
+                    final_text = fallback_content.strip()
+                    if stream_callback:
+                        stream_callback(final_text)
+            except Exception as fallback_exc:
+                logger.warning("Fallback text completion failed: %s", fallback_exc)
+                final_text = ""
+
+        return final_text
 
     try:
         available_tools = tool_registry.get_tools_for_category(category) if enable_tools else []
