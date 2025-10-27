@@ -62,6 +62,7 @@ from .session_manager import SessionStore
 from RealtimeSTT import AudioToTextRecorder  # pip install RealtimeSTT
 from tts_stt.chunker import SentenceChunker
 from tts_stt.stt import stt_function
+from tts_stt.transcript_fixing import fix_transcript
 # from tts_stt.tts import tts_stream
 from tts_stt.utils import CONTEXT_SEGMENTS
 
@@ -734,6 +735,7 @@ async def ws_chat(websocket: WebSocket):
     })
     await websocket.close(code=1008)
     return
+    
 @app.websocket("/ws/voice")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
@@ -780,6 +782,15 @@ async def websocket_endpoint(websocket: WebSocket):
             turn_id = uuid.uuid4().hex[:8]
             t0 = time.perf_counter()
             _trim_messages()
+            #transcript misinterpretation and other fixing layer
+            logging.info("fix_transcript turn_id=%s transcript=%s", turn_id, transcript)
+            transcript_fixing_t = time.perf_counter()
+            transcript = fix_transcript(transcript)
+            transcript_fixing_ms = int((time.perf_counter() - transcript_fixing_t) * 1000)
+            logger.info("metrics.transcript_fixing_ms turn_id=%s transcript_fixing_ms=%d", turn_id, transcript_fixing_ms)
+            logging.info("fixed transcript turn_id=%s transcript=%s", turn_id, transcript)
+            ####
+
 
             # Echo user's transcript
             if not await send_json_safe(websocket, {"type": "user_transcript", "data": transcript}, ws_send_lock, logger):
@@ -921,6 +932,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
             # Final transcript + turn_end
             if speak_text:
+                logger.info("metrics.speak_text turn_id=%s speak_text=%s", turn_id, speak_text)
                 await send_json_safe(websocket, {"type": "assistant_transcript", "data": speak_text}, ws_send_lock, logger)
             await send_json_safe(websocket, {"type": "turn_end"}, ws_send_lock, logger)
 
@@ -946,15 +958,15 @@ async def websocket_endpoint(websocket: WebSocket):
             if not transcript:
                 continue
 
-            #transcript misinterpretation and other fixing layer
             
+
             # barge-in: cancel prior turn if speaking
             if current_turn_task and not current_turn_task.done():
                 cancel_tts_event.set()
                 current_turn_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await asyncio.wait_for(current_turn_task, timeout=1.0)
-
+            
             current_turn_task = asyncio.create_task(handle_turn(transcript))
 
         logger.info("llm_worker.stop")

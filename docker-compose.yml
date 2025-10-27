@@ -4,6 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile.api
     container_name: rag_api
+    network_mode: host
     # ✅ request GPUs for this service
     deploy:
       resources:
