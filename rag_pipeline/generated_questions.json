@@ -1,0 +1,205 @@
+{
+  "makeup": [
+    {
+      "id": "makeup_q1",
+      "topic": "product_focus",
+      "text": "What type of makeup are you shopping for?",
+      "options": [
+        "Blush",
+        "Eyebrow Pencil",
+        "Eyeshadow Palette",
+        "Eyeshadow palette",
+        "Lip Balm",
+        "Lip Stain",
+        "Lips (balm/oil/gloss/stain/set)",
+        "Makeup",
+        "Serum",
+        "Setting powder",
+        "Setting spray"
+      ]
+    },
+    {
+      "id": "makeup_q2",
+      "topic": "finish_preference",
+      "text": "Choose your finish or wear preference",
+      "options": [
+        "Natural / Skin-like",
+        "Matte / Shine control",
+        "Dewy / Glossy",
+        "Blurring / Airbrushed",
+        "Long-wear / Transfer-resistant"
+      ]
+    },
+    {
+      "id": "makeup_q3",
+      "topic": "skin_type",
+      "text": "Do you have a skin type preference we should consider for makeup?",
+      "options": [
+        "Dry",
+        "Oily",
+        "Combination",
+        "Sensitive",
+        "Normal",
+        "Not sure"
+      ]
+    },
+    {
+      "id": "makeup_skin_goal",
+      "topic": "skin_goal",
+      "text": "Skin Goal",
+      "options": [
+        "De-puff dark circles"
+      ]
+    }
+  ],
+  "skincare": [
+    {
+      "id": "skincare_q1",
+      "topic": "product_focus",
+      "text": "Which skincare item do you want today?",
+      "options": [
+        "Cleanser",
+        "Eye Patches",
+        "Makeup",
+        "Moisturizer",
+        "Serum",
+        "Sheet Mask",
+        "Skincare"
+      ]
+    },
+    {
+      "id": "skincare_q2",
+      "topic": "skin_goal",
+      "text": "What\u2019s your primary skin goal?",
+      "options": [
+        "Barrier support / Soothing",
+        "De-puff dark circles",
+        "Hydration / Dewy glow",
+        "Pore care & Firming"
+      ]
+    },
+    {
+      "id": "skincare_q3",
+      "topic": "skin_type",
+      "text": "What is your skin type?",
+      "options": [
+        "Dry",
+        "Oily",
+        "Combination",
+        "Sensitive",
+        "Normal"
+      ]
+    },
+    {
+      "id": "skincare_hair_goal",
+      "topic": "hair_goal",
+      "text": "Hair Goal",
+      "options": [
+        "Dryness",
+        "Heat damage",
+        "Scented finishing"
+      ]
+    }
+  ],
+  "fragrance": [
+    {
+      "id": "fragrance_q1",
+      "topic": "product_focus",
+      "text": "What scent format are you shopping for?",
+      "options": [
+        "Fragrance",
+        "Full-size EDP",
+        "Perfume mist",
+        "Sampler set",
+        "Travel spray"
+      ]
+    },
+    {
+      "id": "fragrance_q2",
+      "topic": "scent_profile",
+      "text": "What scent profile do you prefer?",
+      "options": [
+        "Sweet gourmand / Vanilla",
+        "Fruity",
+        "Warm & cozy",
+        "Fresh"
+      ]
+    },
+    {
+      "id": "fragrance_q3",
+      "topic": "format",
+      "text": "Do you prefer full-size, travel, or sampler formats?",
+      "options": [
+        "Full-size EDP",
+        "Travel spray",
+        "Perfume mist",
+        "Sampler"
+      ]
+    },
+    {
+      "id": "fragrance_hair_goal",
+      "topic": "hair_goal",
+      "text": "Hair Goal",
+      "options": [
+        "Dryness",
+        "Scented finishing"
+      ]
+    },
+    {
+      "id": "fragrance_skin_goal",
+      "topic": "skin_goal",
+      "text": "Skin Goal",
+      "options": [
+        "Pore care & Firming"
+      ]
+    }
+  ],
+  "haircare": [
+    {
+      "id": "haircare_q1",
+      "topic": "product_focus",
+      "text": "Which hair product are you after?",
+      "options": [
+        "Conditioner",
+        "Hair mask",
+        "Hair oil / Heat protectant",
+        "Haircare",
+        "Makeup",
+        "Shampoo",
+        "Styling cream"
+      ]
+    },
+    {
+      "id": "haircare_q2",
+      "topic": "hair_goal",
+      "text": "What\u2019s your top hair concern?",
+      "options": [
+        "Dryness",
+        "Flyaways / Taming",
+        "Frizz / Humidity",
+        "Heat damage",
+        "Scented finishing"
+      ]
+    },
+    {
+      "id": "haircare_q3",
+      "topic": "hair_type",
+      "text": "What\u2019s your hair type or texture?",
+      "options": [
+        "Straight",
+        "Wavy",
+        "Curly",
+        "Coily",
+        "Not sure"
+      ]
+    },
+    {
+      "id": "haircare_skin_goal",
+      "topic": "skin_goal",
+      "text": "Skin Goal",
+      "options": [
+        "Pore care & Firming"
+      ]
+    }
+  ]
+}
