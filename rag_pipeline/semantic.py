@@ -294,7 +294,7 @@ class SemanticContextManager:
         recent_category: Optional[str] = None,
         context_strength: float = 0.7,
     ) -> Tuple[str, float]:
-        print("self.category_embeddings>>>>>>>>>>>.",self.category_embeddings)
+        # print("self.category_embeddings>>>>>>>>>>>.",self.category_embeddings)
         if not self.category_embeddings:
             return self._classify_category_fallback(text), 0.5
 
