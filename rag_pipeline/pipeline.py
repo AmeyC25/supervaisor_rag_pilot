@@ -1,5 +1,3 @@
-"""High-level pipeline orchestration and CLI demo."""
-
 from __future__ import annotations
 
 import json
@@ -7,8 +5,9 @@ import logging
 import os
 import re
 import time
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Set
 
 import numpy as np
 
@@ -45,9 +44,163 @@ from .canvas_agent import generate_canvas_spec
 
 CONTEXT_REUSE_SIM_THRESHOLD = 0.78
 CONTEXT_REUSE_RECENCY_SECONDS = 15 * 60
+CLARIFICATION_CONFIDENCE_THRESHOLD = 0.55  # Threshold below which to ask clarifying questions
+MAX_CLARIFICATION_QUESTIONS = 3
+
+PREFERENCE_SYNONYM_MAP: Dict[str, Dict[str, Dict[str, Any]]] = {
+    "skincare": {
+        "product_focus": {
+            "_threshold": 0.48,
+            "Cleanser": [
+                "cleanser",
+                "face wash",
+                "gel cleanser",
+                "foam cleanser",
+                "cleansing balm",
+                "cleansing oil",
+            ],
+            "Moisturizer": [
+                "moisturizer",
+                "moisturiser",
+                "face moisturizer",
+                "face cream",
+                "hydrating cream",
+                "day cream",
+                "night cream",
+                "hydrating lotion",
+                "moisturizing lotion",
+            ],
+            "Hydrating Face Mist": [
+                "face mist",
+                "facial mist",
+                "hydrating mist",
+                "hydrating spray",
+                "hydrating face spray",
+                "mist",
+            ],
+            "Sheet Mask": [
+                "sheet mask",
+                "sheet masque",
+                "face sheet",
+            ],
+            "Eye Patches": [
+                "eye patch",
+                "eye patches",
+                "undereye patches",
+                "under eye mask",
+            ],
+            "Hand Sanitizer": [
+                "hand sanitizer",
+                "sanitizer",
+                "hand gel",
+                "hand spray",
+            ],
+        },
+        "skin_type": {
+            "_threshold": 0.52,
+            "Dry": ["dry skin", "dryness", "very dry", "dehydrated skin"],
+            "Oily": ["oily skin", "oiliness", "greasy"],
+            "Combination": ["combination skin", "combo skin", "t-zone"],
+            "Sensitive": ["sensitive skin", "sensitized", "sensitivity"],
+            "Normal": ["normal skin", "balanced skin"],
+        },
+        "skin_goal": {
+            "_threshold": 0.48,
+            "Hydration / Dewy glow": ["hydration", "hydrate", "dewy", "glow", "plump"],
+            "Barrier support / Soothing": ["barrier", "soothing", "calming", "repair", "redness"],
+            "Pore care & Firming": ["pore", "firm", "tighten", "lifting"],
+            "De-puff dark circles": ["dark circle", "puffiness", "eye bags", "undereye"],
+            "On-the-go hygiene": ["travel", "on the go", "sanitize"],
+        },
+    },
+    "haircare": {
+        "product_focus": {
+            "_threshold": 0.48,
+            "Hair spray (mini)": ["hair spray", "spray", "mini spray"],
+            "Hair oil / Heat protectant": ["hair oil", "heat protectant", "hair serum", "heat spray"],
+            "3-in-1 styling cream": ["3 in 1 styling", "multi styling cream", "styling cream"],
+            "5-in-1 styling cream": ["5 in 1 styling", "styling cream 5", "multi benefit cream"],
+            "Overnight serum": ["overnight serum", "overnight treatment", "sleep serum"],
+            "Hair & body mist": ["hair mist", "body mist", "hair and body spray"],
+        },
+        "hair_goal": {
+            "_threshold": 0.48,
+            "Frizz / Humidity": ["frizz", "humidity", "frizzy"],
+            "Dryness": ["dry hair", "dryness", "parched"],
+            "Heat damage": ["heat damage", "heat styling", "damaged from heat"],
+            "Flyaways / Taming": ["flyaways", "taming", "smooth"],
+            "Scented finishing": ["scented", "fragrance finish", "nice smell"],
+        },
+    },
+    "makeup": {
+        "product_focus": {
+            "_threshold": 0.50,
+            "Lips (balm/oil/gloss/stain/set)": [
+                "lip balm",
+                "lip oil",
+                "lip gloss",
+                "lipstick",
+                "lip stain",
+                "lip kit",
+                "lip tint",
+            ],
+            "Blush (cream/liquid/duo)": ["blush", "cream blush", "liquid blush"],
+            "Setting powder (pressed/loose)": ["setting powder", "powder", "loose powder", "pressed powder"],
+            "Setting spray (matte/waterproof)": ["setting spray", "fixing spray", "makeup spray"],
+            "Eyeshadow palette": ["eyeshadow", "shadow palette", "eye palette"],
+            "Contour stick (mini)": ["contour stick", "contouring", "bronzing stick"],
+        },
+        "finish_preference": {
+            "_threshold": 0.48,
+            "Natural / Skin-like": ["natural finish", "skin like", "soft finish"],
+            "Matte / Shine control": ["matte", "shine control", "oil control"],
+            "Dewy / Glossy": ["dewy", "glossy", "luminous", "hydrating"],
+            "Blurring / Airbrushed": ["blurring", "airbrushed", "smooth focus"],
+            "Long-wear / Transfer-resistant": ["long wear", "transfer resistant", "long lasting"],
+        },
+    },
+    "fragrance": {
+        "audience": {
+            "_threshold": 0.48,
+            "Men": ["for men", "men's", "male"],
+            "Women": ["for women", "women's", "female", "ladies"],
+            "Unisex": ["unisex", "anyone", "genderless"],
+        },
+        "scent_profile": {
+            "_threshold": 0.48,
+            "Sweet gourmand / Vanilla": ["sweet", "vanilla", "gourmand"],
+            "Fruity (e.g., raspberry)": ["fruity", "berry", "raspberry"],
+            "Warm & cozy / Marshmallow": ["warm", "cozy", "marshmallow", "amber"],
+            "Fresh body & hair mist": ["fresh", "clean", "body mist"],
+            "Sampler / Discovery": ["sampler", "discovery", "sample set"],
+        },
+        "format": {
+            "_threshold": 0.48,
+            "Full-size EDP": ["edp", "eau de parfum", "full size"],
+            "Travel spray": ["travel spray", "travel size"],
+            "Perfume mist (body/hair)": ["body mist", "hair mist", "perfume mist"],
+            "Sampler set with voucher": ["sampler", "discovery set", "sample set"],
+        },
+        "budget": {
+            "_threshold": 0.46,
+            "Affordable": ["affordable", "budget", "cheap"],
+            "Mid-range": ["mid range", "midrange", "medium price"],
+            "Luxury": ["luxury", "premium", "high end"],
+        },
+        "usage": {
+            "_threshold": 0.46,
+            "Daily": ["daily", "everyday", "day time"],
+            "Special occasions": ["special occasion", "party", "evening", "event"],
+        },
+        "use_case": {
+            "_threshold": 0.46,
+            "Gifting": ["gift", "gifting", "present"],
+        },
+    },
+}
 
 NO_KB_ANSWER = (
-    "I checked our product knowledge base but couldn’t find anything on that yet. "
+    "I checked our product knowledge base but couldn't find anything on that yet. "
     "Feel free to ask about another item or provide more details."
 )
 PRODUCTS_FILE = "product.json"
@@ -66,8 +219,45 @@ if not logger.handlers:
 logger.setLevel(PIPELINE_LOG_LEVEL)
 
 
+@dataclass
+class ClarificationQuestion:
+    id: str
+    topic: str
+    text: str
+    options: List[str] = field(default_factory=list)
+    required: bool = True
+    priority: int = 100
+    source: str = "structured"
+
+
+@dataclass
+class ClarificationFlowState:
+    category: str
+    original_query: str
+    intent: str
+    metrics: Dict[str, Any]
+    questions: List[ClarificationQuestion]
+    answers: Dict[str, str] = field(default_factory=dict)
+    current_index: int = 0
+    awaiting_index: Optional[int] = None
+    created_at: float = field(default_factory=time.time)
+    question_lookup: Dict[str, ClarificationQuestion] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.question_lookup = {question.topic: question for question in self.questions}
+
+
+@dataclass
+class ClarificationAnswerResult:
+    response: Optional[Dict[str, Any]] = None
+    new_query: Optional[str] = None
+    classification_override: Optional[Tuple[str, float, Dict[str, Any]]] = None
+    resume_category: Optional[str] = None
+    preference_summary: Optional[str] = None
+
+
 class EnhancedPipeline:
-    """End-to-end retrieval augmented generation pipeline."""
+    """End-to-end retrieval augmented generation pipeline with clarification support."""
 
     def __init__(self, index: EnhancedVectorIndex, cache: SemanticCache, memory: Memory):
         self.index = index
@@ -79,6 +269,944 @@ class EnhancedPipeline:
                 self.store_json = json.load(f)
         except (FileNotFoundError, json.JSONDecodeError):
             self.store_json = {}
+        self.clarification_templates = self._build_clarification_templates()
+        self.preference_labels = self._build_preference_labels()
+        self.active_clarification: Optional[ClarificationFlowState] = None
+        self.option_embedding_cache: Dict[str, np.ndarray] = {}
+        self.preference_matchers = self._prepare_preference_matchers()
+
+    def _normalize_category_key(self, value: Optional[str]) -> Optional[str]:
+        if not value:
+            return None
+        lower = value.strip().lower()
+        replacements = {
+            "hair care": "haircare",
+            "hair-care": "haircare",
+            "beauty tools": "beauty_tools",
+            "beauty-tools": "beauty_tools",
+        }
+        normalized = replacements.get(lower)
+        if normalized:
+            return normalized
+        return lower.replace(" ", "_")
+
+    def _build_preference_labels(self) -> Dict[str, str]:
+        return {
+            "audience": "Audience",
+            "scent_profile": "Scent profile",
+            "format": "Format",
+            "use_case": "Use case",
+            "product_focus": "Product focus",
+            "skin_goal": "Skin goal",
+            "skin_type": "Skin type",
+            "hair_goal": "Hair concern",
+            "hair_type": "Hair type",
+            "finish_preference": "Finish preference",
+            "budget": "Budget",
+            "usage": "Usage context",
+            "concern": "Concern",
+            "category": "Category",
+            "tool_type": "Tool type",
+            "usage_area": "Usage area",
+        }
+
+    def _build_clarification_templates(self) -> Dict[str, List[Dict[str, Any]]]:
+        templates: Dict[str, List[Dict[str, Any]]] = {}
+        questions_section = (self.store_json or {}).get("questions") or {}
+
+        topic_overrides = {
+            "skincare_q1": "product_focus",
+            "skincare_q2": "skin_goal",
+            "haircare_q1": "product_focus",
+            "haircare_q2": "hair_goal",
+            "makeup_q1": "product_focus",
+            "makeup_q2": "finish_preference",
+            "fragrance_q1": "scent_profile",
+            "fragrance_q2": "format",
+            "tools_q1": "tool_type",
+            "tools_q2": "usage_area",
+        }
+
+        for display_cat, question_list in questions_section.items():
+            cat_key = self._normalize_category_key(display_cat)
+            if not cat_key:
+                continue
+            cat_templates = templates.setdefault(cat_key, [])
+            for idx, question in enumerate(question_list):
+                qid = question.get("id") or f"{cat_key}_q{idx + 1}"
+                topic = topic_overrides.get(qid, question.get("topic", qid))
+                cat_templates.append(
+                    {
+                        "id": qid,
+                        "topic": topic,
+                        "text": question.get("text", ""),
+                        "options": list(question.get("options", [])),
+                        "required": True,
+                        "priority": idx + 1,
+                        "source": "structured",
+                    }
+                )
+
+        extras: Dict[str, List[Dict[str, Any]]] = {
+            "fragrance": [
+                {
+                    "id": "fragrance_audience",
+                    "topic": "audience",
+                    "text": "Are you shopping for a fragrance that's more for men, women, or something unisex?",
+                    "options": ["Men", "Women", "Unisex", "Not sure"],
+                    "required": True,
+                    "priority": 0,
+                    "source": "structured",
+                },
+                {
+                    "id": "fragrance_use_case",
+                    "topic": "use_case",
+                    "text": "When do you plan to wear this fragrance? Daily, special occasions, gifting, or something else?",
+                    "options": ["Everyday", "Evenings", "Gifting", "Not sure"],
+                    "required": False,
+                    "priority": 5,
+                    "source": "structured",
+                },
+            ],
+            "skincare": [
+                {
+                    "id": "skincare_skin_type",
+                    "topic": "skin_type",
+                    "text": "What is your skin type? For example: dry, oily, combination, sensitive, or normal.",
+                    "options": ["Dry", "Oily", "Combination", "Sensitive", "Normal", "Not sure"],
+                    "required": True,
+                    "priority": 0,
+                    "source": "structured",
+                },
+            ],
+            "haircare": [
+                {
+                    "id": "haircare_hair_type",
+                    "topic": "hair_type",
+                    "text": "What is your hair type or texture? For example: straight, wavy, curly, coily.",
+                    "options": ["Straight", "Wavy", "Curly", "Coily", "Not sure"],
+                    "required": False,
+                    "priority": 0,
+                    "source": "structured",
+                },
+            ],
+            "makeup": [
+                {
+                    "id": "makeup_skin_type",
+                    "topic": "skin_type",
+                    "text": "Do you have a skin type preference we should consider for makeup? Dry, oily, combination, sensitive, or normal?",
+                    "options": ["Dry", "Oily", "Combination", "Sensitive", "Normal", "Not sure"],
+                    "required": False,
+                    "priority": 0,
+                    "source": "structured",
+                },
+            ],
+        }
+
+        for cat_key, extra_questions in extras.items():
+            cat_templates = templates.setdefault(cat_key, [])
+            existing_topics = {tpl["topic"] for tpl in cat_templates}
+            for question in extra_questions:
+                if question["topic"] in existing_topics:
+                    continue
+                cat_templates.append(question)
+
+        for template_list in templates.values():
+            template_list.sort(key=lambda item: item.get("priority", 100))
+
+        return templates
+
+    def _prepare_preference_matchers(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        matchers: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+        for cat_key, templates in self.clarification_templates.items():
+            cat_map = matchers.setdefault(cat_key, {})
+            for template in templates:
+                topic = template.get("topic")
+                if not topic:
+                    continue
+                options = template.get("options", [])
+                cfg = cat_map.setdefault(topic, {"phrases": {}, "threshold": 0.45})
+                for option in options:
+                    phrase_set = cfg["phrases"].setdefault(option, set())
+                    phrase_set.add(option)
+
+        for cat_key, topics in PREFERENCE_SYNONYM_MAP.items():
+            cat_map = matchers.setdefault(cat_key, {})
+            for topic, value_map in topics.items():
+                threshold = value_map.get("_threshold", 0.45)
+                cfg = cat_map.setdefault(topic, {"phrases": {}, "threshold": threshold})
+                cfg["threshold"] = max(cfg.get("threshold", threshold), threshold)
+                for value, phrases in value_map.items():
+                    if value.startswith("_"):
+                        continue
+                    phrase_set = cfg["phrases"].setdefault(value, set())
+                    phrase_set.add(value)
+                    for phrase in phrases:
+                        phrase_set.add(phrase)
+
+        for cat_map in matchers.values():
+            for topic, cfg in cat_map.items():
+                cfg["phrases"] = {
+                    value: sorted(set(phrases))
+                    for value, phrases in cfg.get("phrases", {}).items()
+                }
+                cfg.setdefault("threshold", 0.45)
+
+        return matchers
+
+    def _category_for_memory(self, category: Optional[str]) -> str:
+        normalized = self._normalize_category_key(category)
+        return normalized if normalized else "general"
+
+    def _structured_questions_for_category(self, category: Optional[str]) -> List[ClarificationQuestion]:
+        cat_key = self._category_for_memory(category)
+        templates = self.clarification_templates.get(cat_key, [])
+        questions: List[ClarificationQuestion] = []
+        for template in templates:
+            topic = template.get("topic")
+            if topic and self.memory.has_preference(cat_key, topic):
+                continue
+            questions.append(
+                ClarificationQuestion(
+                    id=template.get("id", f"{cat_key}_q{len(questions) + 1}"),
+                    topic=topic or template.get("id", "general"),
+                    text=template.get("text", ""),
+                    options=list(template.get("options", [])),
+                    required=template.get("required", True),
+                    priority=template.get("priority", 100),
+                    source=template.get("source", "structured"),
+                )
+            )
+        return questions
+
+    def _get_text_embedding(self, text: str) -> Optional[np.ndarray]:
+        if not text:
+            return None
+        cached = self.option_embedding_cache.get(text)
+        if cached is not None:
+            return cached
+
+        vec = embed_text(text)
+        if vec is None and openai_client is not None:
+            try:
+                res = openai_client.embeddings.create(input=[text], model=MODEL_EMBED)
+                vec = res.data[0].embedding
+            except Exception:
+                vec = None
+
+        if vec is None:
+            return None
+        arr = np.array(vec, dtype=np.float32)
+        self.option_embedding_cache[text] = arr
+        return arr
+
+    def _semantic_option_match(
+        self,
+        source_text: str,
+        options: List[str],
+        min_similarity: float = 0.40,
+    ) -> Optional[str]:
+        if not source_text or not options:
+            return None
+
+        source_emb = self._get_text_embedding(source_text)
+        if source_emb is None:
+            return None
+
+        from .utils import cosine
+
+        best_option: Optional[str] = None
+        best_score = min_similarity
+
+        for option in options:
+            opt_emb = self._get_text_embedding(option)
+            if opt_emb is None:
+                continue
+            score = cosine(source_emb, opt_emb)
+            if score > best_score:
+                best_score = score
+                best_option = option
+
+        return best_option
+
+    def _extract_text_segments(self, text: str) -> List[str]:
+        cleaned = (text or "").strip().lower()
+        if not cleaned:
+            return []
+        segments: List[str] = [cleaned]
+        tokens = re.findall(r"[a-zA-Z]+", cleaned)
+        max_window = min(4, len(tokens))
+        for window in range(1, max_window + 1):
+            for i in range(len(tokens) - window + 1):
+                phrase = " ".join(tokens[i:i + window])
+                if len(phrase) >= 3:
+                    segments.append(phrase)
+        seen: List[str] = []
+        for seg in segments:
+            if seg not in seen:
+                seen.append(seg)
+        return seen
+
+    def _auto_fill_preferences(self, cat_key: str, user_q: str) -> List[str]:
+        """Infer obvious preferences from the raw user utterance to avoid redundant questions."""
+
+        if not user_q:
+            return []
+
+        existing = self.memory.get_preferences(cat_key)
+        added: List[str] = []
+
+        if cat_key == "general":
+            return []
+
+        matchers = self.preference_matchers.get(cat_key)
+        if not matchers:
+            return []
+
+        def assign(topic: str, value: str) -> None:
+            if not value:
+                return
+            if topic in existing or topic in added:
+                return
+            if len(existing) + len(added) >= MAX_CLARIFICATION_QUESTIONS:
+                return
+            cleaned = value.strip()
+            if not cleaned:
+                return
+            self.memory.set_preference(cat_key, topic, cleaned)
+            existing[topic] = cleaned
+            added.append(topic)
+
+        segments = self._extract_text_segments(user_q)
+        segment_embeddings: List[Tuple[str, np.ndarray]] = []
+        for segment in segments:
+            emb = self._get_text_embedding(segment)
+            if emb is not None:
+                segment_embeddings.append((segment, emb))
+
+        if not segment_embeddings:
+            return []
+
+        from .utils import cosine
+
+        for topic, cfg in matchers.items():
+            if topic in existing or topic in added:
+                continue
+            threshold = cfg.get("threshold", 0.45)
+            best_value: Optional[str] = None
+            best_score = threshold
+
+            for value, phrases in cfg.get("phrases", {}).items():
+                for phrase in phrases:
+                    phrase_emb = self._get_text_embedding(phrase)
+                    if phrase_emb is None:
+                        continue
+                    for _, seg_emb in segment_embeddings:
+                        score = cosine(seg_emb, phrase_emb)
+                        if score > best_score:
+                            best_score = score
+                            best_value = value
+            if best_value:
+                assign(topic, best_value)
+
+        # Fallback to question options if any topics remain
+        if len(existing) + len(added) < MAX_CLARIFICATION_QUESTIONS:
+            templates = self.clarification_templates.get(cat_key, [])
+            for template in templates:
+                topic = template.get("topic")
+                if not topic or topic in existing or topic in added:
+                    continue
+                options = template.get("options") or []
+                guess = self._semantic_option_match(user_q, options)
+                if guess:
+                    assign(topic, guess)
+                if len(existing) + len(added) >= MAX_CLARIFICATION_QUESTIONS:
+                    break
+
+        return added
+
+    
+    
+    def _existing_preference_responses(self, category: str) -> List[Dict[str, str]]:
+        responses: List[Dict[str, str]] = []
+        preferences = self.memory.get_preferences(category)
+        for topic, value in preferences.items():
+            responses.append({"topic": topic, "answer": value})
+        return responses
+
+    def _looks_like_new_request(self, text: str) -> bool:
+        lowered = text.strip().lower()
+        if not lowered:
+            return False
+        keywords = [
+            "show me",
+            "recommend",
+            "i want",
+            "i need",
+            "i'm looking",
+            "looking for",
+            "need a",
+            "can you find",
+            "find me",
+            "suggest",
+            "tell me about",
+            "give me",
+            "search for",
+        ]
+        if any(keyword in lowered for keyword in keywords):
+            return True
+        return lowered.endswith("?") or (len(lowered.split()) >= 7 and "product" in lowered)
+
+    def _clarification_question_payload(self, question: ClarificationQuestion) -> Dict[str, Any]:
+        return {
+            "id": question.id,
+            "topic": question.topic,
+            "text": question.text,
+            "options": question.options,
+            "required": question.required,
+            "source": question.source,
+        }
+
+    def _clarification_state_payload(
+        self, flow: ClarificationFlowState, pending_question: ClarificationQuestion
+    ) -> Dict[str, Any]:
+        gathered = []
+        for topic, answer in flow.answers.items():
+            question = flow.question_lookup.get(topic)
+            gathered.append(
+                {
+                    "topic": topic,
+                    "answer": answer,
+                    "question": question.text if question else "",
+                }
+            )
+
+        total_questions = len(flow.questions)
+        current_index = len(flow.answers) + 1
+        return {
+            "needs_clarification": True,
+            "current_question_index": current_index,
+            "total_questions": total_questions,
+            "progress": f"{current_index}/{total_questions}",
+            "gathered_responses": gathered,
+            "original_query": flow.original_query,
+            "questions": [self._clarification_question_payload(question) for question in flow.questions],
+            "pending_question": self._clarification_question_payload(pending_question),
+            "pending_topics": [question.topic for question in flow.questions if question.topic not in flow.answers],
+            "category": flow.category,
+            "intent": flow.intent,
+            "metrics": flow.metrics,
+            "max_questions": MAX_CLARIFICATION_QUESTIONS,
+        }
+
+    def _ask_next_clarification_question(
+        self,
+        flow: ClarificationFlowState,
+        request_id: str,
+        t_start: float,
+        stream_callback: Optional[Callable[[str], None]],
+    ) -> Optional[Dict[str, Any]]:
+        if flow.current_index >= len(flow.questions):
+            return None
+
+        question = flow.questions[flow.current_index]
+        flow.awaiting_index = flow.current_index
+        flow.current_index += 1
+
+        message = question.text
+        if question.options:
+            option_str = "; ".join(question.options)
+            if message and message[-1] not in ".?!":
+                message = f"{message}."
+            message = f"{message} Options: {option_str}."
+
+        if stream_callback:
+            stream_callback(message)
+
+        logger.info(
+            "req_id=%s event=clarification_question index=%d/%d category=%s topic=%s",
+            request_id,
+            len(flow.answers) + 1,
+            len(flow.questions),
+            flow.category,
+            question.topic,
+        )
+
+        return {
+            "category": flow.category,
+            "intent": "clarification",
+            "cached": False,
+            "answer": message,
+            "spoken_response": message,
+            "recommendations": [],
+            "timings_ms": {"e2e_ms": (time.perf_counter() - t_start) * 1000},
+            "context_inherited": False,
+            "recent_category": flow.category,
+            "nlp_metrics": flow.metrics,
+            "tools_used": [],
+            "tool_results": [],
+            "answer_stream": [message],
+            "canvas_spec": None,
+            "clarification_state": self._clarification_state_payload(flow, question),
+        }
+
+    def _cancel_active_clarification(self) -> None:
+        if self.active_clarification:
+            logger.debug(
+                "clarification: cancelling active flow category=%s pending_index=%s",
+                self.active_clarification.category,
+                self.active_clarification.awaiting_index,
+            )
+        self.active_clarification = None
+
+    def _handle_active_clarification_answer(
+        self,
+        user_q: str,
+        request_id: str,
+        t_start: float,
+        stream_callback: Optional[Callable[[str], None]],
+    ) -> ClarificationAnswerResult:
+        if not self.active_clarification:
+            return ClarificationAnswerResult(new_query=user_q)
+
+        flow = self.active_clarification
+        if flow.awaiting_index is None or flow.awaiting_index >= len(flow.questions):
+            logger.debug("clarification: unexpected state, no question awaiting answer")
+            self._cancel_active_clarification()
+            return ClarificationAnswerResult(new_query=user_q)
+
+        last_user_category = self.memory.get_last_user_category()
+        candidate_cat, candidate_conf, candidate_metrics = classify_category_nlp(
+            user_q, self.memory, last_user_category
+        )
+
+        if self._looks_like_new_request(user_q) or (
+            candidate_conf >= 0.6 and candidate_cat and candidate_cat != flow.category
+        ):
+            logger.info(
+                "req_id=%s event=clarification_cancelled reason=new_request category=%s",
+                request_id,
+                candidate_cat,
+            )
+            self._cancel_active_clarification()
+            return ClarificationAnswerResult(
+                response=None,
+                new_query=user_q,
+                classification_override=(candidate_cat, candidate_conf, candidate_metrics),
+                resume_category=candidate_cat,
+            )
+
+        question = flow.questions[flow.awaiting_index]
+        answer_clean = user_q.strip()
+
+        if not answer_clean:
+            logger.debug(
+                "clarification: blank response for topic=%s, re-asking question", question.topic
+            )
+            flow.current_index = flow.awaiting_index
+            flow.awaiting_index = None
+            response = self._ask_next_clarification_question(flow, request_id, t_start, stream_callback)
+            return ClarificationAnswerResult(response=response)
+
+        self.memory.set_preference(flow.category, question.topic, answer_clean)
+        flow.answers[question.topic] = answer_clean
+        flow.awaiting_index = None
+        topics = flow.metrics.setdefault("preference_topics", [])
+        if question.topic not in topics:
+            topics.append(question.topic)
+
+        logger.debug(
+            "clarification: captured answer topic=%s value=%s category=%s",
+            question.topic,
+            answer_clean,
+            flow.category,
+        )
+
+        if flow.current_index < len(flow.questions):
+            response = self._ask_next_clarification_question(flow, request_id, t_start, stream_callback)
+            return ClarificationAnswerResult(response=response, resume_category=flow.category)
+
+        preference_summary = self._format_preference_summary(flow.category)
+        enriched_query = self._enrich_query_with_preferences(flow.category, flow.original_query)
+        logger.info(
+            "req_id=%s event=clarification_complete category=%s questions=%d",
+            request_id,
+            flow.category,
+            len(flow.questions),
+        )
+        self._cancel_active_clarification()
+        return ClarificationAnswerResult(
+            new_query=enriched_query,
+            classification_override=(flow.category, 0.95, flow.metrics.copy()),
+            resume_category=flow.category,
+            preference_summary=preference_summary if preference_summary else None,
+        )
+
+    def _maybe_begin_clarification_flow(
+        self,
+        category: Optional[str],
+        user_q: str,
+        intent: str,
+        metrics: Dict[str, Any],
+        confidence: float,
+        request_id: str,
+        t_start: float,
+        stream_callback: Optional[Callable[[str], None]],
+    ) -> Optional[Dict[str, Any]]:
+        if self.active_clarification is not None:
+            return None
+
+        cat_key = self._category_for_memory(category)
+        existing_preferences = {
+            topic: value
+            for topic, value in self.memory.get_preferences(cat_key).items()
+            if value
+        }
+        metrics.setdefault("preference_topics", list(existing_preferences.keys()))
+        if len(existing_preferences) >= MAX_CLARIFICATION_QUESTIONS:
+            logger.debug(
+                "clarification: skipping (preferences_saturated) category=%s count=%d",
+                cat_key,
+                len(existing_preferences),
+            )
+            return None
+
+        structured_questions = self._structured_questions_for_category(cat_key)
+        existing_responses = self._existing_preference_responses(cat_key)
+
+        questions: List[ClarificationQuestion] = list(structured_questions)
+        existing_topics = {question.topic for question in questions}
+
+        if self._should_clarify(category, confidence, user_q, metrics):
+            dynamic_questions = self._generate_clarifying_questions(
+                user_q, category, confidence, metrics, existing_responses
+            )
+            for question in dynamic_questions:
+                if question.topic in existing_topics:
+                    continue
+                if self.memory.has_preference(cat_key, question.topic):
+                    continue
+                questions.append(question)
+                existing_topics.add(question.topic)
+
+        if questions:
+            required_questions = [q for q in questions if q.required]
+            optional_questions = [q for q in questions if not q.required]
+
+            selected_topics: List[str] = []
+            for q in required_questions:
+                if q.topic in selected_topics:
+                    continue
+                if len(existing_preferences) + len(selected_topics) >= MAX_CLARIFICATION_QUESTIONS:
+                    break
+                selected_topics.append(q.topic)
+                if len(selected_topics) >= MAX_CLARIFICATION_QUESTIONS:
+                    break
+
+            if len(selected_topics) < MAX_CLARIFICATION_QUESTIONS:
+                for q in optional_questions:
+                    if q.topic in selected_topics:
+                        continue
+                    if len(existing_preferences) + len(selected_topics) >= MAX_CLARIFICATION_QUESTIONS:
+                        break
+                    selected_topics.append(q.topic)
+                    if len(selected_topics) >= MAX_CLARIFICATION_QUESTIONS:
+                        break
+
+            questions = [q for q in questions if q.topic in selected_topics]
+
+            questions.sort(key=lambda q: (0 if q.required else 1, q.priority))
+
+        if not questions:
+            return None
+
+        flow = ClarificationFlowState(
+            category=cat_key,
+            original_query=user_q,
+            intent=intent,
+            metrics=metrics,
+            questions=questions,
+        )
+        metrics["clarification_question_count"] = len(questions)
+        self.active_clarification = flow
+        logger.info(
+            "req_id=%s event=clarification_start category=%s questions=%d",
+            request_id,
+            cat_key,
+            len(questions),
+        )
+        return self._ask_next_clarification_question(flow, request_id, t_start, stream_callback)
+
+    def _format_price(self, price: Any) -> Optional[str]:
+        try:
+            value = float(price)
+            if value <= 0:
+                return None
+            text = f"${value:,.2f}"
+            if text.endswith(".00"):
+                text = text[:-3]
+            return text
+        except (TypeError, ValueError):
+            if isinstance(price, str):
+                stripped = price.strip()
+                return stripped or None
+        return None
+
+    def _build_offline_answer(
+        self,
+        category: Optional[str],
+        user_q: str,
+        recommendations: List[Dict[str, Any]],
+        metrics: Dict[str, Any],
+    ) -> str:
+        if not recommendations:
+            if user_q.strip():
+                return (
+                    "Thanks for the details! I could not match anything yet, "
+                    "but you can tweak the description or ask about another item."
+                )
+            return "Let me know what you have in mind and I'll try to find a match."
+
+        friendly_category = (category or "products").replace("_", " ")
+        pref_summary = metrics.get("preference_summary")
+        if pref_summary:
+            intro = f"Here are some {friendly_category} picks that match {pref_summary}:"
+        else:
+            intro = f"Here are a few {friendly_category} options that might fit:"
+
+        lines = [intro]
+        for rec in recommendations[:3]:
+
+            title = rec.get("title") or rec.get("name") or rec.get("sku") or "Product"
+            brand = rec.get("brand")
+            label = title
+            if brand and brand.lower() not in title.lower():
+                label = f"{brand} {title}"
+
+            detail_parts: List[str] = []
+            price_text = self._format_price(rec.get("price"))
+            if price_text:
+                detail_parts.append(price_text)
+
+            benefits = rec.get("benefits")
+            if isinstance(benefits, list) and benefits:
+                detail_parts.append(benefits[0])
+
+            rating = rec.get("rating")
+            try:
+                if rating:
+                    r_value = float(rating)
+                    if r_value > 0:
+                        detail_parts.append(f"Rated {r_value:.1f}/5")
+            except (TypeError, ValueError):
+                pass
+
+            if detail_parts:
+                lines.append(f"- {label}: {', '.join(detail_parts)}")
+            else:
+                lines.append(f"- {label}")
+
+        return "\n".join(lines)
+
+    def _format_preference_summary(self, category: str) -> str:
+        preferences = self.memory.get_preferences(category)
+        if not preferences:
+            return ""
+        parts: List[str] = []
+        for topic, value in preferences.items():
+            if not value:
+                continue
+            label = self.preference_labels.get(topic, topic.replace("_", " ").title())
+            parts.append(f"{label}: {value}")
+        return "; ".join(parts)
+
+    def _enrich_query_with_preferences(self, category: str, original_query: str) -> str:
+        summary = self._format_preference_summary(category)
+        if not summary:
+            return original_query
+        base = original_query.strip()
+        if base and base[-1] not in ".?!":
+            base = f"{base}."
+        if not base:
+            return f"Preferences -> {summary}"
+        return f"{base} Preferences -> {summary}"
+
+    def _should_clarify(
+        self,
+        category: Optional[str],
+        confidence: float,
+        user_q: str,
+        metrics: Dict[str, Any],
+    ) -> bool:
+        """Determine if clarification is needed based on confidence and query characteristics."""
+
+        if self.active_clarification is not None:
+            return False
+
+        preference_topics = metrics.get("preference_topics") or []
+        if isinstance(preference_topics, list) and len(preference_topics) >= MAX_CLARIFICATION_QUESTIONS:
+            logger.debug("clarification: skipping (preferences already collected)")
+            return False
+
+        # Don't clarify for follow-up queries (they inherit context)
+        continuation_score = metrics.get("continuation_score", 0.0)
+        if continuation_score > 0.20:
+            logger.debug("clarification: skipping (continuation_score=%.2f)", continuation_score)
+            return False
+        
+        # Don't clarify if context was inherited from recent interaction
+        if metrics.get("context_inherited", False):
+            logger.debug("clarification: skipping (context_inherited=True)")
+            return False
+        
+        # Check if query is too vague (very short)
+        query_words = user_q.strip().split()
+        if len(query_words) <= 2:
+            logger.debug("clarification: needed (query_too_short=%d words)", len(query_words))
+            return True
+        
+        # Check confidence threshold
+        if category is None or confidence < CLARIFICATION_CONFIDENCE_THRESHOLD:
+            logger.debug("clarification: needed (confidence=%.2f, threshold=%.2f)", 
+                        confidence, CLARIFICATION_CONFIDENCE_THRESHOLD)
+            return True
+        
+        # Check for very generic queries
+        generic_terms = ['something', 'anything', 'product', 'item', 'thing', 'stuff']
+        query_lower = user_q.lower()
+        if any(term in query_lower for term in generic_terms) and len(query_words) <= 5:
+            logger.debug("clarification: needed (generic_query)")
+            return True
+        
+        logger.debug("clarification: not needed (confidence=%.2f, category=%s)", confidence, category)
+        return False
+
+    def _generate_clarifying_questions(
+        self,
+        user_q: str,
+        category: Optional[str],
+        confidence: float,
+        metrics: Dict[str, Any],
+        previous_responses: List[Dict[str, str]],
+    ) -> List[ClarificationQuestion]:
+        """Generate 3-4 adaptive clarifying questions to narrow down product search."""
+
+        questions: List[ClarificationQuestion] = []
+        query_lower = user_q.lower()
+        answered_topics: Set[str] = {
+            resp.get("topic") for resp in previous_responses if resp.get("topic")
+        }
+
+        if any(keyword in query_lower for keyword in ("serum", "essence")):
+            answered_topics.add("product_focus")
+        if "skin type" in query_lower or "dry skin" in query_lower or "oily skin" in query_lower:
+            answered_topics.add("skin_type")
+        if "hydration" in query_lower or "hydrate" in query_lower or "moisture" in query_lower:
+            answered_topics.add("skin_goal")
+        if "dry" in query_lower:
+            answered_topics.add("skin_type")
+
+        if "category" not in answered_topics and (not category or confidence < 0.3):
+            questions.append(
+                ClarificationQuestion(
+                    id="dynamic_category",
+                    topic="category",
+                    text="What type of product are you looking for? For example, skincare, makeup, fragrance, or haircare?",
+                    options=[],
+                    required=True,
+                    priority=1,
+                    source="dynamic",
+                )
+            )
+
+        concern_keywords = [
+            "dry",
+            "oily",
+            "sensitive",
+            "acne",
+            "aging",
+            "wrinkle",
+            "dark spot",
+            "dull",
+            "hydrat",
+            "brighten",
+            "firm",
+        ]
+        has_concern = any(keyword in query_lower for keyword in concern_keywords)
+
+        if "concern" not in answered_topics and not has_concern:
+            if category in ["skincare", None]:
+                questions.append(
+                    ClarificationQuestion(
+                        id="dynamic_skin_concern",
+                        topic="concern",
+                        text="What is your main skin concern? For example, dryness, oiliness, acne, aging, or brightening?",
+                        options=[],
+                        required=False,
+                        priority=2,
+                        source="dynamic",
+                    )
+                )
+            elif category == "haircare":
+                questions.append(
+                    ClarificationQuestion(
+                        id="dynamic_hair_concern",
+                        topic="concern",
+                        text="What is your main hair concern? For example, dryness, damage, frizz, or hair fall?",
+                        options=[],
+                        required=False,
+                        priority=2,
+                        source="dynamic",
+                    )
+                )
+            elif category == "makeup":
+                questions.append(
+                    ClarificationQuestion(
+                        id="dynamic_makeup_type",
+                        topic="concern",
+                        text="What type of makeup are you interested in? For example, foundation, lipstick, eyeshadow, or mascara?",
+                        options=[],
+                        required=False,
+                        priority=2,
+                        source="dynamic",
+                    )
+                )
+
+        if "budget" not in answered_topics:
+            brand_keywords = ["brand", "expensive", "cheap", "affordable", "luxury", "budget"]
+            has_budget_info = any(keyword in query_lower for keyword in brand_keywords)
+            if not has_budget_info and len(questions) < 3:
+                questions.append(
+                    ClarificationQuestion(
+                        id="dynamic_budget",
+                        topic="budget",
+                        text="Do you have a preferred brand or budget range? For example, affordable, mid-range, or luxury?",
+                        options=[],
+                        required=False,
+                        priority=3,
+                        source="dynamic",
+                    )
+                )
+
+        if "usage" not in answered_topics and len(questions) < 4:
+            usage_keywords = ["daily", "night", "morning", "occasion", "work", "party"]
+            has_usage_info = any(keyword in query_lower for keyword in usage_keywords)
+            if not has_usage_info:
+                questions.append(
+                    ClarificationQuestion(
+                        id="dynamic_usage",
+                        topic="usage",
+                        text="When or how do you plan to use this? For example, daily routine, special occasions, or specific times?",
+                        options=[],
+                        required=False,
+                        priority=4,
+                        source="dynamic",
+                    )
+                )
+
+        questions.sort(key=lambda question: question.priority)
+        return questions[:4]
 
     def _select_reusable_context(
         self, query_emb: np.ndarray, query_text: str, recent_category: Optional[str] = None,
@@ -96,7 +1224,7 @@ class EnhancedPipeline:
             logger.debug("context_reuse: none available")
             return None
 
-        logger.debug("context_reuse: inspecting %d cached contexts", len(all_contexts))
+        logger.info("context_reuse: inspecting %d cached contexts", len(all_contexts))
         current_time = time.time()
         best_match = None
         best_similarity = 0.0
@@ -153,6 +1281,13 @@ class EnhancedPipeline:
                     break
 
             if classified_category and ctx.category != classified_category and not keyword_matched:
+                if len(query_words) <= 3:
+                    logger.debug(
+                        "context_reuse: skipping cross-category match for short query category=%s classified=%s",
+                        ctx.category,
+                        classified_category,
+                    )
+                    continue
                 similarity *= 0.3
                 logger.debug(
                     "context_reuse: cross-category penalty cached=%s classified=%s sim=%.3f",
@@ -251,7 +1386,23 @@ class EnhancedPipeline:
                 return ctx
         return None
 
-    def handle(self, user_q: str, stream_callback: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    def handle(
+        self, 
+        user_q: str, 
+        stream_callback: Optional[Callable[[str], None]] = None,
+        clarification_context: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """
+        Main pipeline handler with clarification support.
+        
+        Args:
+            user_q: User query text
+            stream_callback: Optional callback for streaming responses
+            clarification_context: Context from previous clarification round
+                
+        Returns:
+            Dict with spoken_response containing either clarifying question or answer
+        """
         timings: Dict[str, float] = {}
         t_start = time.perf_counter()
         answer_tokens: List[str] = []
@@ -269,7 +1420,8 @@ class EnhancedPipeline:
             )
             return duration_ms
 
-        logger.info("req_id=%s event=request_start query=%r", request_id, user_q)
+        logger.info("req_id=%s event=request_start query=%r clarification=%s", 
+                   request_id, user_q, bool(clarification_context))
 
         def emit(token: str) -> None:
             if not token:
@@ -278,18 +1430,182 @@ class EnhancedPipeline:
             if stream_callback:
                 stream_callback(token)
 
+        preference_summary_from_flow: Optional[str] = None
+        classification_override: Optional[Tuple[str, float, Dict[str, Any]]] = None
+        resumed_category: Optional[str] = None
+
+        if clarification_context:
+            logger.debug(
+                "req_id=%s note=legacy_clarification_context_ignored", request_id
+            )
+
+        if self.active_clarification and clarification_context is None:
+            clarification_result = self._handle_active_clarification_answer(
+                user_q, request_id, t_start, emit
+            )
+            if clarification_result.response is not None:
+                return clarification_result.response
+            if clarification_result.new_query is not None:
+                user_q = clarification_result.new_query
+            if clarification_result.classification_override is not None:
+                classification_override = clarification_result.classification_override
+            if clarification_result.resume_category:
+                resumed_category = clarification_result.resume_category
+            if clarification_result.preference_summary:
+                preference_summary_from_flow = clarification_result.preference_summary
+
+        # Classification
         t0 = time.perf_counter()
         true_recent_category = self.memory.get_last_user_category()
-        cat, confidence, metrics = classify_category_nlp(user_q, self.memory, true_recent_category)
-
         intent = classify_intent(user_q)
-        timings["classification_ms"] = log_stage(
-            "classification",
-            t0,
-            category=cat,
-            intent=intent,
-            recent=true_recent_category,
+
+        if classification_override is not None:
+            cat, confidence, metrics = classification_override
+            metrics = metrics or {}
+            confidence_value = confidence if confidence is not None else 0.0
+            timings["classification_ms"] = log_stage(
+                "classification",
+                t0,
+                category=cat,
+                confidence=f"{confidence_value:.2f}",
+                intent=intent,
+                recent=true_recent_category,
+            )
+        else:
+            cat, confidence, metrics = classify_category_nlp(user_q, self.memory, true_recent_category)
+            timings["classification_ms"] = log_stage(
+                "classification",
+                t0,
+                category=cat,
+                confidence=f"{confidence:.2f}",
+                intent=intent,
+                recent=true_recent_category,
+            )
+
+        keyword_category_overrides = [
+            ("skincare", [
+                "moisturizer",
+                "moisturiser",
+                "serum",
+                "face cream",
+                "cleanser",
+                "toner",
+                "essence",
+                "mask",
+                "sheet mask",
+                "eye cream",
+                "hydrating mist",
+                "lotion",
+            ]),
+            ("haircare", [
+                "shampoo",
+                "conditioner",
+                "hair mask",
+                "hair oil",
+                "heat protectant",
+                "styling cream",
+                "hair serum",
+                "leave-in",
+            ]),
+            ("makeup", [
+                "lip balm",
+                "lipstick",
+                "lip gloss",
+                "mascara",
+                "foundation",
+                "concealer",
+                "blush",
+                "eyeshadow",
+                "highlighter",
+                "contour",
+                "setting powder",
+                "setting spray",
+            ]),
+            ("fragrance", [
+                "perfume",
+                "cologne",
+                "fragrance",
+                "eau de parfum",
+                "body mist",
+                "scent",
+                "edp",
+            ]),
+        ]
+
+        if classification_override is None:
+            lowered_query = user_q.lower()
+            for target_category, keywords in keyword_category_overrides:
+                if any(keyword in lowered_query for keyword in keywords):
+                    if cat != target_category:
+                        metrics.setdefault("keyword_override", True)
+                        metrics["original_category"] = cat
+                        cat = target_category
+                        confidence = max(confidence or 0.0, 0.92)
+                    break
+
+        if resumed_category and (cat is None or cat == "general"):
+            cat = resumed_category
+
+        if preference_summary_from_flow:
+            metrics["preference_summary"] = preference_summary_from_flow
+
+        normalized_cat = self._category_for_memory(cat)
+        inferred_topics = self._auto_fill_preferences(normalized_cat, user_q)
+        if inferred_topics:
+            pref_topics = metrics.setdefault("preference_topics", [])
+            for topic in inferred_topics:
+                if topic not in pref_topics:
+                    pref_topics.append(topic)
+
+        current_preferences = self.memory.get_preferences(normalized_cat)
+        if current_preferences:
+            pref_topics = metrics.setdefault("preference_topics", [])
+            for topic in current_preferences.keys():
+                if topic not in pref_topics:
+                    pref_topics.append(topic)
+            metrics["preference_summary"] = self._format_preference_summary(normalized_cat)
+
+        lowered_query = user_q.strip().lower()
+        affirmative_tokens = {
+            "yes",
+            "yeah",
+            "yep",
+            "sure",
+            "okay",
+            "ok",
+            "please do",
+            "please",
+            "sounds good",
+            "go ahead",
+        }
+        if lowered_query in affirmative_tokens and true_recent_category:
+            normalized_cat = self._category_for_memory(true_recent_category)
+            cat = true_recent_category
+            metrics["recent_category"] = true_recent_category
+            metrics["context_inherited"] = True
+            metrics.setdefault("preference_topics", [])
+            for topic in self.memory.get_preferences(normalized_cat).keys():
+                if topic not in metrics["preference_topics"]:
+                    metrics["preference_topics"].append(topic)
+            metrics["preference_summary"] = self._format_preference_summary(normalized_cat)
+
+        clarification_response = self._maybe_begin_clarification_flow(
+            cat,
+            user_q,
+            intent,
+            metrics,
+            confidence if confidence is not None else 0.0,
+            request_id,
+            t_start,
+            emit,
         )
+        if clarification_response is not None:
+            return clarification_response
+
+        if not cat:
+            cat = "general"
+
+        # Continue with normal flow
         context_inherited = metrics.get("context_inherited", False)
         recent_category = metrics.get("recent_category")
 
@@ -371,11 +1687,16 @@ class EnhancedPipeline:
                 "intent": intent,
                 "cached": True,
                 "answer": cached,
+                "spoken_response": cached,
+                "recommendations": [],
                 "timings_ms": {**timings, "e2e_ms": e2e_ms},
                 "context_inherited": context_inherited,
                 "recent_category": recent_category,
                 "nlp_metrics": metrics,
+                "tools_used": [],
+                "tool_results": [],
                 "answer_stream": [cached],
+                "canvas_spec": None,
             }
 
         st = self.memory.get(cat)
@@ -456,11 +1777,16 @@ class EnhancedPipeline:
                 "intent": intent,
                 "cached": False,
                 "answer": answer,
+                "spoken_response": answer,
+                "recommendations": [],
                 "timings_ms": timings,
                 "context_inherited": context_inherited,
                 "recent_category": recent_category,
                 "nlp_metrics": metrics,
+                "tools_used": [],
+                "tool_results": [],
                 "answer_stream": answer_tokens or [answer],
+                "canvas_spec": None,
             }
 
         allow_direct_answer = False
@@ -556,38 +1882,77 @@ class EnhancedPipeline:
             len(system),
         )
 
-        max_tokens = 60
+        max_tokens = 256
 
-        response_model = MODEL_MAIN if enable_tools else MODEL_SMALL
-
+        effective_enable_tools = enable_tools and openai_client is not None
+        response_model = MODEL_MAIN if effective_enable_tools else MODEL_SMALL
         llm_start = time.perf_counter()
-        if forced_tool_result is None:
-            answer, tool_results, total_latency, first_latency = llm_generate_with_tools(
-                response_model,
-                system,
-                prompt,
-                max_tokens=max_tokens,
-                is_main_llm=enable_tools,
-                category=cat,
-                stream_callback=emit,
-                enable_tools=enable_tools,
-                conversation_turns=st.turns,
-                request_id=request_id,
-            )
+        tool_results: List[Dict[str, Any]] = []
+        total_latency: float = 0.0
+        first_latency: float = 0.0
+        answer = ""
+
+        if openai_client is None:
+            offline_tool_result = forced_tool_result
+            if offline_tool_result is None and not top_recommendations:
+                tool = tool_registry.get_tool("product_knowledge_base_retriever")
+                if tool:
+                    params: Dict[str, Any] = {"query": user_q}
+                    if cat:
+                        params["category_hint"] = cat
+                    exec_result = tool_executor.execute_tool(tool, params)
+                    if isinstance(exec_result, dict):
+                        payload = exec_result.get("result")
+                    else:
+                        payload = None
+                    if isinstance(exec_result, dict) and exec_result.get("success") and isinstance(payload, dict):
+                        offline_tool_result = {
+                            "tool_name": tool.name,
+                            "result": payload,
+                            "success": payload.get("success", True),
+                        }
+                        recs = payload.get("recommendations")
+                        if isinstance(recs, list) and recs:
+                            top_recommendations = recs
+            if offline_tool_result:
+                tool_results.append(offline_tool_result)
+                result_payload = offline_tool_result.get("result", {}) or {}
+                recs = result_payload.get("recommendations")
+                if isinstance(recs, list) and recs and not top_recommendations:
+                    top_recommendations = recs
+
+            answer = self._build_offline_answer(cat, user_q, top_recommendations, metrics)
+            emit(answer)
+            llm_used_identifier = "offline-fallback"
         else:
-            answer, tool_results, total_latency, first_latency = llm_generate_with_tools(
-                response_model,
-                system,
-                prompt,
-                max_tokens=max_tokens,
-                is_main_llm=enable_tools,
-                category=cat,
-                stream_callback=emit,
-                enable_tools=enable_tools,
-                forced_tool_result=forced_tool_result,
-                conversation_turns=st.turns,
-                request_id=request_id,
-            )
+            if forced_tool_result is None:
+                answer, tool_results, total_latency, first_latency = llm_generate_with_tools(
+                    response_model,
+                    system,
+                    prompt,
+                    max_tokens=max_tokens,
+                    is_main_llm=effective_enable_tools,
+                    category=cat,
+                    stream_callback=emit,
+                    enable_tools=effective_enable_tools,
+                    conversation_turns=st.turns,
+                    request_id=request_id,
+                )
+            else:
+                answer, tool_results, total_latency, first_latency = llm_generate_with_tools(
+                    response_model,
+                    system,
+                    prompt,
+                    max_tokens=max_tokens,
+                    is_main_llm=effective_enable_tools,
+                    category=cat,
+                    stream_callback=emit,
+                    enable_tools=effective_enable_tools,
+                    forced_tool_result=forced_tool_result,
+                    conversation_turns=st.turns,
+                    request_id=request_id,
+                )
+            llm_used_identifier = response_model
 
         logger.debug(
             "req_id=%s stage=main_llm_call category=%s tools=%d",
@@ -596,7 +1961,7 @@ class EnhancedPipeline:
             len(tool_results),
         )
 
-        if enable_tools and tool_results:
+        if effective_enable_tools and tool_results:
             tool_output = tool_results[0].get("result", {})
             recommendations = tool_output.get("recommendations")
             if tool_output.get("success") and recommendations and not tool_output.get("from_cache"):
@@ -636,8 +2001,8 @@ class EnhancedPipeline:
         log_stage(
             "llm_call",
             llm_start,
-            model=response_model,
-            enable_tools=enable_tools,
+            model=llm_used_identifier,
+            enable_tools=effective_enable_tools,
             tool_count=len(tool_results),
             first_token_ms=round(first_latency * 1000, 1),
             generation_ms=round(timings["main_llm_ms"], 1),
@@ -661,7 +2026,7 @@ class EnhancedPipeline:
             recs = nested_result.get("recommendations") or primary_tool_payload.get("recommendations")
             if isinstance(recs, list):
                 recommendations = recs
-
+        canvas_start = time.perf_counter()
         if not recommendations:
             recommendations = top_recommendations or []
         canvas_spec: Optional[Dict[str, Any]] = None
@@ -671,6 +2036,7 @@ class EnhancedPipeline:
                 "category": cat,
                 "intent": intent,
             }
+            log_stage("canvas_spec",canvas_start,canvas_input=canvas_input)
             canvas_spec = generate_canvas_spec(
                 store_json=self.store_json,
                 user_journey={},
@@ -682,7 +2048,7 @@ class EnhancedPipeline:
             )
             if isinstance(canvas_spec, dict):
                 canvas_spec.pop("speak", None)
-
+        log_stage("canvas_spec",canvas_start,canvas_spec=canvas_spec)
         final_result = {
             "category": cat,
             "intent": intent,

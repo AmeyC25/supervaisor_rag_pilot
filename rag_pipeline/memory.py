@@ -31,6 +31,7 @@ class CatState:
     last_entity_id: Optional[str] = None
     last_docs: List[Any] = field(default_factory=list)
     recent_tool_contexts: List[CachedToolContext] = field(default_factory=list)
+    preferences: Dict[str, str] = field(default_factory=dict)
 
 
 class Memory:
@@ -122,6 +123,26 @@ class Memory:
             if turn["role"] == "user":
                 return turn["category"]
         return None
+
+    def set_preference(self, cat: str, topic: str, value: str) -> None:
+        state = self.get(cat)
+        state.preferences[topic] = value.strip()
+
+    def has_preference(self, cat: str, topic: str) -> bool:
+        state = self.get(cat)
+        return topic in state.preferences
+
+    def get_preferences(self, cat: str) -> Dict[str, str]:
+        state = self.get(cat)
+        return dict(state.preferences)
+
+    def clear_preferences(self, cat: str, topics: Optional[List[str]] = None) -> None:
+        state = self.get(cat)
+        if topics is None:
+            state.preferences.clear()
+            return
+        for topic in topics:
+            state.preferences.pop(topic, None)
 
     def last_k_text(self, cat: str, k: int) -> str:
         state = self.get(cat)

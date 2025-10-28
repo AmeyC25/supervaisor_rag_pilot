@@ -1,9 +1,13 @@
 """Streamlit web UI for the RAG chatbot with session management and streaming."""
 
+import base64
+import io
+import json
+import wave
+
 import streamlit as st
 import time
-from typing import Dict, Any, List
-import json
+from typing import Dict, Any, List, Optional
 
 from rag_pipeline import EnhancedPipeline
 from rag_pipeline.cache import SemanticCache
@@ -135,6 +139,9 @@ def initialize_session_state():
     if "session_id" not in st.session_state:
         st.session_state.session_id = int(time.time())
 
+    if "pending_clarification" not in st.session_state:
+        st.session_state.pending_clarification = None
+
 
 def format_timings(timings: Dict[str, float]) -> str:
     """Format timing metrics for display."""
@@ -176,6 +183,40 @@ def format_metrics(result: Dict[str, Any]) -> str:
     return " ".join(badges)
 
 
+def format_clarification_details(state: Optional[Dict[str, Any]]) -> str:
+    """Render clarification progress and options as HTML."""
+    if not state or not state.get("needs_clarification"):
+        return ""
+
+    pending = state.get("pending_question") or {}
+    gathered = state.get("gathered_responses") or []
+
+    lines = [
+        '<div class="metrics-box" style="background-color: #e8f0fe; border-left-color: #1a73e8;">',
+        "<strong>📝 Clarification in progress</strong><br>",
+    ]
+    progress = state.get("progress")
+    if progress:
+        lines.append(f"Progress: {progress}<br>")
+
+    if gathered:
+        answered = ", ".join(f"{item.get('topic')}: {item.get('answer')}" for item in gathered)
+        if answered:
+            lines.append(f"Captured: {answered}<br>")
+
+    if pending:
+        question_text = pending.get("text")
+        if question_text:
+            lines.append(f"Next question: {question_text}<br>")
+        options = pending.get("options") or []
+        if options:
+            options_str = ", ".join(options)
+            lines.append(f"Options: {options_str}<br>")
+
+    lines.append("</div>")
+    return "".join(lines)
+
+
 def render_message(role: str, content: str, metadata: Dict[str, Any] = None):
     """Render a chat message with styling."""
     css_class = "user-message" if role == "user" else "assistant-message"
@@ -192,6 +233,18 @@ def render_message(role: str, content: str, metadata: Dict[str, Any] = None):
         badges = format_metrics(metadata)
         if badges:
             html += f'<div style="margin-top: 0.5rem;">{badges}</div>'
+
+        clarification_html = format_clarification_details(metadata.get("clarification_state"))
+        if clarification_html:
+            html += clarification_html
+
+        preference_summary = metadata.get("nlp_metrics", {}).get("preference_summary")
+        if preference_summary:
+            html += f"""
+            <div class="metrics-box" style="background-color: #f1f8e9; border-left-color: #8bc34a;">
+                <strong>🎯 Preference Profile</strong><br>{preference_summary}
+            </div>
+            """
         
         # Add timing metrics
         timings = metadata.get("timings_ms", {})
@@ -210,6 +263,15 @@ def render_message(role: str, content: str, metadata: Dict[str, Any] = None):
     
     html += "</div>"
     st.markdown(html, unsafe_allow_html=True)
+
+    if metadata and role == "assistant":
+        audio_b64 = metadata.get("audio_wav_base64")
+        if audio_b64:
+            try:
+                audio_bytes = base64.b64decode(audio_b64)
+                st.audio(audio_bytes, format="audio/wav")
+            except Exception:
+                pass
 
 
 def main():
@@ -244,7 +306,21 @@ def main():
         # Recent contexts
         all_contexts = st.session_state.memory.get_all_recent_tool_contexts()
         st.markdown(f"**Cached Contexts:** {len(all_contexts)}")
-        
+
+        clar_state = st.session_state.pending_clarification
+        if clar_state and clar_state.get("needs_clarification"):
+            st.markdown("---")
+            st.markdown("#### Clarification Flow")
+            st.markdown(f"- Category: `{clar_state.get('category', 'unknown')}`")
+            st.markdown(f"- Progress: `{clar_state.get('progress', '0/0')}`")
+            pending = clar_state.get("pending_question") or {}
+            question_text = pending.get("text")
+            if question_text:
+                st.markdown(f"- Next: {question_text}")
+            options = pending.get("options") or []
+            if options:
+                st.markdown(f"- Options: {', '.join(options)}")
+    
         st.markdown("---")
         
         # Clear conversation button
@@ -309,20 +385,34 @@ def main():
         response_placeholder = st.empty()
         
         # Collect streamed tokens
-        streamed_tokens = []
+        streamed_tokens: List[str] = []
+        audio_chunks: List[bytes] = []
         
-        def stream_callback(token: str):
+        def stream_callback(token):
             """Callback to handle streaming tokens."""
+            if isinstance(token, dict) and token.get("audio"):
+                try:
+                    audio_chunk = base64.b64decode(token["audio"])
+                    audio_chunks.append(audio_chunk)
+                except Exception:
+                    pass
+                return
+
+            if not isinstance(token, str) or not token:
+                return
+
             streamed_tokens.append(token)
-            # Update the placeholder with accumulated response
             current_text = "".join(streamed_tokens)
             with response_placeholder.container():
-                st.markdown(f"""
-                <div class="chat-message assistant-message">
-                    <div class="message-header">🤖 Assistant <span style="color: #999; font-size: 0.8rem;">(streaming...)</span></div>
-                    <div class="message-content">{current_text}▊</div>
-                </div>
-                """, unsafe_allow_html=True)
+                st.markdown(
+                    f"""
+                    <div class="chat-message assistant-message">
+                        <div class="message-header">🤖 Assistant <span style="color: #999; font-size: 0.8rem;">(streaming...)</span></div>
+                        <div class="message-content">{current_text}▊</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
         
         # Process with pipeline
         try:
@@ -331,6 +421,30 @@ def main():
             
             # Get the final answer
             answer = result.get("answer", "I couldn't generate a response.")
+
+            audio_wav_b64: Optional[str] = None
+            if audio_chunks:
+                try:
+                    pcm_data = b"".join(audio_chunks)
+                    wav_buffer = io.BytesIO()
+                    with wave.open(wav_buffer, "wb") as wav_file:
+                        wav_file.setnchannels(1)
+                        wav_file.setsampwidth(2)
+                        wav_file.setframerate(24000)
+                        wav_file.writeframes(pcm_data)
+                    wav_buffer.seek(0)
+                    audio_wav_b64 = base64.b64encode(wav_buffer.read()).decode("ascii")
+                except Exception:
+                    audio_wav_b64 = None
+
+            if audio_wav_b64:
+                result["audio_wav_base64"] = audio_wav_b64
+
+            clar_state = result.get("clarification_state")
+            if clar_state and clar_state.get("needs_clarification"):
+                st.session_state.pending_clarification = clar_state
+            else:
+                st.session_state.pending_clarification = None
             
             # Add assistant message to history
             st.session_state.messages.append({
@@ -363,4 +477,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
