@@ -76,11 +76,11 @@ def fix_transcript(transcript: str, entities: list[str] = ENTITY_LIST) -> str:
             model=VLLM_MODEL,
             messages=messages,
             temperature=0.1,
-            max_tokens=1024,
+            max_tokens=1024
         )
     except Exception as e:
-        logger.error(f"Local OpenAI-compatible request failed: {e}")
-        logger.info("Falling back to Ollama...")
+        print(f"Local OpenAI-compatible request failed: {e}")
+        print("Falling back to Ollama...")
         #Fallback to Ollama
         url = f"{OLLAMA_HOST}/api/generate"
         payload = {
@@ -98,7 +98,7 @@ def fix_transcript(transcript: str, entities: list[str] = ENTITY_LIST) -> str:
             r = requests.post(url, json=payload, timeout=60)
             r.raise_for_status()
         except requests.RequestException as e:
-            logger.error(f"Ollama request failed: {e}")
+            print(f"Ollama request failed: {e}")
             raise RuntimeError(f"Ollama request failed as well: {e}")
         data = r.json()
         # Ollama returns {'response': '...'} for non-stream calls

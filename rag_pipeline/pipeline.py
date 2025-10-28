@@ -1739,7 +1739,7 @@ class EnhancedPipeline:
                 MODEL_SMALL,
                 system,
                 prompt,
-                max_tokens=80,
+                max_tokens=256,
                 is_main_llm=False,
                 stream_callback=emit,
                 conversation_turns=st.turns,
@@ -1882,7 +1882,7 @@ class EnhancedPipeline:
             len(system),
         )
 
-        max_tokens = 256
+        max_tokens = 1024
 
         effective_enable_tools = enable_tools and openai_client is not None
         response_model = MODEL_MAIN if effective_enable_tools else MODEL_SMALL
