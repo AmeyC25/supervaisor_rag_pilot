@@ -37,7 +37,7 @@ from .prompts import build_professional_answer_prompt, get_professional_system_p
 from .providers import openai_client
 from .semantic import classify_category_nlp, classify_intent
 from .tools import tool_executor, tool_registry
-from .utils import token_count
+from .utils import token_count, cosine
 from .recommendation_system import ProductRecommendationSystem
 from .canvas_agent import generate_canvas_spec
 
@@ -47,157 +47,60 @@ CONTEXT_REUSE_RECENCY_SECONDS = 15 * 60
 CLARIFICATION_CONFIDENCE_THRESHOLD = 0.55  # Threshold below which to ask clarifying questions
 MAX_CLARIFICATION_QUESTIONS = 3
 
-PREFERENCE_SYNONYM_MAP: Dict[str, Dict[str, Dict[str, Any]]] = {
+NON_INFORMATIVE_TOKENS: Set[str] = {
+    "skincare",
+    "haircare",
+    "makeup",
+    "fragrance",
+    "product",
+    "products",
+    "looking",
+    "look",
+    "need",
+    "want",
+    "search",
+    "find",
+    "show",
+    "give",
+    "recommend",
+    "recommendation",
+    "suggest",
+    "help",
+    "something",
+    "anything",
+    "thing",
+    "items",
+    "item",
+    "please",
+}
+
+DEFAULT_OPTION_THRESHOLD = 0.45
+TOPIC_THRESHOLD_OVERRIDES: Dict[str, Dict[str, float]] = {
     "skincare": {
-        "product_focus": {
-            "_threshold": 0.48,
-            "Cleanser": [
-                "cleanser",
-                "face wash",
-                "gel cleanser",
-                "foam cleanser",
-                "cleansing balm",
-                "cleansing oil",
-            ],
-            "Moisturizer": [
-                "moisturizer",
-                "moisturiser",
-                "face moisturizer",
-                "face cream",
-                "hydrating cream",
-                "day cream",
-                "night cream",
-                "hydrating lotion",
-                "moisturizing lotion",
-            ],
-            "Hydrating Face Mist": [
-                "face mist",
-                "facial mist",
-                "hydrating mist",
-                "hydrating spray",
-                "hydrating face spray",
-                "mist",
-            ],
-            "Sheet Mask": [
-                "sheet mask",
-                "sheet masque",
-                "face sheet",
-            ],
-            "Eye Patches": [
-                "eye patch",
-                "eye patches",
-                "undereye patches",
-                "under eye mask",
-            ],
-            "Hand Sanitizer": [
-                "hand sanitizer",
-                "sanitizer",
-                "hand gel",
-                "hand spray",
-            ],
-        },
-        "skin_type": {
-            "_threshold": 0.52,
-            "Dry": ["dry skin", "dryness", "very dry", "dehydrated skin"],
-            "Oily": ["oily skin", "oiliness", "greasy"],
-            "Combination": ["combination skin", "combo skin", "t-zone"],
-            "Sensitive": ["sensitive skin", "sensitized", "sensitivity"],
-            "Normal": ["normal skin", "balanced skin"],
-        },
-        "skin_goal": {
-            "_threshold": 0.48,
-            "Hydration / Dewy glow": ["hydration", "hydrate", "dewy", "glow", "plump"],
-            "Barrier support / Soothing": ["barrier", "soothing", "calming", "repair", "redness"],
-            "Pore care & Firming": ["pore", "firm", "tighten", "lifting"],
-            "De-puff dark circles": ["dark circle", "puffiness", "eye bags", "undereye"],
-            "On-the-go hygiene": ["travel", "on the go", "sanitize"],
-        },
+        "skin_type": 0.52,
+        "product_focus": 0.48,
+        "skin_goal": 0.48,
     },
     "haircare": {
-        "product_focus": {
-            "_threshold": 0.48,
-            "Hair spray (mini)": ["hair spray", "spray", "mini spray"],
-            "Hair oil / Heat protectant": ["hair oil", "heat protectant", "hair serum", "heat spray"],
-            "3-in-1 styling cream": ["3 in 1 styling", "multi styling cream", "styling cream"],
-            "5-in-1 styling cream": ["5 in 1 styling", "styling cream 5", "multi benefit cream"],
-            "Overnight serum": ["overnight serum", "overnight treatment", "sleep serum"],
-            "Hair & body mist": ["hair mist", "body mist", "hair and body spray"],
-        },
-        "hair_goal": {
-            "_threshold": 0.48,
-            "Frizz / Humidity": ["frizz", "humidity", "frizzy"],
-            "Dryness": ["dry hair", "dryness", "parched"],
-            "Heat damage": ["heat damage", "heat styling", "damaged from heat"],
-            "Flyaways / Taming": ["flyaways", "taming", "smooth"],
-            "Scented finishing": ["scented", "fragrance finish", "nice smell"],
-        },
+        "product_focus": 0.48,
+        "hair_goal": 0.48,
     },
     "makeup": {
-        "product_focus": {
-            "_threshold": 0.50,
-            "Lips (balm/oil/gloss/stain/set)": [
-                "lip balm",
-                "lip oil",
-                "lip gloss",
-                "lipstick",
-                "lip stain",
-                "lip kit",
-                "lip tint",
-            ],
-            "Blush (cream/liquid/duo)": ["blush", "cream blush", "liquid blush"],
-            "Setting powder (pressed/loose)": ["setting powder", "powder", "loose powder", "pressed powder"],
-            "Setting spray (matte/waterproof)": ["setting spray", "fixing spray", "makeup spray"],
-            "Eyeshadow palette": ["eyeshadow", "shadow palette", "eye palette"],
-            "Contour stick (mini)": ["contour stick", "contouring", "bronzing stick"],
-        },
-        "finish_preference": {
-            "_threshold": 0.48,
-            "Natural / Skin-like": ["natural finish", "skin like", "soft finish"],
-            "Matte / Shine control": ["matte", "shine control", "oil control"],
-            "Dewy / Glossy": ["dewy", "glossy", "luminous", "hydrating"],
-            "Blurring / Airbrushed": ["blurring", "airbrushed", "smooth focus"],
-            "Long-wear / Transfer-resistant": ["long wear", "transfer resistant", "long lasting"],
-        },
+        "product_focus": 0.50,
+        "finish_preference": 0.48,
     },
     "fragrance": {
-        "audience": {
-            "_threshold": 0.48,
-            "Men": ["for men", "men's", "male"],
-            "Women": ["for women", "women's", "female", "ladies"],
-            "Unisex": ["unisex", "anyone", "genderless"],
-        },
-        "scent_profile": {
-            "_threshold": 0.48,
-            "Sweet gourmand / Vanilla": ["sweet", "vanilla", "gourmand"],
-            "Fruity (e.g., raspberry)": ["fruity", "berry", "raspberry"],
-            "Warm & cozy / Marshmallow": ["warm", "cozy", "marshmallow", "amber"],
-            "Fresh body & hair mist": ["fresh", "clean", "body mist"],
-            "Sampler / Discovery": ["sampler", "discovery", "sample set"],
-        },
-        "format": {
-            "_threshold": 0.48,
-            "Full-size EDP": ["edp", "eau de parfum", "full size"],
-            "Travel spray": ["travel spray", "travel size"],
-            "Perfume mist (body/hair)": ["body mist", "hair mist", "perfume mist"],
-            "Sampler set with voucher": ["sampler", "discovery set", "sample set"],
-        },
-        "budget": {
-            "_threshold": 0.46,
-            "Affordable": ["affordable", "budget", "cheap"],
-            "Mid-range": ["mid range", "midrange", "medium price"],
-            "Luxury": ["luxury", "premium", "high end"],
-        },
-        "usage": {
-            "_threshold": 0.46,
-            "Daily": ["daily", "everyday", "day time"],
-            "Special occasions": ["special occasion", "party", "evening", "event"],
-        },
-        "use_case": {
-            "_threshold": 0.46,
-            "Gifting": ["gift", "gifting", "present"],
-        },
+        "audience": 0.48,
+        "scent_profile": 0.48,
+        "format": 0.48,
+        "budget": 0.46,
+        "usage": 0.46,
+        "use_case": 0.46,
     },
 }
+
+
+
 
 NO_KB_ANSWER = (
     "I checked our product knowledge base but couldn't find anything on that yet. "
@@ -274,6 +177,7 @@ class EnhancedPipeline:
         self.active_clarification: Optional[ClarificationFlowState] = None
         self.option_embedding_cache: Dict[str, np.ndarray] = {}
         self.preference_matchers = self._prepare_preference_matchers()
+        self.placement_index = self._build_placement_index()
 
     def _normalize_category_key(self, value: Optional[str]) -> Optional[str]:
         if not value:
@@ -414,46 +318,239 @@ class EnhancedPipeline:
         for template_list in templates.values():
             template_list.sort(key=lambda item: item.get("priority", 100))
 
+        self._inject_product_derived_options(templates)
         return templates
+
+    def _inject_product_derived_options(self, templates: Dict[str, List[Dict[str, Any]]]) -> None:
+        products = (self.store_json or {}).get("products", [])
+        if not products:
+            return
+
+        for product in products:
+            cat_key = self._category_for_memory(product.get("category"))
+            if cat_key not in templates:
+                continue
+
+            product_type = str(product.get("product_type") or "").strip()
+            title = str(product.get("title") or "").strip()
+
+            if product_type:
+                self._ensure_template_option(templates, cat_key, "product_focus", product_type)
+                lowered = product_type.lower()
+                if "shampoo" in lowered:
+                    self._ensure_template_option(templates, cat_key, "product_focus", "Shampoo")
+                if "conditioner" in lowered:
+                    self._ensure_template_option(templates, cat_key, "product_focus", "Conditioner")
+                if "serum" in lowered and cat_key != "skincare":
+                    self._ensure_template_option(templates, cat_key, "product_focus", "Serum")
+            if title:
+                lowered_title = title.lower()
+                if "shampoo" in lowered_title:
+                    self._ensure_template_option(templates, cat_key, "product_focus", "Shampoo")
+                if "conditioner" in lowered_title:
+                    self._ensure_template_option(templates, cat_key, "product_focus", "Conditioner")
+
+    def _ensure_template_option(
+        self,
+        templates: Dict[str, List[Dict[str, Any]]],
+        cat_key: str,
+        topic: str,
+        option_value: str,
+    ) -> None:
+        option_value = option_value.strip()
+        if not option_value:
+            return
+        template_list = templates.get(cat_key)
+        if not template_list:
+            return
+        for template in template_list:
+            if template.get("topic") != topic:
+                continue
+            options = template.setdefault("options", [])
+            if option_value not in options:
+                options.append(option_value)
+            return
 
     def _prepare_preference_matchers(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
         matchers: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
         for cat_key, templates in self.clarification_templates.items():
             cat_map = matchers.setdefault(cat_key, {})
+            topic_thresholds = TOPIC_THRESHOLD_OVERRIDES.get(cat_key, {})
             for template in templates:
                 topic = template.get("topic")
                 if not topic:
                     continue
-                options = template.get("options", [])
-                cfg = cat_map.setdefault(topic, {"phrases": {}, "threshold": 0.45})
-                for option in options:
-                    phrase_set = cfg["phrases"].setdefault(option, set())
-                    phrase_set.add(option)
-
-        for cat_key, topics in PREFERENCE_SYNONYM_MAP.items():
-            cat_map = matchers.setdefault(cat_key, {})
-            for topic, value_map in topics.items():
-                threshold = value_map.get("_threshold", 0.45)
+                options = [opt for opt in template.get("options", []) if opt]
+                threshold = topic_thresholds.get(topic, DEFAULT_OPTION_THRESHOLD)
                 cfg = cat_map.setdefault(topic, {"phrases": {}, "threshold": threshold})
                 cfg["threshold"] = max(cfg.get("threshold", threshold), threshold)
-                for value, phrases in value_map.items():
-                    if value.startswith("_"):
-                        continue
-                    phrase_set = cfg["phrases"].setdefault(value, set())
-                    phrase_set.add(value)
-                    for phrase in phrases:
-                        phrase_set.add(phrase)
+                for option in options:
+                    phrase_set = cfg["phrases"].setdefault(option, set())
+                    phrase_set.add(option.strip())
+                    for variant in self._expand_option_variants(option):
+                        phrase_set.add(variant)
+
+        self._augment_matchers_with_products(matchers)
 
         for cat_map in matchers.values():
-            for topic, cfg in cat_map.items():
+            for cfg in cat_map.values():
                 cfg["phrases"] = {
-                    value: sorted(set(phrases))
+                    value: sorted({phrase for phrase in phrases if phrase})
                     for value, phrases in cfg.get("phrases", {}).items()
                 }
-                cfg.setdefault("threshold", 0.45)
+                cfg.setdefault("threshold", DEFAULT_OPTION_THRESHOLD)
 
         return matchers
+
+    def _build_placement_index(self) -> Dict[str, Dict[str, Any]]:
+        index: Dict[str, Dict[str, Any]] = {}
+        placements = (self.store_json or {}).get("placements", [])
+        for placement in placements:
+            section_id = placement.get("section_id")
+            for cell in placement.get("grid", []):
+                sku = str(cell.get("sku") or "").strip()
+                if not sku:
+                    continue
+                index[sku] = {
+                    "section_id": section_id,
+                    "position": cell.get("position"),
+                    "position_label": cell.get("position_label") or cell.get("position"),
+                }
+        return index
+
+    def _expand_option_variants(self, option: str) -> Set[str]:
+        variants: Set[str] = set()
+        if not option:
+            return variants
+
+        lower = option.strip().lower()
+        if not lower:
+            return variants
+
+        variants.add(lower)
+        normalized = re.sub(r"[^a-z0-9]+", " ", lower).strip()
+        if normalized:
+            variants.add(normalized)
+
+        parts = re.split(r"[\/|,;]+", lower)
+        for part in parts:
+            part = part.strip()
+            if not part:
+                continue
+            variants.add(part)
+            normalized_part = re.sub(r"[^a-z0-9]+", " ", part).strip()
+            if normalized_part:
+                variants.add(normalized_part)
+
+        if "(" in lower and ")" in lower:
+            prefix, _, suffix = lower.partition("(")
+            suffix = suffix.rstrip(")")
+            prefix = prefix.strip()
+            for token in re.split(r"[\/|,;]+", suffix):
+                token = token.strip()
+                if not token:
+                    continue
+                variants.add(token)
+                normalized_token = re.sub(r"[^a-z0-9]+", " ", token).strip()
+                if normalized_token:
+                    variants.add(normalized_token)
+                if prefix:
+                    combined = f"{prefix} {token}".strip()
+                    variants.add(combined)
+                    combined_norm = re.sub(r"[^a-z0-9]+", " ", combined).strip()
+                    if combined_norm:
+                        variants.add(combined_norm)
+
+        for value in list(variants):
+            compact = value.replace(" ", "")
+            if compact:
+                variants.add(compact)
+            if value.endswith("s") and len(value) > 3:
+                variants.add(value[:-1])
+            elif len(value) > 2:
+                variants.add(f"{value}s")
+
+        return {variant for variant in variants if variant}
+
+    def _augment_matchers_with_products(self, matchers: Dict[str, Dict[str, Dict[str, Any]]]) -> None:
+        products = (self.store_json or {}).get("products", [])
+        if not products:
+            return
+
+        for product in products:
+            cat_key = self._category_for_memory(product.get("category"))
+            if cat_key == "general" or cat_key not in matchers:
+                continue
+
+            descriptors = self._extract_product_phrases(product)
+            if not descriptors:
+                continue
+
+            descriptor_text = " ".join(sorted(descriptors))
+            descriptor_emb = self._get_text_embedding(descriptor_text)
+            if descriptor_emb is None:
+                continue
+
+            cat_map = matchers.get(cat_key, {})
+            for topic, cfg in cat_map.items():
+                options = list(cfg.get("phrases", {}).keys())
+                if not options:
+                    continue
+
+                threshold = cfg.get("threshold", DEFAULT_OPTION_THRESHOLD)
+                best_option = None
+                best_score = threshold
+                for option in options:
+                    opt_emb = self._get_text_embedding(option)
+                    if opt_emb is None:
+                        continue
+                    score = cosine(descriptor_emb, opt_emb)
+                    if score > best_score:
+                        best_score = score
+                        best_option = option
+
+                if best_option:
+                    phrase_set = cfg["phrases"].setdefault(best_option, set())
+                    for phrase in descriptors:
+                        phrase_set.add(phrase)
+
+    def _extract_product_phrases(self, product: Dict[str, Any]) -> Set[str]:
+        phrases: Set[str] = set()
+
+        def add(text: Any) -> None:
+            if not text:
+                return
+            raw = str(text).lower()
+            for fragment in re.split(r"[\n,;/|]+", raw):
+                fragment = fragment.strip()
+                if not fragment:
+                    continue
+                normalized = re.sub(r"[^a-z0-9 ]+", " ", fragment).strip()
+                if not normalized:
+                    continue
+                words = normalized.split()
+                if 0 < len(words) <= 6:
+                    phrases.add(normalized)
+                for word in words:
+                    if len(word) >= 3:
+                        phrases.add(word)
+
+        add(product.get("title"))
+        add(product.get("product_type"))
+        add(product.get("category"))
+        add(product.get("brand"))
+        for tag in product.get("tags") or []:
+            add(tag)
+        for feature in product.get("features") or []:
+            add(feature)
+        for benefit in product.get("benefits") or []:
+            add(benefit)
+        meta_keywords = product.get("meta_keywords")
+        if meta_keywords:
+            add(meta_keywords)
+
+        return {phrase for phrase in phrases if phrase}
 
     def _category_for_memory(self, category: Optional[str]) -> str:
         normalized = self._normalize_category_key(category)
@@ -514,8 +611,6 @@ class EnhancedPipeline:
         if source_emb is None:
             return None
 
-        from .utils import cosine
-
         best_option: Optional[str] = None
         best_score = min_similarity
 
@@ -529,6 +624,35 @@ class EnhancedPipeline:
                 best_option = option
 
         return best_option
+
+    def _should_accept_value(
+        self,
+        topic: str,
+        value: str,
+        token_set: Set[str],
+        informative_tokens: Set[str],
+    ) -> bool:
+        lowered_value_tokens = {
+            token
+            for token in re.findall(r"[a-zA-Z]+", value.lower())
+            if len(token) > 2
+        }
+        if not lowered_value_tokens:
+            return False
+
+        if topic == "product_focus":
+            if not informative_tokens:
+                return False
+            if lowered_value_tokens & informative_tokens:
+                return True
+            return False
+
+        if lowered_value_tokens & informative_tokens:
+            return True
+        if lowered_value_tokens & token_set:
+            return True
+
+        return not topic.startswith("skin_")
 
     def _extract_text_segments(self, text: str) -> List[str]:
         cleaned = (text or "").strip().lower()
@@ -548,6 +672,65 @@ class EnhancedPipeline:
                 seen.append(seg)
         return seen
 
+    def _build_display_props(self, recommendations: List[Dict[str, Any]]) -> Dict[str, Any]:
+        props: Dict[str, Any] = {}
+        if not recommendations:
+            return props
+
+        highlighted: List[Dict[str, Any]] = []
+        section_id: Optional[str] = None
+        for rec in recommendations:
+            sku_raw = rec.get("sku") or rec.get("SKU") or rec.get("product_id")
+            if not sku_raw:
+                continue
+            sku = str(sku_raw)
+            placement = self.placement_index.get(sku)
+            if not placement:
+                continue
+            section_id = placement.get("section_id") or section_id
+            highlighted.append(
+                {
+                    "sku": sku,
+                    "position": placement.get("position"),
+                    "label": placement.get("position_label"),
+                }
+            )
+
+        if section_id:
+            props["section_id"] = section_id
+        if highlighted:
+            props["highlighted"] = highlighted
+
+        return props
+
+    def _augment_canvas_spec(
+        self,
+        canvas_spec: Optional[Dict[str, Any]],
+        recommendations: List[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        if not isinstance(canvas_spec, dict):
+            return canvas_spec
+
+        component = canvas_spec.get("component")
+        props = canvas_spec.setdefault("props", {})
+        if not isinstance(props, dict):
+            props = {}
+            canvas_spec["props"] = props
+
+        if component == "Display":
+            display_props = self._build_display_props(recommendations)
+            for key, value in display_props.items():
+                if key not in props or not props[key]:
+                    props[key] = value
+        elif component == "Options":
+            if "category" not in props:
+                if recommendations:
+                    props["category"] = recommendations[0].get("category") or ""
+            if "skus" not in props and recommendations:
+                props["skus"] = [rec.get("sku") for rec in recommendations if rec.get("sku")]
+
+        return canvas_spec
+
     def _auto_fill_preferences(self, cat_key: str, user_q: str) -> List[str]:
         """Infer obvious preferences from the raw user utterance to avoid redundant questions."""
 
@@ -564,7 +747,11 @@ class EnhancedPipeline:
         if not matchers:
             return []
 
-        def assign(topic: str, value: str) -> None:
+        raw_tokens = [token.lower() for token in re.findall(r"[a-zA-Z]+", user_q)]
+        token_set = {token for token in raw_tokens if len(token) > 2}
+        informative_tokens = {token for token in token_set if token not in NON_INFORMATIVE_TOKENS}
+
+        def assign(topic: str, value: str, *, source: str = "heuristic") -> None:
             if not value:
                 return
             if topic in existing or topic in added:
@@ -574,9 +761,35 @@ class EnhancedPipeline:
             cleaned = value.strip()
             if not cleaned:
                 return
+            if not self._should_accept_value(topic, cleaned, token_set, informative_tokens):
+                logger.debug(
+                    "clarification: rejected %s=%s via %s (insufficient lexical evidence)",
+                    topic,
+                    cleaned,
+                    source,
+                )
+                return
             self.memory.set_preference(cat_key, topic, cleaned)
             existing[topic] = cleaned
             added.append(topic)
+            logger.debug("clarification: inferred %s=%s via %s", topic, cleaned, source)
+
+        if informative_tokens:
+            for topic, cfg in matchers.items():
+                if topic in existing or topic in added:
+                    continue
+                for value, phrases in cfg.get("phrases", {}).items():
+                    if any((phrase in informative_tokens) for phrase in phrases if len(phrase) > 2):
+                        assign(topic, value, source="lexical")
+                        break
+                if len(existing) + len(added) >= MAX_CLARIFICATION_QUESTIONS:
+                    break
+
+        if len(existing) + len(added) >= MAX_CLARIFICATION_QUESTIONS:
+            return added
+
+        if not informative_tokens:
+            return added
 
         segments = self._extract_text_segments(user_q)
         segment_embeddings: List[Tuple[str, np.ndarray]] = []
@@ -588,12 +801,10 @@ class EnhancedPipeline:
         if not segment_embeddings:
             return []
 
-        from .utils import cosine
-
         for topic, cfg in matchers.items():
             if topic in existing or topic in added:
                 continue
-            threshold = cfg.get("threshold", 0.45)
+            threshold = cfg.get("threshold", DEFAULT_OPTION_THRESHOLD)
             best_value: Optional[str] = None
             best_score = threshold
 
@@ -608,9 +819,10 @@ class EnhancedPipeline:
                             best_score = score
                             best_value = value
             if best_value:
-                assign(topic, best_value)
+                margin = 0.12 if topic == "product_focus" else 0.08
+                if best_score >= threshold + margin:
+                    assign(topic, best_value, source="embedding")
 
-        # Fallback to question options if any topics remain
         if len(existing) + len(added) < MAX_CLARIFICATION_QUESTIONS:
             templates = self.clarification_templates.get(cat_key, [])
             for template in templates:
@@ -618,9 +830,11 @@ class EnhancedPipeline:
                 if not topic or topic in existing or topic in added:
                     continue
                 options = template.get("options") or []
-                guess = self._semantic_option_match(user_q, options)
+                if not options:
+                    continue
+                guess = self._semantic_option_match(user_q, options, min_similarity=0.60)
                 if guess:
-                    assign(topic, guess)
+                    assign(topic, guess, source="semantic-fallback")
                 if len(existing) + len(added) >= MAX_CLARIFICATION_QUESTIONS:
                     break
 
@@ -1882,7 +2096,7 @@ class EnhancedPipeline:
             len(system),
         )
 
-        max_tokens = 256
+        max_tokens = 1024
 
         effective_enable_tools = enable_tools and openai_client is not None
         response_model = MODEL_MAIN if effective_enable_tools else MODEL_SMALL
@@ -2036,19 +2250,21 @@ class EnhancedPipeline:
                 "category": cat,
                 "intent": intent,
             }
-            log_stage("canvas_spec",canvas_start,canvas_input=canvas_input)
             canvas_spec = generate_canvas_spec(
                 store_json=self.store_json,
-                user_journey={},
+        user_journey=self.memory.conversation_history,
                 history=self.memory.conversation_history,
                 visible_products=[],
                 rag_output=canvas_input,
                 user_query=user_q,
                 spoken_response=answer,
             )
+            print("Canvas SPEC>>>>>>>=================",canvas_spec)
             if isinstance(canvas_spec, dict):
                 canvas_spec.pop("speak", None)
-        log_stage("canvas_spec",canvas_start,canvas_spec=canvas_spec)
+            canvas_spec = self._augment_canvas_spec(canvas_spec, recommendations)
+        canvas_component = canvas_spec.get("component") if isinstance(canvas_spec, dict) else None
+        log_stage("canvas_spec", canvas_start, component=canvas_component)
         final_result = {
             "category": cat,
             "intent": intent,
