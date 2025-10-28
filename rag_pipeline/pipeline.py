@@ -907,6 +907,7 @@ class EnhancedPipeline:
             "original_query": flow.original_query,
             "questions": [self._clarification_question_payload(question) for question in flow.questions],
             "pending_question": self._clarification_question_payload(pending_question),
+            "pending_options": list(pending_question.options),
             "pending_topics": [question.topic for question in flow.questions if question.topic not in flow.answers],
             "category": flow.category,
             "intent": flow.intent,
@@ -929,11 +930,6 @@ class EnhancedPipeline:
         flow.current_index += 1
 
         message = question.text
-        if question.options:
-            option_str = "; ".join(question.options)
-            if message and message[-1] not in ".?!":
-                message = f"{message}."
-            message = f"{message} Options: {option_str}."
 
         if stream_callback:
             stream_callback(message)
@@ -962,6 +958,7 @@ class EnhancedPipeline:
             "tool_results": [],
             "answer_stream": [message],
             "canvas_spec": None,
+            "clarification_options": question.options or [],
             "clarification_state": self._clarification_state_payload(flow, question),
         }
 
