@@ -2,13 +2,18 @@ import json
 with open("product.json", "r") as f:
     ENTITY_LIST = [i["title"] for i in json.load(f)["products"]]
 
-import os
+import base64, mimetypes, os
+from pathlib import Path
+from typing import Iterable
 import time
 from openai import OpenAI
 
 # Point the OpenAI SDK to your local OpenAI-compatible server (e.g., vLLM) on :8000
 VLLM_BASE_URL = os.getenv("VLLM_BASE_URL", "http://127.0.0.1:8000/v1")
-VLLM_MODEL = os.getenv("VLLM_MODEL", "qwen2.5-14b-instruct")  # must match your served model name
+VLLM_MODEL = os.getenv("VLLM_MODEL", "qwen2.5-3b-instruct")  # must match your served model name
+
+VLLM_AUDIO_BASE_URL = os.getenv("VLLM_BASE_URL", "http://127.0.0.1:8002/v1")
+VLLM_AUDIO_MODEL = os.getenv("VLLM_MODEL", "qwen2-audio-7b-instruct")  # must match your served model name
 
 # fallback to local Ollama server
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
@@ -16,7 +21,7 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct")  # e.g., qwen2.5
 
 
 client = OpenAI(base_url=VLLM_BASE_URL, api_key='EMPTY')
-
+audio_client = OpenAI(base_url=VLLM_AUDIO_BASE_URL, api_key='EMPTY')
 
 def _build_prompt(transcript: str, entities: list[str] | None) -> str:
     entities = entities or []
@@ -113,6 +118,117 @@ def fix_transcript(transcript: str, entities: list[str] = ENTITY_LIST) -> str:
     text = (resp.choices[0].message.content or "").strip()
     if not text:
         raise RuntimeError("Empty response from local model")
+    return text
+
+
+
+def _data_uri_from_bytes(b: bytes, mime: str = "audio/wav") -> str:
+    return f"data:{mime};base64,{base64.b64encode(b).decode('utf-8')}"
+
+def _data_uri_from_file(path: str | Path) -> str:
+    path = Path(path)
+    mime, _ = mimetypes.guess_type(str(path))
+    if not mime:
+        mime = "audio/wav"
+    return _data_uri_from_bytes(path.read_bytes(), mime=mime)
+
+def _build_prompt_with_audio(transcript: str, entities: Iterable[str] | None) -> str:
+    entities = list(entities or [])
+    entity_bullets = "\n".join(f"- {e}" for e in entities) if entities else "(none)"
+    return f"""
+You are a careful transcription corrector.
+
+Use the provided audio as the source of truth to:
+- Fix mishearings (homophones, mispronunciations), spacing, casing, and obvious grammar.
+- Do NOT invent content or change meaning; if the audio clearly differs from the text, follow the audio.
+- Keep timestamps and speaker labels if present (e.g., "00:03:21", "Speaker 1:").
+- Convert spoken punctuation words (like "comma", "period") to punctuation only when clearly intended.
+- Keep acronyms uppercase (e.g., API, SQL).
+- Numbers: keep as spoken unless clearly a standard numeric expression (dates, currency, measurements, SKUs).
+- Keep style/tone; prefer minimal edits that improve clarity.
+- If the language isn't English, correct in that language.
+- If the audio is ambiguous for a segment, leave the original wording for that segment rather than guessing.
+
+Entity normalization:
+- If the text clearly refers to any of these entities, correct to EXACT spelling/case below.
+- If uncertain, leave as-is (do not aggressively over-correct).
+
+Entities:
+{entity_bullets}
+
+Transcript to correct:
+<<<
+{transcript.strip()}
+>>>
+
+Return ONLY the corrected transcript, nothing else.
+""".strip()
+
+def fix_transcript_audio(
+    transcript: str,
+    audio: bytes | str | Path,
+    *,
+    entities: list[str] | None = None,
+    model: str | None = None,
+    temperature: float = 0.1,
+    max_tokens: int = 1024,
+    force_english: bool = False,
+) -> str:
+    """
+    Corrects a given transcript USING the referenced audio as ground truth.
+    `audio` may be:
+      - bytes (raw audio)
+      - str Path to a local file
+      - str remote URL (http/https)
+      - pathlib.Path to a local file
+
+    Returns ONLY the corrected transcript (no extra text).
+    """
+    if not isinstance(transcript, str) or not transcript.strip():
+        raise ValueError("transcript must be a non-empty string")
+
+    # Build instructions
+    prompt = _build_prompt_with_audio(transcript, entities)
+
+    # Prepare the audio_url block:
+    if isinstance(audio, (bytes, bytearray)):
+        audio_url = _data_uri_from_bytes(audio)  # default mime wav
+    else:
+        # string or Path
+        if isinstance(audio, Path) or (isinstance(audio, str) and os.path.isfile(str(audio))):
+            audio_url = _data_uri_from_file(str(audio))
+        else:
+            # assume remote URL
+            audio_url = str(audio)
+
+    # Messages: strong system rule; optionally force English output if you want
+    sys_msg = "You are a careful transcription corrector. Follow the user's rules exactly."
+    if force_english:
+        sys_msg += " ALWAYS reply in English (en-US), even if the audio or text suggests another language."
+
+    messages = [
+        {"role": "system", "content": sys_msg},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "audio_url", "audio_url": {"url": audio_url}},
+                # optional final nudge after audio block:
+                {"type": "text", "text": "Return ONLY the corrected transcript."},
+            ],
+        },
+    ]
+
+    # Use your audio server (OpenAI-compatible vLLM)
+    resp = audio_client.chat.completions.create(
+        model=model or "qwen2-audio-7b-instruct",
+        messages=messages,
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
+    text = (resp.choices[0].message.content or "").strip()
+    if not text:
+        raise RuntimeError("Empty response from audio model")
     return text
 
 
