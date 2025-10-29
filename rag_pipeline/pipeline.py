@@ -943,18 +943,15 @@ class EnhancedPipeline:
         if stream_callback:
             stream_callback(message)
 
-        pending_questions_payload: List[Dict[str, Any]] = []
-        remaining_questions = flow.questions[flow.awaiting_index:]
-        for pending in remaining_questions:
-            pending_questions_payload.append(
-                {
-                    "title": pending.text,
-                    "options": [
-                        {"title": option}
-                        for option in (pending.options or [])
-                    ],
-                }
-            )
+        pending_questions_payload: List[Dict[str, Any]] = [
+            {
+                "title": question.text,
+                "options": [
+                    {"title": option}
+                    for option in (question.options or [])
+                ],
+            }
+        ]
 
         logger.info(
             "req_id=%s event=clarification_question index=%d/%d category=%s topic=%s",
@@ -964,12 +961,6 @@ class EnhancedPipeline:
             flow.category,
             question.topic,
         )
-        canvas_spec = {
-            "component" : "Options",
-            "props" : {
-                ""
-            }
-        }
         return {
             "category": flow.category,
             "intent": "clarification",
