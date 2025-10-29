@@ -723,11 +723,20 @@ class EnhancedPipeline:
                 if key not in props or not props[key]:
                     props[key] = value
         elif component == "Options":
-            if "category" not in props:
-                if recommendations:
-                    props["category"] = recommendations[0].get("category") or ""
-            if "skus" not in props and recommendations:
-                props["skus"] = [rec.get("sku") for rec in recommendations if rec.get("sku")]
+            q_payload = props.setdefault("questions", [])
+            if not isinstance(q_payload, list):
+                q_payload = []
+                props["questions"] = q_payload
+            for question in flow.questions:
+                q_payload.append(
+                    {
+                        "title": question.text,
+                        "options": [{"title": option} for option in question.options],
+                    }
+                )
+            props.setdefault("category", flow.category)
+            props.setdefault("intent", flow.intent)
+            props.setdefault("skus", [rec.get("sku") for rec in recommendations if rec.get("sku")])
 
         return canvas_spec
 
@@ -934,6 +943,19 @@ class EnhancedPipeline:
         if stream_callback:
             stream_callback(message)
 
+        pending_questions_payload: List[Dict[str, Any]] = []
+        remaining_questions = flow.questions[flow.awaiting_index:]
+        for pending in remaining_questions:
+            pending_questions_payload.append(
+                {
+                    "title": pending.text,
+                    "options": [
+                        {"title": option}
+                        for option in (pending.options or [])
+                    ],
+                }
+            )
+
         logger.info(
             "req_id=%s event=clarification_question index=%d/%d category=%s topic=%s",
             request_id,
@@ -942,7 +964,12 @@ class EnhancedPipeline:
             flow.category,
             question.topic,
         )
-
+        canvas_spec = {
+            "component" : "Options",
+            "props" : {
+                ""
+            }
+        }
         return {
             "category": flow.category,
             "intent": "clarification",
@@ -957,7 +984,12 @@ class EnhancedPipeline:
             "tools_used": [],
             "tool_results": [],
             "answer_stream": [message],
-            "canvas_spec": None,
+            "canvas_spec": {
+                "component": "Options",
+                "props": {
+                    "questions": pending_questions_payload,
+                },
+            },
             "clarification_options": question.options or [],
             "clarification_state": self._clarification_state_payload(flow, question),
         }
