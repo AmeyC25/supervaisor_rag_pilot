@@ -41,6 +41,26 @@ PRODUCT_FORM_TERMS: Dict[str, set[str]] = {
 # Initialize OpenAI client lazily (only when needed)
 _client = None
 
+def _normalize_category(value: Optional[str]) -> str:
+    """Map raw category strings to canonical labels used across the pipeline."""
+    if not value:
+        return "general"
+    lowered = value.strip().lower()
+    replacements = {
+        "hair": "haircare",
+        "hair care": "haircare",
+        "hair-care": "haircare",
+        "hair_care": "haircare",
+        "skin care": "skincare",
+        "skin-care": "skincare",
+        "skin_care": "skincare",
+        "fragrances": "fragrance",
+        "perfumes": "fragrance",
+        "cosmetics": "makeup",
+        "beauty": "makeup",
+    }
+    return replacements.get(lowered, lowered.replace(" ", "_"))
+
 def get_openai_client():
     """Get or initialize OpenAI client lazily."""
     global _client
@@ -107,6 +127,9 @@ class ProductRecommendationSystem:
                     logger.error(f"Unexpected JSON structure in {self.products_file_path}")
                     return []
                 
+                for product in products:
+                    raw_cat = product.get("category")
+                    product["category"] = _normalize_category(raw_cat)
                 return products
         except FileNotFoundError:
             logger.error(f"Products file not found: {self.products_file_path}")

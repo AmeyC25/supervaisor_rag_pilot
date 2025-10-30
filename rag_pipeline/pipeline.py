@@ -1733,8 +1733,14 @@ class EnhancedPipeline:
                 "leave-in",
             ]),
             ("makeup", [
+                "makeup",
+                "make up",
+                "cosmetics",
                 "lip balm",
+                "lip mask"
                 "lipstick",
+                "lip stain",
+                "lipstain",
                 "lip gloss",
                 "mascara",
                 "foundation",
@@ -1757,16 +1763,15 @@ class EnhancedPipeline:
             ]),
         ]
 
-        if classification_override is None:
-            lowered_query = user_q.lower()
-            for target_category, keywords in keyword_category_overrides:
-                if any(keyword in lowered_query for keyword in keywords):
-                    if cat != target_category:
-                        metrics.setdefault("keyword_override", True)
-                        metrics["original_category"] = cat
-                        cat = target_category
-                        confidence = max(confidence or 0.0, 0.92)
-                    break
+        lowered_query = user_q.lower()
+        for target_category, keywords in keyword_category_overrides:
+            if any(keyword in lowered_query for keyword in keywords):
+                if cat != target_category:
+                    metrics.setdefault("keyword_override", True)
+                    metrics["original_category"] = cat
+                    cat = target_category
+                    confidence = max(confidence or 0.0, 0.92)
+                break
 
         if resumed_category and (cat is None or cat == "general"):
             cat = resumed_category
@@ -1844,6 +1849,7 @@ class EnhancedPipeline:
         timings["embed_ms"] = log_stage("embedding", t0, category=cat, intent=intent, shape=q_emb.shape)
 
         continuation_score = metrics.get("continuation_score", 0.0)
+        classification_confidence = confidence if confidence is not None else 0.0
         reuse_decision = self._select_reusable_context(
             q_emb, user_q, true_recent_category, continuation_score, cat
         )
@@ -1852,20 +1858,39 @@ class EnhancedPipeline:
 
         if reuse_decision:
             reuse_category, _, reuse_similarity, reuse_age = reuse_decision
-            logger.debug(
-                "req_id=%s stage=context_reuse category=%s similarity=%.3f age=%.1fs",
-                request_id,
-                reuse_category,
-                reuse_similarity,
-                reuse_age,
-            )
-            cat = reuse_category
-            metrics["context_inherited"] = True
-            metrics["recent_category"] = reuse_category
-            metrics["reuse_similarity"] = reuse_similarity
-        else:
+            if (
+                reuse_category != cat
+                and cat
+                and cat != "general"
+                and classification_confidence >= 0.8
+            ):
+                logger.debug(
+                    "req_id=%s stage=context_reuse_skipped reason=strong_classification classified=%s reuse=%s conf=%.2f sim=%.3f age=%.1fs",
+                    request_id,
+                    cat,
+                    reuse_category,
+                    classification_confidence,
+                    reuse_similarity,
+                    reuse_age,
+                )
+                reuse_decision = None
+            else:
+                logger.debug(
+                    "req_id=%s stage=context_reuse category=%s similarity=%.3f age=%.1fs",
+                    request_id,
+                    reuse_category,
+                    reuse_similarity,
+                    reuse_age,
+                )
+                cat = reuse_category
+                metrics["context_inherited"] = True
+                metrics["recent_category"] = reuse_category
+                metrics["reuse_similarity"] = reuse_similarity
+        if not reuse_decision:
             metrics["reuse_similarity"] = 0.0
-            if self._is_followup_query(user_q, continuation_score):
+            if self._is_followup_query(user_q, continuation_score) and (
+                classification_confidence < 0.8 or not cat or cat == "general"
+            ):
                 preferred_categories: List[Optional[str]] = [
                     metrics.get("recent_category"),
                     recent_category,

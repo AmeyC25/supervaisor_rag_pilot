@@ -302,9 +302,28 @@ class SemanticContextManager:
         text_lower = text.lower()
         
         # Makeup products (often confused with skincare)
-        makeup_keywords = ['lipstick', 'blush', 'mascara', 'eyeliner', 'eyeshadow', 
-                          'foundation', 'concealer', 'powder', 'bronzer', 'highlighter',
-                          'lip gloss', 'lip liner', 'eye makeup', 'face makeup']
+        makeup_keywords = [
+            'makeup',
+            'make up',
+            'cosmetics',
+            'lipstick',
+            'blush',
+            'mascara',
+            'eyeliner',
+            'eyeshadow',
+            'foundation',
+            'concealer',
+            'powder',
+            'bronzer',
+            'highlighter',
+            'lip stain',
+            'lip mask',
+            'lipstain',
+            'lip gloss',
+            'lip liner',
+            'eye makeup',
+            'face makeup',
+        ]
         if any(keyword in text_lower for keyword in makeup_keywords):
             if 'makeup' in self.category_embeddings:
                 return 'makeup', 0.95
