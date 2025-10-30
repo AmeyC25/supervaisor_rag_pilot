@@ -9,3 +9,7 @@ websockets
 soundfile
 faster-whisper
 httpx
+scipy
+sentence_transformers
+pyaudio
+sounddevice

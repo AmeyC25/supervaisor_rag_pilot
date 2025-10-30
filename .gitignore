@@ -1,5 +1,6 @@
 .env
 venv/
+.venv/
 rag_pipeline/__pycache__
 cache/
 __pycache__/

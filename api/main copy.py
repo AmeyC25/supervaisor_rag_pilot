@@ -1602,7 +1602,7 @@ def load_store_json() -> StoreJSON:
     product_json_path = _os.path.join(root_dir, "..", "product.json")
     if not _os.path.exists(product_json_path):
         raise FileNotFoundError(f"product.json not found at {product_json_path}")
-    with open(product_json_path, "r") as f:
+    with open(product_json_path, "r", encoding="utf-8") as f:
         store_data: StoreJSON = json.load(f)
     logger.info("Loaded %d products from JSON.", len(store_data.get("products", [])))
     return store_data

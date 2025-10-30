@@ -32,7 +32,7 @@ import torch
 import torchaudio
 import torch.nn.functional as F
 from pathlib import Path
-from csm_streaming.generator import Segment
+# from csm_streaming.generator import Segment
 from .config import transcripts, speakers, audio_paths
 
 _TARGET_SR = 24_000
@@ -96,14 +96,9 @@ def _load_mono_24k_mimi_safe(path: str, max_seconds: float | None = None) -> tor
         return None
 
 
-CONTEXT_SEGMENTS: list[Segment] = []
-for t, s, p in zip(transcripts, speakers, audio_paths):
-    a = _load_mono_24k_mimi_safe(p, max_seconds=None)  # or e.g. max_seconds=6.0
-    if a is not None:
-        CONTEXT_SEGMENTS.append(Segment(text=t, speaker=s, audio=a))
+# CONTEXT_SEGMENTS: list[Segment] = []
+# for t, s, p in zip(transcripts, speakers, audio_paths):
+#     a = _load_mono_24k_mimi_safe(p, max_seconds=None)  # or e.g. max_seconds=6.0
+#     if a is not None:
+#         CONTEXT_SEGMENTS.append(Segment(text=t, speaker=s, audio=a))
 
-# Optional runtime check:
-# for i, seg in enumerate(CONTEXT_SEGMENTS):
-#     L = len(seg.audio)
-#     if L % _FRAME != 0:
-#         print(f"[WARN] context {i} length {L} is not multiple of 1920")

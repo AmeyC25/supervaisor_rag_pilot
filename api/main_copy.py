@@ -19,6 +19,9 @@ import asyncio
 token = os.getenv("HUGGINGFACE_HUB_TOKEN")
 if token:
     login(token=token, add_to_git_credential=True)
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # from huggingface_hub import hf_hub_download
 # print("Downloading CSM Model")
@@ -64,7 +67,7 @@ from tts_stt.chunker import SentenceChunker
 from tts_stt.stt import stt_function
 from tts_stt.transcript_fixing import fix_transcript, fix_transcript_audio
 # from tts_stt.tts import tts_stream
-from tts_stt.utils import CONTEXT_SEGMENTS
+# from tts_stt.utils import CONTEXT_SEGMENTS
 
 import io
 import traceback
@@ -580,7 +583,7 @@ def load_store_json() -> StoreJSON:
     if os.path.exists(product_json_path):
         logger.info(f"Loading StoreJSON from {product_json_path}")
         try:
-            with open(product_json_path, "r") as f:
+            with open(product_json_path, "r", encoding="utf-8") as f:
                 store_data = json.load(f)
             logger.info(f"Loaded {len(store_data.get('products', []))} products from JSON.")
         except Exception as e:
@@ -631,8 +634,8 @@ async def on_startup():
     # Session store will now create sessions with BOTH pipelines
     state.session_store = SessionStore(shared_pipeline_factory=pipeline_factory)
     
-    for seg in CONTEXT_SEGMENTS:
-        logger.info("context_segment_loaded", extra={"speaker": getattr(seg, "speaker", None), "len": len(seg.audio)})
+    # for seg in CONTEXT_SEGMENTS:
+    #     logger.info("context_segment_loaded", extra={"speaker": getattr(seg, "speaker", None), "len": len(seg.audio)})
 
 # ------------------------------------------------------------------
 # Health + session mgmt
@@ -714,12 +717,12 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
 # ------------------------------------------------------------------
 # Simple debug TTS endpoint
 # ------------------------------------------------------------------
-@app.get("/debug/tts")
-async def debug_tts(text: str = "Hello from TTS"):
-    async for b in tts_stream(text, segments=CONTEXT_SEGMENTS):
-        if _valid_wav(b):
-            return StreamingResponse(io.BytesIO(b), media_type="audio/wav")
-    return PlainTextResponse("No audio produced", status_code=500)
+# @app.get("/debug/tts")
+# async def debug_tts(text: str = "Hello from TTS"):
+#     async for b in tts_stream(text, segments=CONTEXT_SEGMENTS):
+#         if _valid_wav(b):
+#             return StreamingResponse(io.BytesIO(b), media_type="audio/wav")
+#     return PlainTextResponse("No audio produced", status_code=500)
 
 # ------------------------------------------------------------------
 # WS: /ws/chat (text streaming) - THIS WILL NO LONGER WORK
@@ -825,6 +828,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     logger.info("fix_transcript_text.turn_id=%s", turn_id)
                     transcript = fix_transcript(transcript)
             except Exception:
+                
                 logger.exception("fix_transcript_audio.failed; falling back to raw transcript")
 
             transcript_fixing_ms = int((time.perf_counter() - transcript_fixing_t) * 1000)
