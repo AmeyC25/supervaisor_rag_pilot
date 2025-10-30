@@ -13,3 +13,5 @@ scipy
 sentence_transformers
 pyaudio
 sounddevice
+RealtimeSTT 
+hf_transfer
