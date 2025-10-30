@@ -723,20 +723,11 @@ class EnhancedPipeline:
                 if key not in props or not props[key]:
                     props[key] = value
         elif component == "Options":
-            q_payload = props.setdefault("questions", [])
-            if not isinstance(q_payload, list):
-                q_payload = []
-                props["questions"] = q_payload
-            for question in flow.questions:
-                q_payload.append(
-                    {
-                        "title": question.text,
-                        "options": [{"title": option} for option in question.options],
-                    }
-                )
-            props.setdefault("category", flow.category)
-            props.setdefault("intent", flow.intent)
-            props.setdefault("skus", [rec.get("sku") for rec in recommendations if rec.get("sku")])
+            questions_payload = props.get("questions")
+            if questions_payload is None:
+                props["questions"] = []
+            elif not isinstance(questions_payload, list):
+                props["questions"] = []
 
         return canvas_spec
 
