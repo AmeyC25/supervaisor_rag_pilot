@@ -203,22 +203,22 @@ class SemanticContextManager:
             cache_path = os.path.join(cache_dir, f"semantic_{key_hash}.embeddings.pkl")
 
             loaded_from_cache = False
-            # if os.path.exists(cache_path):
-            #     try:
-            #         with open(cache_path, "rb") as f:
-            #             cached = pickle.load(f)
-            #         if cached.get("model") == self.embed_model:
-            #             self.category_embeddings = {
-            #                 k: np.array(v, dtype=np.float32) for k, v in cached.get("category_embeddings", {}).items()
-            #             }
-            #             cont = cached.get("continuation_embeddings")
-            #             self.continuation_embeddings = np.array(cont, dtype=np.float32) if cont is not None else None
-            #             ts = cached.get("topic_switch_embeddings")
-            #             self.topic_switch_embeddings = np.array(ts, dtype=np.float32) if ts is not None else None
-            #             loaded_from_cache = True
-            #             print(f"📦 Reused semantic embeddings cache: semantic_{key_hash[:8]}.embeddings.pkl")
-            #     except Exception as e:
-            #         print(f"⚠️ Failed to load semantic cache: {e}")
+            if os.path.exists(cache_path):
+                try:
+                    with open(cache_path, "rb") as f:
+                        cached = pickle.load(f)
+                    if cached.get("model") == self.embed_model:
+                        self.category_embeddings = {
+                            k: np.array(v, dtype=np.float32) for k, v in cached.get("category_embeddings", {}).items()
+                        }
+                        cont = cached.get("continuation_embeddings")
+                        self.continuation_embeddings = np.array(cont, dtype=np.float32) if cont is not None else None
+                        ts = cached.get("topic_switch_embeddings")
+                        self.topic_switch_embeddings = np.array(ts, dtype=np.float32) if ts is not None else None
+                        loaded_from_cache = True
+                        print(f"📦 Reused semantic embeddings cache: semantic_{key_hash[:8]}.embeddings.pkl")
+                except Exception as e:
+                    print(f"⚠️ Failed to load semantic cache: {e}")
 
             if not loaded_from_cache:
                 t0 = time.perf_counter()

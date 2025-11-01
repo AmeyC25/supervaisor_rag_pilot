@@ -51,6 +51,7 @@ def embed_texts(texts: Iterable[str], *, normalize: bool = True) -> Optional[np.
             batch_size=DEFAULT_BATCH,
             convert_to_numpy=True,
             normalize_embeddings=normalize,
+            show_progress_bar=False,
         )
         return vectors.astype(np.float32)
     except Exception as exc:  # pragma: no cover - defensive logging
