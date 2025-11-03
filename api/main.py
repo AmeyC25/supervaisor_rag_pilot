@@ -1,8 +1,9 @@
 from __future__ import annotations
 import os
+import io
+import re
 
 import time
-import re
 import uuid
 import json
 import base64
@@ -10,27 +11,22 @@ import functools # NEW: For running sync code in executor
 
 import threading
 import contextlib
-from contextlib import aclosing
 from typing import Optional, List, Dict, Any, TypedDict # NEW: Added TypedDict
 import numpy as np
 from huggingface_hub import login
 import logging
-import os, sys, types, importlib.machinery
 import asyncio
 
 
 from scipy.signal import resample  # For resampling
 # pip install soundfile
-from RealtimeSTT import AudioToTextRecorder  # pip install RealtimeSTT
+from RealtimeSTT import AudioToTextRecorder  
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse, PlainTextResponse
 from starlette.websockets import WebSocketState
 
-token = os.getenv("HUGGINGFACE_HUB_TOKEN")
-if token:
-    login(token=token, add_to_git_credential=True)
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -43,428 +39,51 @@ from rag_pipeline.pipeline import EnhancedPipeline
 from rag_pipeline.cache import SemanticCache
 from rag_pipeline.memory import Memory
 
-from .schemas import ChatRequest, SessionResponse, HealthResponse
+from .schemas import ChatRequest, SessionResponse, HealthResponse, AppState, StoreJSON
 from .session_manager import SessionStore
 
-from RealtimeSTT import AudioToTextRecorder  # pip install RealtimeSTT
 from tts_stt.chunker import SentenceChunker
 from tts_stt.stt import stt_function
 from tts_stt.transcript_fixing import fix_transcript, fix_transcript_audio
+from tts_stt.kokoro_tts import kokoro_tts_wav_bytes, chunk_bytes
 
-import io
+from .helpers import kokoro_readiness_check, pcm16le_to_wav_bytes
+
 import traceback
-import torch
-import soundfile as sf
 
-from tts_stt.config import DEVICE, SPEAKER, MAX_AUDIO_LENGTH_MS, TEMPERATURE, TOPK
 
 ##
 import wave
-_TorchTensor = torch.Tensor
 
-
-try:
-    from kokoro import KPipeline as _KokoroPipeline
-except Exception as e:
-    _KokoroPipeline = None
-    logging.getLogger(__name__).exception("kokoro import failed; TTS fallback disabled")
 
 ##
 logger = logging.getLogger("voice-server")
+state = AppState()
+
+@contextlib.asynccontextmanager
+async def lifespan(app: FastAPI):
+    # NEW: Load RAG index
+    state.shared_index = build_shared_index()
+    
+    # Load store JSON for CanvasAgent
+    state.store_json = load_store_json()
+    
+    # Session store will now create sessions with BOTH pipelines
+    state.session_store = SessionStore(shared_pipeline_factory=pipeline_factory)
+    
+    asyncio.get_running_loop().call_later(0.1, kokoro_readiness_check)
+
+    yield
+
+    # Cleanup
+    state.shared_index = None
+    state.store_json = None
+    state.session_store = None
 
-# Device fallback at load time
-_device = DEVICE if (DEVICE == "cpu" or torch.cuda.is_available()) else "cpu"
-if _device != DEVICE:
-    logger.warning("TTS: requested device '%s' not available; using '%s'", DEVICE, _device)
-
-
-# tts_generator: Generator = load_csm_1b("cuda")
-
-
-StoreJSON = Dict[str, Any]
-
-# Tunables for streaming behavior
-_PACKET_MS = 600         # target duration per emitted WAV yield (~0.6s)
-_MIN_PACKET_MS = 300     # never emit smaller than this unless flushing tail
-_MAX_PACKET_MS = 1200    # allow bigger packets to reduce yield churn under bursty model chunks
-_FADE_MS = 0             # 0 = off; set small (e.g. 3–5) only if you ever hear clicks
-_USE_EMA_LEVELING = True # stabilize loudness a bit between yields
-_EMA_ALPHA = 0.15        # 0..1; lower = smoother/slower changes
-_TARGET_RMS = 0.05       # ~ -26 dBFS target energy (tweak to taste)
-_EPS = 1e-8
-
-def _apply_optional_fades(x: np.ndarray, sr: int, fade_ms: int) -> None:
-    """In-place very short fade-in/out to reduce clicks (disabled by default)."""
-    if fade_ms <= 0:
-        return
-    n = int(sr * fade_ms / 1000)
-    if n < 2 or x.size < 2*n:
-        return
-    # linear ramps
-    ramp_in  = np.linspace(0.0, 1.0, n, endpoint=True, dtype=np.float32)
-    ramp_out = ramp_in[::-1]
-    x[:n]  *= ramp_in
-    x[-n:] *= ramp_out
-
-
-def _estimate_max_ms(text: str,
-                     wpm: int = 170,
-                     headroom: float = 1.65,
-                     min_ms: int = 1500,
-                     max_ms: int = 120_000) -> int:
-    n_words = len(re.findall(r"\b[\w']+\b", text))
-    if n_words == 0:
-        return min_ms
-    est = int((n_words / max(wpm, 1)) * 60_000 * headroom)
-    return max(min_ms, min(est, max_ms))
-
-
-def _ema_level(current: float, prev: float | None) -> float:
-    if prev is None:
-        return current
-    return _EMA_ALPHA * current + (1.0 - _EMA_ALPHA) * prev
-
-# async def tts_stream(text: str, segments: list[Segment] | None = None):
-#     """
-#     Async generator of WAV bytes.
-#     - Groups multiple model frames into ~600ms packets → far fewer mini-WAVs.
-#     - Keeps context stable. Uses dynamic-but-bounded max length.
-#     - Skips invalid/tiny/NaN chunks.
-#     - Optional EMA RMS leveling for consistent perceived loudness.
-#     """
-#     if not text:
-#         return
-#     try:
-#         if _device == "cuda" and torch.cuda.is_available():
-#             torch.cuda.empty_cache()
-#             torch.cuda.synchronize()
-
-#         # 1) Conditioning & duration
-#         context = segments if segments is not None else CONTEXT_SEGMENTS
-#         max_ms = _estimate_max_ms(text)
-#         # sensible bounds
-#         if max_ms < 1500:   max_ms = 1500
-#         if max_ms > 120_000: max_ms = 120_000
-
-#         sr = tts_generator.sample_rate
-#         target_packet = int(sr * _PACKET_MS / 1000)
-#         min_packet    = int(sr * _MIN_PACKET_MS / 1000)
-#         max_packet    = int(sr * _MAX_PACKET_MS / 1000)
-
-#         logger.info("TTS: start text_len=%d words=%d max_ms=%d packet_ms~%d",
-#                     len(text), len(text.split()), max_ms, _PACKET_MS)
-
-#         # 2) Accumulate model chunks, emit as larger WAV packets
-#         buf = []             # list[np.ndarray float32]
-#         buf_samples = 0
-#         yielded = 0
-#         ema_rms: float | None = None
-
-#         def _emit_packet(arr: np.ndarray):
-#             nonlocal yielded, ema_rms
-#             if arr.size == 0:
-#                 return None
-#             # Optional EMA leveling (light touch)
-#             if _USE_EMA_LEVELING:
-#                 rms = float(np.sqrt(np.mean(np.square(arr), dtype=np.float32)) + _EPS)
-#                 ema_rms = _ema_level(rms, ema_rms)
-#                 # bring EMA RMS toward target gently
-#                 if ema_rms > _EPS:
-#                     gain = _TARGET_RMS / ema_rms
-#                     # clamp gain to avoid pumping
-#                     gain = float(np.clip(gain, 0.5, 2.0))
-#                     arr = np.clip(arr * gain, -1.0, 1.0)
-
-#             # Optional micro fades (disabled by default)
-#             if _FADE_MS > 0:
-#                 _apply_optional_fades(arr, sr, _FADE_MS)
-
-#             # Encode one WAV
-#             mem = io.BytesIO()
-#             sf.write(mem, arr.astype(np.float32), sr, format="WAV")
-#             data = mem.getvalue()
-#             mem.close()
-
-#             if len(data) > MIN_WAV_BYTES:
-#                 yielded += 1
-#                 logger.debug("TTS: yield packet bytes=%d samples=%d", len(data), arr.size)
-#                 return data
-#             else:
-#                 logger.warning("TTS: too-small WAV packet (%d bytes)", len(data))
-#                 return None
-
-#         # 3) Stream from model
-#         for chunk in tts_generator.generate_stream(
-#             text=text,
-#             speaker=SPEAKER,
-#             context=context,
-#             max_audio_length_ms=max_ms,
-#             temperature=TEMPERATURE,
-#             topk=TOPK,
-#         ):
-#             if not isinstance(chunk, torch.Tensor):
-#                 continue
-#             if chunk.numel() < 100 or torch.isnan(chunk).any():
-#                 continue
-
-#             x = chunk.detach().cpu().float().numpy()  # [-1,1] float32 mono
-#             buf.append(x)
-#             buf_samples += x.shape[0]
-
-#             # Emit when we’ve got enough for a smooth packet
-#             if buf_samples >= target_packet or buf_samples >= max_packet:
-#                 # concatenate and (optionally) split remainder if excessively long
-#                 packet = np.concatenate(buf, dtype=np.float32) if len(buf) > 1 else buf[0]
-#                 buf.clear()
-#                 buf_samples = 0
-
-#                 # If the packet got too big, sub-slice into ~target_packet sized parts
-#                 start = 0
-#                 plen = packet.shape[0]
-#                 while plen - start > 0:
-#                     take = min(target_packet, plen - start)
-#                     # avoid ultra tiny emits (unless it's last piece)
-#                     if take < min_packet and (plen - start) > min_packet:
-#                         take = min_packet
-#                     sub = packet[start:start+take].copy()
-#                     start += take
-#                     wav_bytes = _emit_packet(sub)
-#                     if wav_bytes is not None:
-#                         yield wav_bytes
-
-#         # 4) Flush tail
-#         if buf_samples > 0:
-#             packet = np.concatenate(buf, dtype=np.float32) if len(buf) > 1 else buf[0]
-#             buf.clear()
-#             sub = packet.copy()
-#             wav_bytes = _emit_packet(sub)
-#             if wav_bytes is not None:
-#                 yield wav_bytes
-
-#         if yielded == 0:
-#             logger.error("TTS: no audio produced for text=%r", text[:120])
-
-#     except Exception:
-#         logger.error("TTS: exception\n%s", traceback.format_exc())
-#         return
-
-
-
-
-# async def tts_stream(text: str, segments: list[Segment] | None = None):
-#     """
-#     Async generator of WAV bytes (ONE SHOT).
-#     - Keeps your EMA RMS leveling and optional fades.
-#     - Writes directly into a single in-memory WAV and yields once at the end.
-#     - Same signature as tts_stream (different name to avoid breaking callers).
-#     """
-#     if not text:
-#         return
-#     try:
-#         print('NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN')
-#         print(text)
-#         print('NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN')
-#         if _device == "cuda" and torch.cuda.is_available():
-#             torch.cuda.empty_cache()
-#             torch.cuda.synchronize()
-
-#         # 1) Conditioning & duration (same bounds)
-#         context = segments if segments is not None else CONTEXT_SEGMENTS
-#         max_ms = _estimate_max_ms(text)
-#         if max_ms < 1500:    max_ms = 1500
-#         if max_ms > 120_000: max_ms = 120_000
-
-#         sr = tts_generator.sample_rate
-#         logger.info(
-#             "TTS(full): start text_len=%d words=%d max_ms=%d",
-#             len(text), len(text.split()), max_ms
-#         )
-
-#         # 2) Prepare in-memory WAV writer (constant memory)
-#         buf = io.BytesIO()
-#         wrote_any = False
-#         ema_rms: float | None = None
-
-#         with sf.SoundFile(buf, mode="w", samplerate=sr, channels=1, format="WAV", subtype="PCM_16") as wf:
-#             # 3) Consume model stream completely
-#             for chunk in tts_generator.generate_stream(
-#                 text=text,
-#                 speaker=SPEAKER,
-#                 context=context,
-#                 max_audio_length_ms=max_ms,
-#                 temperature=TEMPERATURE,
-#                 topk=TOPK,
-#             ):
-#                 if not isinstance(chunk, torch.Tensor):
-#                     continue
-#                 if chunk.numel() < 10 or torch.isnan(chunk).any():
-#                     continue
-
-#                 # float32 mono in [-1, 1]
-#                 x = chunk.detach().cpu().float().numpy()
-
-#                 # --- keep your EMA leveling exactly the same semantics ---
-#                 if _USE_EMA_LEVELING:
-#                     rms = float(np.sqrt(np.mean(np.square(x), dtype=np.float32)) + _EPS)
-#                     ema_rms = _ema_level(rms, ema_rms)
-#                     if ema_rms > _EPS:
-#                         gain = _TARGET_RMS / ema_rms
-#                         gain = float(np.clip(gain, 0.5, 2.0))  # clamp
-#                         x = np.clip(x * gain, -1.0, 1.0)
-
-#                 if _FADE_MS > 0:
-#                     _apply_optional_fades(x, sr, _FADE_MS)
-
-#                 # write straight into the one WAV file
-#                 wf.write(x)
-#                 wrote_any = True
-
-#         if not wrote_any:
-#             logger.error("TTS(full): no audio produced for text=%r", text[:120])
-#             return
-
-#         data = buf.getvalue()
-#         buf.close()
-
-#         if len(data) > MIN_WAV_BYTES:
-#             logger.debug("TTS(full): yield one packet bytes=%d", len(data))
-#             yield data
-#         else:
-#             logger.warning("TTS(full): final WAV too small (%d bytes)", len(data))
-
-#     except Exception:
-#         logger.error("TTS(full): exception\n%s", traceback.format_exc())
-#         return
-
-
-
-import io, wave
-import numpy as np
-
-
-MIN_WAV_BYTES = 6 # keep your constant
-##########
-# async def tts_stream(text: str, segments: list[Segment] | None = None):
-#     if not text:
-#         return
-#     try:
-#         if _device == "cuda" and torch.cuda.is_available():
-#             torch.cuda.empty_cache()
-#             torch.cuda.synchronize()
-
-#         context = segments if segments is not None else CONTEXT_SEGMENTS
-#         max_ms = _estimate_max_ms(text)
-#         max_ms = max(1500, min(max_ms, 120_000))
-
-#         sr = tts_generator.sample_rate
-#         frames = []  # list[np.ndarray float32]
-
-#         for chunk in tts_generator.generate_stream(
-#             text=text,
-#             speaker=SPEAKER,
-#             context=context,
-#             max_audio_length_ms=max_ms,
-#             temperature=TEMPERATURE,
-#             topk=TOPK,
-#         ):
-#             if not isinstance(chunk, torch.Tensor):
-#                 continue
-#             # accept even tiny final chunks; just ignore NaNs safely
-#             x = torch.nan_to_num(chunk).detach().cpu().float().numpy()
-#             if x.size == 0:
-#                 continue
-#             frames.append(x)
-
-#         if not frames:
-#             logger.error("TTS(A): no audio produced")
-#             return
-
-#         audio = np.concatenate(frames, dtype=np.float32)
-#         # Convert to int16 without normalization (scale [-1,1] to int16 range)
-#         audio_i16 = np.clip(audio, -1.0, 1.0)
-#         audio_i16 = (audio_i16 * 32767.0).astype(np.int16)
-
-#         buf = io.BytesIO()
-#         with wave.open(buf, "wb") as w:
-#             w.setnchannels(1)
-#             w.setsampwidth(2)       # 16-bit
-#             w.setframerate(sr)
-#             w.writeframes(audio_i16.tobytes())
-#         data = buf.getvalue()
-#         buf.close()
-
-#         if len(data) > MIN_WAV_BYTES:
-#             yield data
-#         else:
-#             logger.warning("TTS(A): WAV too small (%d bytes)", len(data))
-
-#     except Exception:
-#         logger.error("TTS(A): exception\n%s", traceback.format_exc())
-#         return
-##########
-
-
-
-# async def tts_stream(text: str, segments: list[Segment] | None = None):
-#     """
-#     Async generator of WAV bytes.
-#     - max_audio_length_ms is dynamic based on word count.
-#     - Skips invalid/tiny/NaN chunks.
-#     """
-#     if not text:
-#         return
-#     try:
-#         if _device == "cuda" and torch.cuda.is_available():
-#             torch.cuda.empty_cache()
-#             torch.cuda.synchronize()
-
-#         max_ms = _estimate_max_ms(text)
-#         yielded = 0
-#         logger.info("TTS: start text_len=%d words=%d max_ms=%d",
-#                     len(text), len(text.split()), max_ms)
-
-#         for chunk in tts_generator.generate_stream(
-#             text=text,
-#             speaker=SPEAKER,
-#             context=segments or [],
-#             max_audio_length_ms=max_ms,
-#             temperature=TEMPERATURE,
-#             topk=TOPK,
-#         ):
-#             if not isinstance(chunk, torch.Tensor):
-#                 continue
-#             if chunk.numel() < 100 or torch.isnan(chunk).any():
-#                 continue
-            
-
-#             buf = io.BytesIO()
-#             try:
-#                 sf.write(
-#                     buf,
-#                     chunk.detach().cpu().float().numpy(),
-#                     tts_generator.sample_rate,
-#                     format="WAV",
-#                 )
-#                 data = buf.getvalue()
-#                 if len(data) > MIN_WAV_BYTES:
-#                     yielded += 1
-#                     logger.debug("TTS: yield chunk bytes=%d", len(data))
-#                     yield data
-#                 else:
-#                     logger.warning("TTS: too-small WAV chunk (%d bytes)", len(data))
-#             finally:
-#                 buf.close()
-
-#         if yielded == 0:
-#             logger.error("TTS: no audio produced for text=%r", text[:120])
-
-#     except Exception:
-#         logger.error("TTS: exception\n%s", traceback.format_exc())
-#         return
 # ------------------------------------------------------------------
 # App + logging
 # ------------------------------------------------------------------
-app = FastAPI(title="Canvas Agent API", version="1.0.0")
+app = FastAPI(title="Store Agent", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"]
@@ -479,21 +98,6 @@ MIN_WAV_BYTES = 44  # WAV header size
 def _valid_wav(b: bytes) -> bool:
     return bool(b) and len(b) > MIN_WAV_BYTES
 
-
-class AppState:
-    # NEW: We store the shared RAG index globally
-    shared_index: Optional[EnhancedVectorIndex] = None
-    
-    # We store the store's JSON data globally
-    store_json: Optional[StoreJSON] = None
-    session_store: Optional[SessionStore] = None
-
-state = AppState()
-
-# ------------------------------------------------------------------
-# System prompt (No longer used by CanvasAgent, but kept for reference)
-# ------------------------------------------------------------------
-SYSTEM_PROMPT = """You are Store Assistant AI. ...""" # (Original prompt)
 
 # ------------------------------------------------------------------
 # Helpers
@@ -539,7 +143,6 @@ def decode_and_resample(audio_data: bytes, original_sample_rate: int, target_sam
 # ------------------------------------------------------------------
 # RAG pipeline bootstrap (NOW USED)
 # ------------------------------------------------------------------
-
 def build_shared_index() -> EnhancedVectorIndex:
     """Loads and builds the RAG vector index."""
     logger.info("Starting to build shared RAG index...")
@@ -599,36 +202,26 @@ def pipeline_factory() -> SessionPipelines:
     assert state.store_json is not None, "Store JSON not initialized"
     assert state.shared_index is not None, "Shared RAG index not initialized"
     
-    # 1. Create RAG pipeline components
     rag_cache = SemanticCache()
     rag_memory = Memory()
     rag_pipeline = EnhancedPipeline(state.shared_index, rag_cache, rag_memory)
-    
-    # 2. Create CanvasAgent
-    # def on_cache_update(cache: Dict[str, Any]):
-    #     # This callback can be used for logging or persistence
-    #     logger.debug(f"CanvasAgent cache updated: {cache}")
-    #     pass
-        
-    # canvas_agent = CanvasAgent(store_json=state.store_json, on_cache_update=on_cache_update)
-    
-    # 3. Return both in a dictionary
+
     return {"rag_pipeline": rag_pipeline}
 
 
-@app.on_event("startup")
-async def on_startup():
-    # NEW: Load RAG index
-    state.shared_index = build_shared_index()
+# @app.on_event("startup")
+# async def on_startup():
+#     # NEW: Load RAG index
+#     state.shared_index = build_shared_index()
     
-    # Load store JSON for CanvasAgent
-    state.store_json = load_store_json()
+#     # Load store JSON for CanvasAgent
+#     state.store_json = load_store_json()
     
-    # Session store will now create sessions with BOTH pipelines
-    state.session_store = SessionStore(shared_pipeline_factory=pipeline_factory)
-    
-    # for seg in CONTEXT_SEGMENTS:
-    #     logger.info("context_segment_loaded", extra={"speaker": getattr(seg, "speaker", None), "len": len(seg.audio)})
+#     # Session store will now create sessions with BOTH pipelines
+#     state.session_store = SessionStore(shared_pipeline_factory=pipeline_factory)
+
+
+
 
 # ------------------------------------------------------------------
 # Health + session mgmt
@@ -708,145 +301,8 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-# --- NEW imports needed for WAV wrapping ---
-import io, wave
-
-# (keep all your existing imports as-is above/below)
-
-
-# --- NEW helper: wrap PCM16LE into WAV bytes ---
-def pcm16le_to_wav_bytes(pcm: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
-    """Wrap raw PCM16LE into a minimal WAV container (mono)."""
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(channels)
-        wf.setsampwidth(2)          # 16-bit samples
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm)
-    return buf.getvalue()
-
-###KOKORO TTS
-
-_KOKORO = {"pipe": None, "lock": threading.Lock(), "lang_code": "a", "voice": "af_kore"}
-
-def get_kokoro_pipeline(lang_code: str = "a"):
-    log = logging.getLogger("kokoro")
-    if _KokoroPipeline is None:
-        log.error("Kokoro not available (import failed).")
-        return None
-    if _KOKORO["pipe"] is None:
-        with _KOKORO["lock"]:
-            if _KOKORO["pipe"] is None:
-                try:
-                    _KOKORO["pipe"] = _KokoroPipeline(lang_code=lang_code)
-                    _KOKORO["lang_code"] = lang_code
-                    log.info("Kokoro pipeline initialised lang_code=%s", lang_code)
-                except Exception:
-                    log.exception("Kokoro pipeline init failed")
-                    return None
-    return _KOKORO["pipe"]
-
-def _to_f32_np(audio):
-    """
-    Accept torch.Tensor or np.ndarray and return float32 numpy 1-D array.
-    """
-    if isinstance(audio, _TorchTensor):
-        # ensure 1-D CPU float32
-        a = audio.detach().cpu()
-        if a.dtype != torch.float32:
-            a = a.float()
-        a_np = a.numpy()
-    elif isinstance(audio, np.ndarray):
-        a_np = audio
-        if a_np.dtype != np.float32:
-            a_np = a_np.astype(np.float32)
-    else:
-        return None
-
-    # flatten (kokoro should be mono, but guard anyway)
-    if a_np.ndim > 1:
-        a_np = a_np.reshape(-1)
-    return a_np
-
-def float32_to_pcm16le_bytes(audio_f32: np.ndarray) -> bytes:
-    a = np.clip(audio_f32, -1.0, 1.0).astype(np.float32, copy=False)
-    pcm = (a * 32767.0).astype("<i2", copy=False)  # int16 little-endian
-    return pcm.tobytes()
-
-def wav_wrap(pcm16: bytes, sample_rate: int = 24000, channels: int = 1) -> bytes:
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(channels)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm16)
-    return buf.getvalue()
-
-def chunk_bytes(b: bytes, sz: int = 48_000) -> list[bytes]:
-    return [b[i:i+sz] for i in range(0, len(b), sz)]
-
-def kokoro_tts_wav_bytes(text: str, voice: str | None = None, lang_code: str | None = None) -> bytes:
-    """
-    Generate 24kHz WAV bytes with Kokoro.
-    Handles torch.Tensor or np.ndarray segments.
-    Returns b"" if unavailable/failed.
-    """
-    log = logging.getLogger("kokoro")
-    if not text or not text.strip():
-        log.warning("kokoro_tts called with empty text")
-        return b""
-
-    voice = voice or _KOKORO.get("voice", "af_kore")
-    lang_code = (lang_code or _KOKORO.get("lang_code") or "a")[:1]
-
-    pipe = get_kokoro_pipeline(lang_code=lang_code)
-    if pipe is None:
-        log.error("kokoro_tts aborted: pipeline unavailable")
-        return b""
-
-    try:
-        segs = []
-        count = 0
-        for i, (gs, ps, audio) in enumerate(pipe(text, voice=voice, speed=1, split_pattern=r"\n+")):
-            count += 1
-            a_np = _to_f32_np(audio)
-            if a_np is None:
-                log.error("kokoro: segment %d has unsupported type: %s", i, type(audio))
-                continue
-            segs.append(a_np)
-            log.debug("kokoro: seg=%d len=%d dtype=float32", i, len(a_np))
-
-        if count == 0 or not segs:
-            log.error("kokoro: no segments produced (voice=%s, lang=%s)", voice, lang_code)
-            return b""
-
-        audio_f32 = np.concatenate(segs, axis=0)
-        pcm = float32_to_pcm16le_bytes(audio_f32)
-        wav = wav_wrap(pcm, sample_rate=24000, channels=1)
-        log.info("kokoro: generated audio len=%.2fs bytes=%d", len(audio_f32)/24000.0, len(wav))
-        return wav
-
-    except Exception:
-        log.error("kokoro generation failed:\n%s", traceback.format_exc())
-        return b""
-
-def kokoro_readiness_check():
-    log = logging.getLogger("kokoro")
-    try:
-        wav = kokoro_tts_wav_bytes("Kokoro ready.", voice="af_kore", lang_code="a")
-        if not wav:
-            log.error("Kokoro readiness: FAILED (no audio). Check logs above.")
-        else:
-            log.info("Kokoro readiness: OK (bytes=%d)", len(wav))
-    except Exception:
-        log.exception("Kokoro readiness: exception")
-
-# e.g. call this after your app boots (non-blocking)
-asyncio.get_running_loop().call_later(0.1, kokoro_readiness_check)
-
 
 # ===================== UPDATED WEBSOCKET ENDPOINT =====================
-
 @app.websocket("/ws/voice")
 async def websocket_endpoint(websocket: WebSocket):
     """
