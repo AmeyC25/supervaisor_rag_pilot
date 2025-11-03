@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import threading
 from typing import Iterable, Optional
-
+import torch
 import numpy as np
 
 try:
@@ -18,8 +18,9 @@ _EMBEDDER: Optional["SentenceTransformer"] = None
 _LOCK = threading.Lock()
 
 DEFAULT_MODEL_ID = os.getenv("LOCAL_EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-DEFAULT_DEVICE = os.getenv("LOCAL_EMBED_DEVICE", "cpu")
-DEFAULT_BATCH = int(os.getenv("LOCAL_EMBED_BATCH", "16"))
+DEFAULT_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEFAULT_BATCH = int(os.getenv("LOCAL_EMBED_BATCH", "32"))
+
 
 
 def get_embedder() -> Optional["SentenceTransformer"]:
@@ -51,7 +52,7 @@ def embed_texts(texts: Iterable[str], *, normalize: bool = True) -> Optional[np.
             batch_size=DEFAULT_BATCH,
             convert_to_numpy=True,
             normalize_embeddings=normalize,
-            show_progress_bar=False,
+            show_progress_bar=True,
         )
         return vectors.astype(np.float32)
     except Exception as exc:  # pragma: no cover - defensive logging
