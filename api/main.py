@@ -12,26 +12,13 @@ import threading
 import contextlib
 from contextlib import aclosing
 from typing import Optional, List, Dict, Any, TypedDict # NEW: Added TypedDict
+import numpy as np
 from huggingface_hub import login
+import logging
 import os, sys, types, importlib.machinery
 import asyncio
 
-token = os.getenv("HUGGINGFACE_HUB_TOKEN")
-if token:
-    login(token=token, add_to_git_credential=True)
 
-from huggingface_hub import hf_hub_download
-print("Downloading CSM Model")
-print(hf_hub_download('sesame/csm-1b','model.safetensors', token=os.getenv('HUGGINGFACE_HUB_TOKEN')))
-
-import asyncio
-
-import base64
-import logging
-import threading
-import queue as std_queue  # For thread-safe queues
-from typing import Optional, List, Dict, Any
-import numpy as np
 from scipy.signal import resample  # For resampling
 # pip install soundfile
 from RealtimeSTT import AudioToTextRecorder  # pip install RealtimeSTT
@@ -41,7 +28,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse, PlainTextResponse
 from starlette.websockets import WebSocketState
 
-# ---- RAG pipeline pieces (NOW USED) ----
+token = os.getenv("HUGGINGFACE_HUB_TOKEN")
+if token:
+    login(token=token, add_to_git_credential=True)
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from rag_pipeline.index import EnhancedVectorIndex
 from rag_pipeline.config import MODEL_EMBED
 from rag_pipeline.knowledge import load_product_docs_from_json
@@ -50,28 +43,33 @@ from rag_pipeline.pipeline import EnhancedPipeline
 from rag_pipeline.cache import SemanticCache
 from rag_pipeline.memory import Memory
 
-# ---- NEW: Import CanvasAgent ----
-from rag_pipeline.canvas_agent import CanvasAgent, StoreJSON, RenderSpec
-
-# ---- Your app-specific schemas/session store (assumed present) ----
 from .schemas import ChatRequest, SessionResponse, HealthResponse
 from .session_manager import SessionStore
 
-# ---- Realtime STT and TTS pieces ----
 from RealtimeSTT import AudioToTextRecorder  # pip install RealtimeSTT
 from tts_stt.chunker import SentenceChunker
 from tts_stt.stt import stt_function
-# from tts_stt.tts import tts_stream
-from tts_stt.utils import CONTEXT_SEGMENTS
+from tts_stt.transcript_fixing import fix_transcript, fix_transcript_audio
 
 import io
 import traceback
 import torch
 import soundfile as sf
 
-from csm_streaming.generator import load_csm_1b, Generator, Segment
 from tts_stt.config import DEVICE, SPEAKER, MAX_AUDIO_LENGTH_MS, TEMPERATURE, TOPK
 
+##
+import wave
+_TorchTensor = torch.Tensor
+
+
+try:
+    from kokoro import KPipeline as _KokoroPipeline
+except Exception as e:
+    _KokoroPipeline = None
+    logging.getLogger(__name__).exception("kokoro import failed; TTS fallback disabled")
+
+##
 logger = logging.getLogger("voice-server")
 
 # Device fallback at load time
@@ -80,10 +78,10 @@ if _device != DEVICE:
     logger.warning("TTS: requested device '%s' not available; using '%s'", DEVICE, _device)
 
 
-tts_generator: Generator = load_csm_1b("cuda")
+# tts_generator: Generator = load_csm_1b("cuda")
 
 
-
+StoreJSON = Dict[str, Any]
 
 # Tunables for streaming behavior
 _PACKET_MS = 600         # target duration per emitted WAV yield (~0.6s)
@@ -111,7 +109,7 @@ def _apply_optional_fades(x: np.ndarray, sr: int, fade_ms: int) -> None:
 
 def _estimate_max_ms(text: str,
                      wpm: int = 170,
-                     headroom: float = 1.25,
+                     headroom: float = 1.65,
                      min_ms: int = 1500,
                      max_ms: int = 120_000) -> int:
     n_words = len(re.findall(r"\b[\w']+\b", text))
@@ -126,129 +124,285 @@ def _ema_level(current: float, prev: float | None) -> float:
         return current
     return _EMA_ALPHA * current + (1.0 - _EMA_ALPHA) * prev
 
-async def tts_stream(text: str, segments: list[Segment] | None = None):
-    """
-    Async generator of WAV bytes.
-    - Groups multiple model frames into ~600ms packets → far fewer mini-WAVs.
-    - Keeps context stable. Uses dynamic-but-bounded max length.
-    - Skips invalid/tiny/NaN chunks.
-    - Optional EMA RMS leveling for consistent perceived loudness.
-    """
-    if not text:
-        return
-    try:
-        if _device == "cuda" and torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            torch.cuda.synchronize()
+# async def tts_stream(text: str, segments: list[Segment] | None = None):
+#     """
+#     Async generator of WAV bytes.
+#     - Groups multiple model frames into ~600ms packets → far fewer mini-WAVs.
+#     - Keeps context stable. Uses dynamic-but-bounded max length.
+#     - Skips invalid/tiny/NaN chunks.
+#     - Optional EMA RMS leveling for consistent perceived loudness.
+#     """
+#     if not text:
+#         return
+#     try:
+#         if _device == "cuda" and torch.cuda.is_available():
+#             torch.cuda.empty_cache()
+#             torch.cuda.synchronize()
 
-        # 1) Conditioning & duration
-        context = segments if segments is not None else CONTEXT_SEGMENTS
-        max_ms = _estimate_max_ms(text)
-        # sensible bounds
-        if max_ms < 1500:   max_ms = 1500
-        if max_ms > 120_000: max_ms = 120_000
+#         # 1) Conditioning & duration
+#         context = segments if segments is not None else CONTEXT_SEGMENTS
+#         max_ms = _estimate_max_ms(text)
+#         # sensible bounds
+#         if max_ms < 1500:   max_ms = 1500
+#         if max_ms > 120_000: max_ms = 120_000
 
-        sr = tts_generator.sample_rate
-        target_packet = int(sr * _PACKET_MS / 1000)
-        min_packet    = int(sr * _MIN_PACKET_MS / 1000)
-        max_packet    = int(sr * _MAX_PACKET_MS / 1000)
+#         sr = tts_generator.sample_rate
+#         target_packet = int(sr * _PACKET_MS / 1000)
+#         min_packet    = int(sr * _MIN_PACKET_MS / 1000)
+#         max_packet    = int(sr * _MAX_PACKET_MS / 1000)
 
-        logger.info("TTS: start text_len=%d words=%d max_ms=%d packet_ms~%d",
-                    len(text), len(text.split()), max_ms, _PACKET_MS)
+#         logger.info("TTS: start text_len=%d words=%d max_ms=%d packet_ms~%d",
+#                     len(text), len(text.split()), max_ms, _PACKET_MS)
 
-        # 2) Accumulate model chunks, emit as larger WAV packets
-        buf = []             # list[np.ndarray float32]
-        buf_samples = 0
-        yielded = 0
-        ema_rms: float | None = None
+#         # 2) Accumulate model chunks, emit as larger WAV packets
+#         buf = []             # list[np.ndarray float32]
+#         buf_samples = 0
+#         yielded = 0
+#         ema_rms: float | None = None
 
-        def _emit_packet(arr: np.ndarray):
-            nonlocal yielded, ema_rms
-            if arr.size == 0:
-                return None
-            # Optional EMA leveling (light touch)
-            if _USE_EMA_LEVELING:
-                rms = float(np.sqrt(np.mean(np.square(arr), dtype=np.float32)) + _EPS)
-                ema_rms = _ema_level(rms, ema_rms)
-                # bring EMA RMS toward target gently
-                if ema_rms > _EPS:
-                    gain = _TARGET_RMS / ema_rms
-                    # clamp gain to avoid pumping
-                    gain = float(np.clip(gain, 0.5, 2.0))
-                    arr = np.clip(arr * gain, -1.0, 1.0)
+#         def _emit_packet(arr: np.ndarray):
+#             nonlocal yielded, ema_rms
+#             if arr.size == 0:
+#                 return None
+#             # Optional EMA leveling (light touch)
+#             if _USE_EMA_LEVELING:
+#                 rms = float(np.sqrt(np.mean(np.square(arr), dtype=np.float32)) + _EPS)
+#                 ema_rms = _ema_level(rms, ema_rms)
+#                 # bring EMA RMS toward target gently
+#                 if ema_rms > _EPS:
+#                     gain = _TARGET_RMS / ema_rms
+#                     # clamp gain to avoid pumping
+#                     gain = float(np.clip(gain, 0.5, 2.0))
+#                     arr = np.clip(arr * gain, -1.0, 1.0)
 
-            # Optional micro fades (disabled by default)
-            if _FADE_MS > 0:
-                _apply_optional_fades(arr, sr, _FADE_MS)
+#             # Optional micro fades (disabled by default)
+#             if _FADE_MS > 0:
+#                 _apply_optional_fades(arr, sr, _FADE_MS)
 
-            # Encode one WAV
-            mem = io.BytesIO()
-            sf.write(mem, arr.astype(np.float32), sr, format="WAV")
-            data = mem.getvalue()
-            mem.close()
+#             # Encode one WAV
+#             mem = io.BytesIO()
+#             sf.write(mem, arr.astype(np.float32), sr, format="WAV")
+#             data = mem.getvalue()
+#             mem.close()
 
-            if len(data) > MIN_WAV_BYTES:
-                yielded += 1
-                logger.debug("TTS: yield packet bytes=%d samples=%d", len(data), arr.size)
-                return data
-            else:
-                logger.warning("TTS: too-small WAV packet (%d bytes)", len(data))
-                return None
+#             if len(data) > MIN_WAV_BYTES:
+#                 yielded += 1
+#                 logger.debug("TTS: yield packet bytes=%d samples=%d", len(data), arr.size)
+#                 return data
+#             else:
+#                 logger.warning("TTS: too-small WAV packet (%d bytes)", len(data))
+#                 return None
 
-        # 3) Stream from model
-        for chunk in tts_generator.generate_stream(
-            text=text,
-            speaker=SPEAKER,
-            context=context,
-            max_audio_length_ms=max_ms,
-            temperature=TEMPERATURE,
-            topk=TOPK,
-        ):
-            if not isinstance(chunk, torch.Tensor):
-                continue
-            if chunk.numel() < 100 or torch.isnan(chunk).any():
-                continue
+#         # 3) Stream from model
+#         for chunk in tts_generator.generate_stream(
+#             text=text,
+#             speaker=SPEAKER,
+#             context=context,
+#             max_audio_length_ms=max_ms,
+#             temperature=TEMPERATURE,
+#             topk=TOPK,
+#         ):
+#             if not isinstance(chunk, torch.Tensor):
+#                 continue
+#             if chunk.numel() < 100 or torch.isnan(chunk).any():
+#                 continue
 
-            x = chunk.detach().cpu().float().numpy()  # [-1,1] float32 mono
-            buf.append(x)
-            buf_samples += x.shape[0]
+#             x = chunk.detach().cpu().float().numpy()  # [-1,1] float32 mono
+#             buf.append(x)
+#             buf_samples += x.shape[0]
 
-            # Emit when we’ve got enough for a smooth packet
-            if buf_samples >= target_packet or buf_samples >= max_packet:
-                # concatenate and (optionally) split remainder if excessively long
-                packet = np.concatenate(buf, dtype=np.float32) if len(buf) > 1 else buf[0]
-                buf.clear()
-                buf_samples = 0
+#             # Emit when we’ve got enough for a smooth packet
+#             if buf_samples >= target_packet or buf_samples >= max_packet:
+#                 # concatenate and (optionally) split remainder if excessively long
+#                 packet = np.concatenate(buf, dtype=np.float32) if len(buf) > 1 else buf[0]
+#                 buf.clear()
+#                 buf_samples = 0
 
-                # If the packet got too big, sub-slice into ~target_packet sized parts
-                start = 0
-                plen = packet.shape[0]
-                while plen - start > 0:
-                    take = min(target_packet, plen - start)
-                    # avoid ultra tiny emits (unless it's last piece)
-                    if take < min_packet and (plen - start) > min_packet:
-                        take = min_packet
-                    sub = packet[start:start+take].copy()
-                    start += take
-                    wav_bytes = _emit_packet(sub)
-                    if wav_bytes is not None:
-                        yield wav_bytes
+#                 # If the packet got too big, sub-slice into ~target_packet sized parts
+#                 start = 0
+#                 plen = packet.shape[0]
+#                 while plen - start > 0:
+#                     take = min(target_packet, plen - start)
+#                     # avoid ultra tiny emits (unless it's last piece)
+#                     if take < min_packet and (plen - start) > min_packet:
+#                         take = min_packet
+#                     sub = packet[start:start+take].copy()
+#                     start += take
+#                     wav_bytes = _emit_packet(sub)
+#                     if wav_bytes is not None:
+#                         yield wav_bytes
 
-        # 4) Flush tail
-        if buf_samples > 0:
-            packet = np.concatenate(buf, dtype=np.float32) if len(buf) > 1 else buf[0]
-            buf.clear()
-            sub = packet.copy()
-            wav_bytes = _emit_packet(sub)
-            if wav_bytes is not None:
-                yield wav_bytes
+#         # 4) Flush tail
+#         if buf_samples > 0:
+#             packet = np.concatenate(buf, dtype=np.float32) if len(buf) > 1 else buf[0]
+#             buf.clear()
+#             sub = packet.copy()
+#             wav_bytes = _emit_packet(sub)
+#             if wav_bytes is not None:
+#                 yield wav_bytes
 
-        if yielded == 0:
-            logger.error("TTS: no audio produced for text=%r", text[:120])
+#         if yielded == 0:
+#             logger.error("TTS: no audio produced for text=%r", text[:120])
 
-    except Exception:
-        logger.error("TTS: exception\n%s", traceback.format_exc())
-        return
+#     except Exception:
+#         logger.error("TTS: exception\n%s", traceback.format_exc())
+#         return
+
+
+
+
+# async def tts_stream(text: str, segments: list[Segment] | None = None):
+#     """
+#     Async generator of WAV bytes (ONE SHOT).
+#     - Keeps your EMA RMS leveling and optional fades.
+#     - Writes directly into a single in-memory WAV and yields once at the end.
+#     - Same signature as tts_stream (different name to avoid breaking callers).
+#     """
+#     if not text:
+#         return
+#     try:
+#         print('NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN')
+#         print(text)
+#         print('NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN')
+#         if _device == "cuda" and torch.cuda.is_available():
+#             torch.cuda.empty_cache()
+#             torch.cuda.synchronize()
+
+#         # 1) Conditioning & duration (same bounds)
+#         context = segments if segments is not None else CONTEXT_SEGMENTS
+#         max_ms = _estimate_max_ms(text)
+#         if max_ms < 1500:    max_ms = 1500
+#         if max_ms > 120_000: max_ms = 120_000
+
+#         sr = tts_generator.sample_rate
+#         logger.info(
+#             "TTS(full): start text_len=%d words=%d max_ms=%d",
+#             len(text), len(text.split()), max_ms
+#         )
+
+#         # 2) Prepare in-memory WAV writer (constant memory)
+#         buf = io.BytesIO()
+#         wrote_any = False
+#         ema_rms: float | None = None
+
+#         with sf.SoundFile(buf, mode="w", samplerate=sr, channels=1, format="WAV", subtype="PCM_16") as wf:
+#             # 3) Consume model stream completely
+#             for chunk in tts_generator.generate_stream(
+#                 text=text,
+#                 speaker=SPEAKER,
+#                 context=context,
+#                 max_audio_length_ms=max_ms,
+#                 temperature=TEMPERATURE,
+#                 topk=TOPK,
+#             ):
+#                 if not isinstance(chunk, torch.Tensor):
+#                     continue
+#                 if chunk.numel() < 10 or torch.isnan(chunk).any():
+#                     continue
+
+#                 # float32 mono in [-1, 1]
+#                 x = chunk.detach().cpu().float().numpy()
+
+#                 # --- keep your EMA leveling exactly the same semantics ---
+#                 if _USE_EMA_LEVELING:
+#                     rms = float(np.sqrt(np.mean(np.square(x), dtype=np.float32)) + _EPS)
+#                     ema_rms = _ema_level(rms, ema_rms)
+#                     if ema_rms > _EPS:
+#                         gain = _TARGET_RMS / ema_rms
+#                         gain = float(np.clip(gain, 0.5, 2.0))  # clamp
+#                         x = np.clip(x * gain, -1.0, 1.0)
+
+#                 if _FADE_MS > 0:
+#                     _apply_optional_fades(x, sr, _FADE_MS)
+
+#                 # write straight into the one WAV file
+#                 wf.write(x)
+#                 wrote_any = True
+
+#         if not wrote_any:
+#             logger.error("TTS(full): no audio produced for text=%r", text[:120])
+#             return
+
+#         data = buf.getvalue()
+#         buf.close()
+
+#         if len(data) > MIN_WAV_BYTES:
+#             logger.debug("TTS(full): yield one packet bytes=%d", len(data))
+#             yield data
+#         else:
+#             logger.warning("TTS(full): final WAV too small (%d bytes)", len(data))
+
+#     except Exception:
+#         logger.error("TTS(full): exception\n%s", traceback.format_exc())
+#         return
+
+
+
+import io, wave
+import numpy as np
+
+
+MIN_WAV_BYTES = 6 # keep your constant
+##########
+# async def tts_stream(text: str, segments: list[Segment] | None = None):
+#     if not text:
+#         return
+#     try:
+#         if _device == "cuda" and torch.cuda.is_available():
+#             torch.cuda.empty_cache()
+#             torch.cuda.synchronize()
+
+#         context = segments if segments is not None else CONTEXT_SEGMENTS
+#         max_ms = _estimate_max_ms(text)
+#         max_ms = max(1500, min(max_ms, 120_000))
+
+#         sr = tts_generator.sample_rate
+#         frames = []  # list[np.ndarray float32]
+
+#         for chunk in tts_generator.generate_stream(
+#             text=text,
+#             speaker=SPEAKER,
+#             context=context,
+#             max_audio_length_ms=max_ms,
+#             temperature=TEMPERATURE,
+#             topk=TOPK,
+#         ):
+#             if not isinstance(chunk, torch.Tensor):
+#                 continue
+#             # accept even tiny final chunks; just ignore NaNs safely
+#             x = torch.nan_to_num(chunk).detach().cpu().float().numpy()
+#             if x.size == 0:
+#                 continue
+#             frames.append(x)
+
+#         if not frames:
+#             logger.error("TTS(A): no audio produced")
+#             return
+
+#         audio = np.concatenate(frames, dtype=np.float32)
+#         # Convert to int16 without normalization (scale [-1,1] to int16 range)
+#         audio_i16 = np.clip(audio, -1.0, 1.0)
+#         audio_i16 = (audio_i16 * 32767.0).astype(np.int16)
+
+#         buf = io.BytesIO()
+#         with wave.open(buf, "wb") as w:
+#             w.setnchannels(1)
+#             w.setsampwidth(2)       # 16-bit
+#             w.setframerate(sr)
+#             w.writeframes(audio_i16.tobytes())
+#         data = buf.getvalue()
+#         buf.close()
+
+#         if len(data) > MIN_WAV_BYTES:
+#             yield data
+#         else:
+#             logger.warning("TTS(A): WAV too small (%d bytes)", len(data))
+
+#     except Exception:
+#         logger.error("TTS(A): exception\n%s", traceback.format_exc())
+#         return
+##########
+
 
 
 # async def tts_stream(text: str, segments: list[Segment] | None = None):
@@ -310,74 +464,6 @@ async def tts_stream(text: str, segments: list[Segment] | None = None):
 # ------------------------------------------------------------------
 # App + logging
 # ------------------------------------------------------------------
-
-
-
-'''ALTOGETHER SCRIPT'''
-
-# async def tts_stream_full(text: str, segments: list[Segment] | None = None):
-#     """
-#     Async generator that yields **one** WAV (entire utterance).
-#     Easiest approach: collect frames in RAM, then write a single WAV.
-#     """
-#     if not text:
-#         return
-#     try:
-#         if _device == "cuda" and torch.cuda.is_available():
-#             torch.cuda.empty_cache()
-#             torch.cuda.synchronize()
-
-#         context = segments if segments is not None else CONTEXT_SEGMENTS
-#         max_ms = _estimate_max_ms(text)
-#         sr = tts_generator.sample_rate
-
-#         frames = []  # list of float32 numpy arrays
-
-#         for chunk in tts_generator.generate_stream(
-#             text=text,
-#             speaker=SPEAKER,
-#             context=context,
-#             max_audio_length_ms=max_ms,
-#             temperature=TEMPERATURE,
-#             topk=TOPK,
-#         ):
-#             if not isinstance(chunk, torch.Tensor):
-#                 continue
-#             if chunk.numel() < 100 or torch.isnan(chunk).any():
-#                 continue
-#             x = chunk.detach().cpu().float().numpy()
-#             frames.append(x)
-
-#         if not frames:
-#             logger.error("TTS: no audio produced for text=%r", text[:120])
-#             return
-
-#         # Concatenate and (optionally) normalize lightly for consistent loudness
-#         audio = np.concatenate(frames, dtype=np.float32)
-#         # optional RMS leveling
-#         # rms = float(np.sqrt(np.mean(audio**2)) + 1e-8)
-#         # if rms > 1e-4:
-#         #     audio = np.clip(audio * (0.05 / rms), -1.0, 1.0)
-
-#         buf = io.BytesIO()
-#         sf.write(buf, audio, sr, format="WAV")
-#         data = buf.getvalue()
-#         buf.close()
-
-#         if len(data) > MIN_WAV_BYTES:
-#             yield data
-#         else:
-#             logger.warning("TTS: final WAV too small (%d bytes)", len(data))
-
-#     except Exception:
-#         logger.error("TTS(full): exception\n%s", traceback.format_exc())
-#         return
-
-'''Altogether Script'''
-
-
-
-
 app = FastAPI(title="Canvas Agent API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
@@ -490,7 +576,7 @@ def load_store_json() -> StoreJSON:
     if os.path.exists(product_json_path):
         logger.info(f"Loading StoreJSON from {product_json_path}")
         try:
-            with open(product_json_path, "r") as f:
+            with open(product_json_path, "r", encoding="utf-8") as f:
                 store_data = json.load(f)
             logger.info(f"Loaded {len(store_data.get('products', []))} products from JSON.")
         except Exception as e:
@@ -505,7 +591,7 @@ def load_store_json() -> StoreJSON:
 # NEW: Define a type for the combined pipeline object
 class SessionPipelines(TypedDict):
     rag_pipeline: EnhancedPipeline
-    canvas_agent: CanvasAgent
+    # canvas_agent: CanvasAgent
 
 # REPLACED: pipeline_factory now creates BOTH pipelines
 def pipeline_factory() -> SessionPipelines:
@@ -519,15 +605,15 @@ def pipeline_factory() -> SessionPipelines:
     rag_pipeline = EnhancedPipeline(state.shared_index, rag_cache, rag_memory)
     
     # 2. Create CanvasAgent
-    def on_cache_update(cache: Dict[str, Any]):
-        # This callback can be used for logging or persistence
-        logger.debug(f"CanvasAgent cache updated: {cache}")
-        pass
+    # def on_cache_update(cache: Dict[str, Any]):
+    #     # This callback can be used for logging or persistence
+    #     logger.debug(f"CanvasAgent cache updated: {cache}")
+    #     pass
         
-    canvas_agent = CanvasAgent(store_json=state.store_json, on_cache_update=on_cache_update)
+    # canvas_agent = CanvasAgent(store_json=state.store_json, on_cache_update=on_cache_update)
     
     # 3. Return both in a dictionary
-    return {"rag_pipeline": rag_pipeline, "canvas_agent": canvas_agent}
+    return {"rag_pipeline": rag_pipeline}
 
 
 @app.on_event("startup")
@@ -541,8 +627,8 @@ async def on_startup():
     # Session store will now create sessions with BOTH pipelines
     state.session_store = SessionStore(shared_pipeline_factory=pipeline_factory)
     
-    for seg in CONTEXT_SEGMENTS:
-        logger.info("context_segment_loaded", extra={"speaker": getattr(seg, "speaker", None), "len": len(seg.audio)})
+    # for seg in CONTEXT_SEGMENTS:
+    #     logger.info("context_segment_loaded", extra={"speaker": getattr(seg, "speaker", None), "len": len(seg.audio)})
 
 # ------------------------------------------------------------------
 # Health + session mgmt
@@ -584,7 +670,7 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
     try:
         # session.pipeline is now a SessionPipelines (dict)
         rag_pipeline: EnhancedPipeline = session.pipeline["rag_pipeline"]
-        canvas_agent: CanvasAgent = session.pipeline["canvas_agent"]
+        # canvas_agent: CanvasAgent = session.pipeline["canvas_agent"]
 
         # 1. Get RAG response (speech)
         # Note: .handle() is sync, run in thread
@@ -593,18 +679,20 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
             None, functools.partial(rag_pipeline.handle, req.query)
         )
         speak_text = (rag_result.get("answer", "")).strip()
+        canvas_spec_pipeline = (rag_result.get("canvas_spec", ""))
+
         
         # 2. Update CanvasAgent with the full turn
-        canvas_agent.add("user", req.query)
-        if speak_text:
-            canvas_agent.add("assistant", speak_text)
+        # canvas_agent.add("user", req.query)
+        # if speak_text:
+        #     canvas_agent.add("assistant", speak_text)
         
         # 3. Get CanvasAgent response (UI)
-        canvas_spec = await canvas_agent.generate() # This returns RenderSpec
+        # canvas_spec = await canvas_agent.generate() # This returns RenderSpec
 
         # 4. Combine results for the text response
         combined_response = {
-            "canvas_spec": canvas_spec,
+            "canvas_spec": canvas_spec_pipeline,
             "speak_text": speak_text,
             "rag_metadata": {
                 "intent": rag_result.get("intent"),
@@ -619,37 +707,164 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
         logger.exception("Chat endpoint error")
         raise HTTPException(status_code=500, detail=str(exc))
 
-# ------------------------------------------------------------------
-# Simple debug TTS endpoint
-# ------------------------------------------------------------------
-@app.get("/debug/tts")
-async def debug_tts(text: str = "Hello from TTS"):
-    async for b in tts_stream(text, segments=CONTEXT_SEGMENTS):
-        if _valid_wav(b):
-            return StreamingResponse(io.BytesIO(b), media_type="audio/wav")
-    return PlainTextResponse("No audio produced", status_code=500)
 
-# ------------------------------------------------------------------
-# WS: /ws/chat (text streaming) - THIS WILL NO LONGER WORK
-# ------------------------------------------------------------------
-@app.websocket("/ws/chat")
-async def ws_chat(websocket: WebSocket):
-    # This endpoint is designed for the RAG pipeline's streaming callback,
-    # which the CanvasAgent does not use.
-    await websocket.accept()
-    await websocket.send_json({
-        "type": "error", 
-        "data": "This text streaming endpoint is not supported by the CanvasAgent. Use /ws/voice."
-    })
-    await websocket.close(code=1008)
-    return
+# --- NEW imports needed for WAV wrapping ---
+import io, wave
 
+# (keep all your existing imports as-is above/below)
+
+
+# --- NEW helper: wrap PCM16LE into WAV bytes ---
+def pcm16le_to_wav_bytes(pcm: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
+    """Wrap raw PCM16LE into a minimal WAV container (mono)."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)          # 16-bit samples
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+###KOKORO TTS
+
+_KOKORO = {"pipe": None, "lock": threading.Lock(), "lang_code": "a", "voice": "af_kore"}
+
+def get_kokoro_pipeline(lang_code: str = "a"):
+    log = logging.getLogger("kokoro")
+    if _KokoroPipeline is None:
+        log.error("Kokoro not available (import failed).")
+        return None
+    if _KOKORO["pipe"] is None:
+        with _KOKORO["lock"]:
+            if _KOKORO["pipe"] is None:
+                try:
+                    _KOKORO["pipe"] = _KokoroPipeline(lang_code=lang_code)
+                    _KOKORO["lang_code"] = lang_code
+                    log.info("Kokoro pipeline initialised lang_code=%s", lang_code)
+                except Exception:
+                    log.exception("Kokoro pipeline init failed")
+                    return None
+    return _KOKORO["pipe"]
+
+def _to_f32_np(audio):
+    """
+    Accept torch.Tensor or np.ndarray and return float32 numpy 1-D array.
+    """
+    if isinstance(audio, _TorchTensor):
+        # ensure 1-D CPU float32
+        a = audio.detach().cpu()
+        if a.dtype != torch.float32:
+            a = a.float()
+        a_np = a.numpy()
+    elif isinstance(audio, np.ndarray):
+        a_np = audio
+        if a_np.dtype != np.float32:
+            a_np = a_np.astype(np.float32)
+    else:
+        return None
+
+    # flatten (kokoro should be mono, but guard anyway)
+    if a_np.ndim > 1:
+        a_np = a_np.reshape(-1)
+    return a_np
+
+def float32_to_pcm16le_bytes(audio_f32: np.ndarray) -> bytes:
+    a = np.clip(audio_f32, -1.0, 1.0).astype(np.float32, copy=False)
+    pcm = (a * 32767.0).astype("<i2", copy=False)  # int16 little-endian
+    return pcm.tobytes()
+
+def wav_wrap(pcm16: bytes, sample_rate: int = 24000, channels: int = 1) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm16)
+    return buf.getvalue()
+
+def chunk_bytes(b: bytes, sz: int = 48_000) -> list[bytes]:
+    return [b[i:i+sz] for i in range(0, len(b), sz)]
+
+def kokoro_tts_wav_bytes(text: str, voice: str | None = None, lang_code: str | None = None) -> bytes:
+    """
+    Generate 24kHz WAV bytes with Kokoro.
+    Handles torch.Tensor or np.ndarray segments.
+    Returns b"" if unavailable/failed.
+    """
+    log = logging.getLogger("kokoro")
+    if not text or not text.strip():
+        log.warning("kokoro_tts called with empty text")
+        return b""
+
+    voice = voice or _KOKORO.get("voice", "af_kore")
+    lang_code = (lang_code or _KOKORO.get("lang_code") or "a")[:1]
+
+    pipe = get_kokoro_pipeline(lang_code=lang_code)
+    if pipe is None:
+        log.error("kokoro_tts aborted: pipeline unavailable")
+        return b""
+
+    try:
+        segs = []
+        count = 0
+        for i, (gs, ps, audio) in enumerate(pipe(text, voice=voice, speed=1, split_pattern=r"\n+")):
+            count += 1
+            a_np = _to_f32_np(audio)
+            if a_np is None:
+                log.error("kokoro: segment %d has unsupported type: %s", i, type(audio))
+                continue
+            segs.append(a_np)
+            log.debug("kokoro: seg=%d len=%d dtype=float32", i, len(a_np))
+
+        if count == 0 or not segs:
+            log.error("kokoro: no segments produced (voice=%s, lang=%s)", voice, lang_code)
+            return b""
+
+        audio_f32 = np.concatenate(segs, axis=0)
+        pcm = float32_to_pcm16le_bytes(audio_f32)
+        wav = wav_wrap(pcm, sample_rate=24000, channels=1)
+        log.info("kokoro: generated audio len=%.2fs bytes=%d", len(audio_f32)/24000.0, len(wav))
+        return wav
+
+    except Exception:
+        log.error("kokoro generation failed:\n%s", traceback.format_exc())
+        return b""
+
+def kokoro_readiness_check():
+    log = logging.getLogger("kokoro")
+    try:
+        wav = kokoro_tts_wav_bytes("Kokoro ready.", voice="af_kore", lang_code="a")
+        if not wav:
+            log.error("Kokoro readiness: FAILED (no audio). Check logs above.")
+        else:
+            log.info("Kokoro readiness: OK (bytes=%d)", len(wav))
+    except Exception:
+        log.exception("Kokoro readiness: exception")
+
+# e.g. call this after your app boots (non-blocking)
+asyncio.get_running_loop().call_later(0.1, kokoro_readiness_check)
+
+
+# ===================== UPDATED WEBSOCKET ENDPOINT =====================
 
 @app.websocket("/ws/voice")
 async def websocket_endpoint(websocket: WebSocket):
+    """
+    Unified voice+chat socket.
+
+    Client can:
+      1) Send BINARY audio frames (existing behavior)
+         - 4-byte little-endian header for metadata length, then UTF-8 JSON metadata, then raw PCM16LE
+      2) Send TEXT control packets:
+         - {"type":"text_query","text":"..."}        -> runs a normal turn with the given text (no user echo, no transcript fixing)
+         - {"type":"context","text":"..."}      -> logs to memory only, sends NOTHING back
+         - {"type":"cancel_tts"}                     -> barge-in: cancels current TTS/audio stream (if any)
+
+    Outbound (normal turns only): "text_delta" (stream), "canvas_update", "text_chunk", "assistant_transcript", "turn_end".
+    """
     await websocket.accept()
     logger.info("voice_ws.accepted")
-    start_time = time.time()
+
     loop = asyncio.get_running_loop()
 
     # ---- Session guard ----
@@ -665,205 +880,190 @@ async def websocket_endpoint(websocket: WebSocket):
         return
 
     # ---- Per-connection state ----
-    # 'messages' list is only for local trimming, agent has its own history
     messages = [{"role": "system", "content": "CanvasAgent session"}]
     ws_send_lock = asyncio.Lock()
-    transcripts_q: asyncio.Queue[str] = asyncio.Queue(maxsize=4)   # user utterances
+    transcripts_q: asyncio.Queue[str] = asyncio.Queue(maxsize=4)   # user utterances (from ASR OR text_query)
     events_q: asyncio.Queue[dict] = asyncio.Queue(maxsize=128)     # VAD/recorder events
-    cancel_tts_event = asyncio.Event()                             # cancel ongoing TTS
-    stop_event = asyncio.Event()                                   # connection teardown
-    tts_active = asyncio.Event()                                   # true while we are streaming TTS
+    cancel_tts_event = asyncio.Event()                             # UI-only signal to cancel ongoing TTS/audio
+    stop_event = asyncio.Event()
+    tts_active = asyncio.Event()
 
     recorder = None
     recorder_ready = threading.Event()
     recorder_stop = threading.Event()
+
+    # audio capture per utterance (paired with transcripts)
+    utterance_audio_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=4)
+    _current_pcm = bytearray()     # accumulates 16kHz PCM16LE for active utterance
+    _pcm_lock = asyncio.Lock()
+    _current_sample_rate = 16000
+
+    rag_pipeline: EnhancedPipeline = session.pipeline["rag_pipeline"]
 
     def _trim_messages(max_len: int = 40) -> None:
         nonlocal messages
         if len(messages) > max_len:
             del messages[:-max_len]
 
-    # ---------- Worker 1: LLM + TTS (HEAVILY MODIFIED) ----------
+    # ---------- Worker 1: LLM (+ streaming via _stream_cb) ----------
     async def llm_worker_main():
         logger.info("llm_worker.start")
         current_turn_task: asyncio.Task | None = None
 
-        async def handle_turn(transcript: str):
+        async def handle_turn(user_text: str, wav_bytes: bytes | None):
             turn_id = uuid.uuid4().hex[:8]
             t0 = time.perf_counter()
-            _trim_messages() # Manages local 'messages' list
+            _trim_messages()
 
-            # echo user's transcript
-            if not await send_json_safe(websocket, {"type": "user_transcript", "data": transcript}, ws_send_lock, logger):
-                stop_event.set(); return
+            # NO transcript fixing; NO echo back to client
+            messages.append({"role": "user", "content": user_text})
+            _trim_messages()
 
-            # --- START OF MODIFICATION: Use BOTH pipelines ---
-            
-            # Get the two pipelines from the session
-            # session.pipeline is the dict {"rag_pipeline": ..., "canvas_agent": ...}
-            rag_pipeline: EnhancedPipeline = session.pipeline["rag_pipeline"]
-            canvas_agent: CanvasAgent = session.pipeline["canvas_agent"]
+            # streaming queues
+            token_q: asyncio.Queue[str] = asyncio.Queue(maxsize=256)  # tokens from RAG (text)
+            STREAM_END = object()
 
-            # 1. Call RAG Pipeline to get the speech text
-            # .handle() is sync, so run it in the event loop's executor
+            # per-turn metrics
+            ttft_ms: Optional[int] = None
+            first_audio_ms: Optional[int] = None
+            ttft_trigger = False
+            first_audio_trigger = False
+            audio_seen = False
+
+            def _stream_cb(evt: Any) -> None:
+                nonlocal ttft_ms, ttft_trigger, first_audio_ms, first_audio_trigger, audio_seen
+                try:
+                    # AUDIO events (text-to-speech stream)
+                    if isinstance(evt, dict) and "audio" in evt:
+                        audio_seen = True
+                        if not first_audio_trigger:
+                            first_audio_trigger = True
+                            first_audio_ms = int((time.perf_counter() - t0) * 1000)
+                            logger.info("metrics.first_audio_ms turn_id=%s first_audio_ms=%d", turn_id, first_audio_ms)
+                            tts_active.set()
+                        loop.call_soon_threadsafe(
+                            asyncio.create_task,
+                            send_json_safe(
+                                websocket,
+                                {"type": "audio_chunk", "data": evt["audio"]},
+                                ws_send_lock,
+                                logger,
+                            )
+                        )
+                        return
+
+                    # TEXT token events
+                    if isinstance(evt, str):
+                        if not ttft_trigger:
+                            ttft_trigger = True
+                            ttft_ms = int((time.perf_counter() - t0) * 1000)
+                            logger.info("metrics.ttft_ms turn_id=%s ttft_ms=%d", turn_id, ttft_ms)
+                        loop.call_soon_threadsafe(token_q.put_nowait, evt)
+                        return
+                except Exception as e:
+                    logger.warning("stream_cb.error turn_id=%s err=%s", turn_id, e)
+
+            # Run the RAG pipeline (sync in executor)
+            rag_future = loop.run_in_executor(None, functools.partial(rag_pipeline.handle, user_text, _stream_cb))
+
+            # chunker consumer: tokens -> text_delta
+            chunker = SentenceChunker(min_chunk_words=1, max_chunk_words=11)
+
+            async def chunker_consumer():
+                buf = []
+                while True:
+                    item = await token_q.get()
+                    if item is STREAM_END:
+                        # flush tail
+                        tail = chunker.flush_unterminated().strip()
+                        if tail:
+                            await send_json_safe(websocket, {"type": "text_delta", "data": tail}, ws_send_lock, logger)
+                        return
+                    buf.append(item)
+                    delta = "".join(buf); buf.clear()
+                    for ch in chunker.feed(delta):
+                        if ch and ch.strip():
+                            ok = await send_json_safe(websocket, {"type": "text_delta", "data": ch.strip()}, ws_send_lock, logger)
+                            if not ok:
+                                return
+
+            chunk_task = asyncio.create_task(chunker_consumer())
+
             speak_text = ""
             try:
-                loop = asyncio.get_running_loop()
-                time_for_rag_start = time.perf_counter()    
-                logger.info(f"Calling RAG Pipeline .handle() for turn {turn_id}")
-                rag_result = await loop.run_in_executor(
-                    None, functools.partial(rag_pipeline.handle, transcript)
-                )
-                # answer_stream =rag_result.get("answer_streamed")  # discard streamed answer if any
-                logger.info(f"RAG Pipeline .handle() completed for turn {turn_id} in {time.perf_counter() - time_for_rag_start:.2f}s")
+                await send_json_safe(websocket, {"type": "canvas_update", "data": {"component": "Loading", "props": {}}}, ws_send_lock, logger)
+
+                rag_result = await rag_future
+
                 speak_text = (rag_result.get("answer") or "").strip()
-                
-                # Optional: Log RAG metadata
-                logger.info(f"RAG result for turn {turn_id}", extra={
-                    "intent": rag_result.get("intent"),
-                    "category": rag_result.get("category"),
-                    "cached": rag_result.get("cached"),
-                    "tools_used": rag_result.get("tools_used"),
-                })
+                render_spec = (rag_result.get("canvas_spec") or "")
 
-            except Exception as e:
-                logger.exception(f"RAG Pipeline .handle() failed for turn {turn_id}")
-                await send_json_safe(websocket, {"type": "error", "data": "rag_pipeline_error"}, ws_send_lock, logger)
-                # We can optionally continue to get a UI update, or just return
-                # For safety, let's return.
-                return # End turn
-
-            # 2. Add the *full turn* (user + assistant speech) to the CanvasAgent's history
-            canvas_agent.add("user", transcript)
-            if speak_text:
-                canvas_agent.add("assistant", speak_text)
-            
-            # 3. Call the CanvasAgent to get the UI update
-            render_spec: Optional[RenderSpec] = None
-
-            try:
-                time_for_canvas_start = time.perf_counter()
-                render_spec = await canvas_agent.generate()
-                logger.info(f"CanvasAgent.generate() completed for turn {turn_id} in {time.perf_counter() - time_for_canvas_start:.2f}s")
-                if not render_spec:
-                    raise Exception("No render spec returned from agent")
-            except Exception as e:
-                logger.exception(f"CanvasAgent.generate() failed for turn {turn_id}")
-                await send_json_safe(websocket, {"type": "error", "data": "canvas_agent_error"}, ws_send_lock, logger)
-                # Don't return here; we might still have speak_text to say
-            
-            # 4. Extract UI component JSON
-            # speak_text is already known from step 1
-            if render_spec:
                 component_json = {
-                    "component": render_spec.get("component"),
-                    "props": render_spec.get("props", {})
+                    "component": (render_spec or {}).get("component"),
+                    "props": (render_spec or {}).get("props", {})
                 }
-            else:
-                # Send a "no-op" component if agent fails
-                component_json = {"component": None, "props": {}}
-            
-            # 5. Send the new UI component spec to the client
-            #    This is the NEW websocket message type you must handle on your frontend
-            if not await send_json_safe(websocket, {"type": "canvas_update", "data": component_json}, ws_send_lock, logger):
-                stop_event.set(); return
-
-            # 6. Add assistant's "speak" text to local message list (for trimming)
-            # The RAG pipeline *already* added it to its own internal memory.
-            # The CanvasAgent *already* added it to its own internal memory.
-            # This 'messages' list is just for the websocket worker.
-            if speak_text:
-                messages.append({"role": "user", "content": transcript})
-                messages.append({"role": "assistant", "content": speak_text})
-                _trim_messages()
-            
-            # --- END OF MODIFICATION ---
-            
-            chunker = SentenceChunker()
-            
-            # Send full text as "text_chunk"
-            if speak_text:
-                if not await send_json_safe(websocket, {"type": "text_chunk", "data": speak_text}, ws_send_lock, logger):
+                if not await send_json_safe(websocket, {"type": "canvas_update", "data": component_json}, ws_send_lock, logger):
                     stop_event.set(); return
 
-            # 7. Stream TTS based on speak_text (from RAG pipeline)
-            if not speak_text:
-                logger.info("turn_done (no speak text)", extra={"turn_id": turn_id})
-                tts_active.clear()
-                # Send turn_end even if there's no speech
-                await send_json_safe(websocket, {"type": "turn_end"}, ws_send_lock, logger)
-            
-            try:
-                # Feed the whole speak_text to the chunker
-                time_for_tts_start = time.perf_counter()
-                for sentence in chunker.feed(speak_text):
-
-                    if cancel_tts_event.is_set() or stop_event.is_set():
-                        break
-                    try:
-                        tts_active.set()
-                        audio_chunks = 0
-                        logger.info("TTS sentence is %r", sentence)
-                        async with aclosing(tts_stream(sentence, segments=CONTEXT_SEGMENTS)) as gen:
-                            async for audio_bytes in gen:
-                                if cancel_tts_event.is_set() or stop_event.is_set():
-                                    break
-                                if not audio_bytes or len(audio_bytes) <= MIN_WAV_BYTES:
-                                    continue  # skip invalid/tiny WAVs
-                                ok = await send_json_safe(
-                                    websocket,
-                                    {"type": "audio_chunk", "data": base64.b64encode(audio_bytes).decode("utf-8")},
-                                    ws_send_lock, logger
-                                )
-                                if not ok:
-                                    stop_event.set(); break
-                                audio_chunks += 1
-                        logger.info("TTS: sentence_done chunks_sent=%d", audio_chunks)
-                        logger.info(f"TTS streaming for sentence completed in {time.perf_counter() - time_for_tts_start:.2f}s")
-                    except Exception:
-                        logger.exception("tts_stream_error")
-                    finally:
-                        tts_active.clear()
-
-                # flush tail (optional)
-                if not cancel_tts_event.is_set() and not stop_event.is_set():
-                    tail = chunker.flush_unterminated()
-                    if tail:
-                        try:
-                            tts_active.set()
-                            audio_chunks = 0
-                            async with aclosing(tts_stream(tail, segments=CONTEXT_SEGMENTS)) as gen:
-                                async for audio_bytes in gen:
-                                    if cancel_tts_event.is_set() or stop_event.is_set():
-                                        break
-                                    if not audio_bytes or len(audio_bytes) <= MIN_WAV_BYTES:
-                                        continue
-                                    ok = await send_json_safe(
-                                        websocket,
-                                        {"type": "audio_chunk", "data": base64.b64encode(audio_bytes).decode("utf-8")},
-                                        ws_send_lock, logger
-                                    )
-                                    if not ok:
-                                        stop_event.set(); break
-                                    audio_chunks += 1
-                            logger.info("TTS: tail_done chunks_sent=%d", audio_chunks)
-                        except Exception:
-                            logger.exception("tts_stream_tail_error")
-                        finally:
-                            tts_active.clear()
-
-                final_text = speak_text
-                await send_json_safe(websocket, {"type": "assistant_transcript", "data": final_text}, ws_send_lock, logger)
-                await send_json_safe(websocket, {"type": "turn_end"}, ws_send_lock, logger)
-                # Note: Appending to 'messages' was moved up
+                # Final full text once available
+                if speak_text:
+                    await send_json_safe(websocket, {"type": "text_chunk", "data": speak_text}, ws_send_lock, logger)
                 
-            except Exception:
-                logger.exception("handle_turn_error")
-            finally:
-                cancel_tts_event.clear()
-                logger.info("turn_done", extra={"turn_id": turn_id, "latency_ms": int((time.perf_counter()-t0)*1000)})
+                if speak_text and not audio_seen:
+                    print("SPEAK TEXT IS: ", speak_text)
+                    try:
+                        # synth in threadpool so we don't block the loop
+                        wav_bytes_kokoro = await loop.run_in_executor(
+                            None,
+                            functools.partial(kokoro_tts_wav_bytes, speak_text, voice="af_kore", lang_code="a")
+                        )
+                        if wav_bytes_kokoro:
+                            tts_active.set()
+                            for part in chunk_bytes(wav_bytes_kokoro, sz=48_000):
+                                # base64-encode to match your existing "audio_chunk" contract
+                                b64 = base64.b64encode(part).decode("ascii")
+                                # allow barge-in cancel
+                                if cancel_tts_event.is_set():
+                                    break
+                                ok = await send_json_safe(websocket, {"type": "audio_chunk", "data": b64}, ws_send_lock, logger)
+                                if not ok:
+                                    break
+                            # done streaming Kokoro audio
+                        else:
+                            import traceback
+                            traceback.print_exc()
+                            logger.info("kokoro_tts: unavailable or returned empty audio; skipping fallback")
+                    except Exception:
+                        logger.exception("kokoro_tts_fallback.failed")
 
-        # consume transcripts
+            except Exception:
+                logger.exception(f"RAG Pipeline .handle() failed for turn {turn_id}")
+                await send_json_safe(websocket, {"type": "error", "data": "rag_pipeline_error"}, ws_send_lock, logger)
+            finally:
+                # signal end of token stream
+                with contextlib.suppress(Exception):
+                    await token_q.put(STREAM_END)
+
+            # drain streaming pipeline
+            with contextlib.suppress(asyncio.CancelledError):
+                await chunk_task
+
+            # mark speaking done if we streamed audio
+            tts_active.clear()
+
+            # Final transcript + turn_end
+            if speak_text:
+                await send_json_safe(websocket, {"type": "assistant_transcript", "data": speak_text}, ws_send_lock, logger)
+            await send_json_safe(websocket, {"type": "turn_end"}, ws_send_lock, logger)
+
+            cancel_tts_event.clear()
+
+            total_ms = int((time.perf_counter() - t0) * 1000)
+            if ttft_ms is None: ttft_ms = -1
+            if first_audio_ms is None: first_audio_ms = -1
+            logger.info("turn_done turn_id=%s total_ms=%d ttft_ms=%d first_audio_ms=%d", turn_id, total_ms, ttft_ms, first_audio_ms)
+
+        # consume transcripts (from ASR OR text_query)
         while not stop_event.is_set():
             transcript = await transcripts_q.get()
             if transcript is None:
@@ -872,6 +1072,13 @@ async def websocket_endpoint(websocket: WebSocket):
             if not transcript:
                 continue
 
+            # pair the transcript with its utterance audio (WAV bytes) if any
+            wav_bytes = None
+            try:
+                wav_bytes = await asyncio.wait_for(utterance_audio_q.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                logger.warning("utterance_audio_q.timeout; proceeding without audio")
+
             # barge-in: cancel prior turn if speaking
             if current_turn_task and not current_turn_task.done():
                 cancel_tts_event.set()
@@ -879,11 +1086,11 @@ async def websocket_endpoint(websocket: WebSocket):
                 with contextlib.suppress(asyncio.CancelledError):
                     await asyncio.wait_for(current_turn_task, timeout=1.0)
 
-            current_turn_task = asyncio.create_task(handle_turn(transcript))
+            current_turn_task = asyncio.create_task(handle_turn(transcript, wav_bytes))
 
         logger.info("llm_worker.stop")
 
-    # ---------- Worker 2: Event sender (ONLY cancels on real recording) ----------
+    # ---------- Worker 2: Event sender ----------
     async def event_sender():
         logger.info("event_sender.start")
         while not stop_event.is_set():
@@ -893,12 +1100,35 @@ async def websocket_endpoint(websocket: WebSocket):
 
             etype = evt.get("type")
 
-            # Cancel TTS only when user actually starts recording a new utterance
+            # Cancel speaking only when user actually starts recording a new utterance
             if etype == "recording_start":
                 if tts_active.is_set():
                     logger.info("barge_in: recording_start -> cancel_tts")
                     cancel_tts_event.set()
                     await send_json_safe(websocket, {"type": "cancel_tts"}, ws_send_lock, logger)
+
+                # reset buffer for this utterance
+                async with _pcm_lock:
+                    _current_pcm.clear()
+
+                # forward event
+                await send_json_safe(websocket, evt, ws_send_lock, logger)
+                continue
+
+            if etype == "recording_stop":
+                # finalize audio, wrap to WAV, enqueue for pairing with transcript
+                try:
+                    async with _pcm_lock:
+                        pcm_bytes = bytes(_current_pcm)
+                    if pcm_bytes:
+                        wav_bytes = pcm16le_to_wav_bytes(pcm_bytes, sample_rate=_current_sample_rate, channels=1)
+                        await utterance_audio_q.put(wav_bytes)
+                    else:
+                        await utterance_audio_q.put(b"")
+                except Exception:
+                    logger.exception("utterance_audio.finalize_failed")
+                    with contextlib.suppress(Exception):
+                        await utterance_audio_q.put(b"")
                 # forward event
                 await send_json_safe(websocket, evt, ws_send_lock, logger)
                 continue
@@ -958,7 +1188,6 @@ async def websocket_endpoint(websocket: WebSocket):
                 except Exception as e:
                     logger.error(f"Recorder error: {e}")
                     time.sleep(0.1) # prevent hot-loop
-                    # break # Option to stop the thread on error
             logger.info("Recorder worker loop exited.")
         finally:
             recorder_ready.set()
@@ -967,16 +1196,16 @@ async def websocket_endpoint(websocket: WebSocket):
                 recorder = None
             logger.info("Recorder worker thread finished.")
 
-
-    recorder_thread = threading.Thread(target=recorder_worker, args=(loop,), daemon=True)
-    recorder_thread.start()
-
     # ---------- Main receive loop ----------
     try:
+        # start recorder before we accept audio frames
+        recorder_thread = threading.Thread(target=recorder_worker, args=(loop,), daemon=True)
+        recorder_thread.start()
+
         if not recorder_ready.wait(timeout=5.0):
             logger.error("Recorder thread failed to start in time.")
             raise Exception("Recorder failed")
-        
+
         llm_task = asyncio.create_task(llm_worker_main())
         event_task = asyncio.create_task(event_sender())
 
@@ -994,6 +1223,55 @@ async def websocket_endpoint(websocket: WebSocket):
                 break
 
             if message["type"] == "websocket.receive":
+                # --- TEXT control packets (chat over same socket) ---
+                if "text" in message and message["text"]:
+                    try:
+                        payload = json.loads(message["text"])
+                    except json.JSONDecodeError:
+                        logger.warning("voice_ws.bad_text_json")
+                        continue
+
+                    pkt_type = payload.get("type")
+                    print(f"Received packet type: {pkt_type}")
+                    if pkt_type == "text_query":
+                        text = payload.get("text", "")
+                        if isinstance(text, str) and text.strip():
+                            try:
+                                transcripts_q.put_nowait(text.strip())
+                            except asyncio.QueueFull:
+                                await send_json_safe(websocket, {"type": "error", "data": "busy"}, ws_send_lock, logger)
+                                continue
+                            # Pair with "no audio" for this turn
+                            try:
+                                await utterance_audio_q.put(b"")
+                            except Exception:
+                                pass
+                        continue
+
+                    if pkt_type == "context":
+                        text = payload.get("text", "")
+                        if isinstance(text, str) and text.strip():
+                            try:
+                                from rag_pipeline.semantic import classify_category_nlp
+                                last_cat = rag_pipeline.memory.get_last_user_category()
+                                category, conf, metrics = classify_category_nlp(text, rag_pipeline.memory, last_cat)
+                                cat_key = rag_pipeline._category_for_memory(category)
+                                rag_pipeline.memory.append_user(cat_key, text, None)
+                                logger.info(f"[context_only] logged under '{cat_key}': {text!r}")
+                            except Exception:
+                                logger.exception("context_only append failed")
+                        # absolutely NO outbound messages
+                        continue
+
+                    if pkt_type == "cancel_tts":
+                        cancel_tts_event.set()
+                        await send_json_safe(websocket, {"type": "cancel_tts"}, ws_send_lock, logger)
+                        continue
+
+                    # unknown text control packet -> ignore
+                    continue
+
+                # --- BINARY audio frames (existing behavior) ---
                 if "bytes" not in message or message["bytes"] is None:
                     continue
                 raw = message["bytes"]
@@ -1017,13 +1295,23 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 sample_rate = int(metadata.get("sampleRate", 16000))
                 if sample_rate != 16000:
-                    chunk = decode_and_resample(chunk, sample_rate)
+                    chunk = decode_and_resample(chunk, sample_rate)  # ensure 16k mono PCM16LE
+                    _current_sample_rate = 16000
+                else:
+                    _current_sample_rate = 16000
 
                 if recorder and chunk:
                     try:
                         recorder.feed_audio(chunk, original_sample_rate=16000)
                     except Exception as e:
                         logger.error(f"recorder.feed_audio_error: {e}")
+
+                if chunk:
+                    try:
+                        async with _pcm_lock:
+                            _current_pcm.extend(chunk)
+                    except Exception as e:
+                        logger.warning(f"pcm_buffer.append_failed: {e}")
 
     finally:
         # ---- Cleanup ----
@@ -1040,7 +1328,7 @@ async def websocket_endpoint(websocket: WebSocket):
         if recorder:
             with contextlib.suppress(Exception):
                 recorder.shutdown()
-        if recorder_thread.is_alive():
+        if 'recorder_thread' in locals() and recorder_thread.is_alive():
             recorder_thread.join(timeout=2.0)
 
         # cancel background tasks

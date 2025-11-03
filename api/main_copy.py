@@ -12,30 +12,13 @@ import threading
 import contextlib
 from contextlib import aclosing
 from typing import Optional, List, Dict, Any, TypedDict # NEW: Added TypedDict
+import numpy as np
 from huggingface_hub import login
+import logging
 import os, sys, types, importlib.machinery
 import asyncio
 
-token = os.getenv("HUGGINGFACE_HUB_TOKEN")
-if token:
-    login(token=token, add_to_git_credential=True)
-from dotenv import load_dotenv
 
-load_dotenv()
-
-# from huggingface_hub import hf_hub_download
-# print("Downloading CSM Model")
-
-# print(hf_hub_download('sesame/csm-1b','model.safetensors', token=os.getenv('HUGGINGFACE_HUB_TOKEN')))
-
-import asyncio
-
-import base64
-import logging
-import threading
-import queue as std_queue  # For thread-safe queues
-from typing import Optional, List, Dict, Any
-import numpy as np
 from scipy.signal import resample  # For resampling
 # pip install soundfile
 from RealtimeSTT import AudioToTextRecorder  # pip install RealtimeSTT
@@ -45,7 +28,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse, PlainTextResponse
 from starlette.websockets import WebSocketState
 
-# ---- RAG pipeline pieces (NOW USED) ----
+token = os.getenv("HUGGINGFACE_HUB_TOKEN")
+if token:
+    login(token=token, add_to_git_credential=True)
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from rag_pipeline.index import EnhancedVectorIndex
 from rag_pipeline.config import MODEL_EMBED
 from rag_pipeline.knowledge import load_product_docs_from_json
@@ -54,29 +43,33 @@ from rag_pipeline.pipeline import EnhancedPipeline
 from rag_pipeline.cache import SemanticCache
 from rag_pipeline.memory import Memory
 
-# ---- NEW: Import CanvasAgent ----
-# from rag_pipeline.canvas_agent import CanvasAgent, StoreJSON, RenderSpec
-
-# ---- Your app-specific schemas/session store (assumed present) ----
 from .schemas import ChatRequest, SessionResponse, HealthResponse
 from .session_manager import SessionStore
 
-# ---- Realtime STT and TTS pieces ----
 from RealtimeSTT import AudioToTextRecorder  # pip install RealtimeSTT
 from tts_stt.chunker import SentenceChunker
 from tts_stt.stt import stt_function
 from tts_stt.transcript_fixing import fix_transcript, fix_transcript_audio
-# from tts_stt.tts import tts_stream
-# from tts_stt.utils import CONTEXT_SEGMENTS
 
 import io
 import traceback
 import torch
 import soundfile as sf
 
-# from csm_streaming.generator import load_csm_1b, Generator, Segment
 from tts_stt.config import DEVICE, SPEAKER, MAX_AUDIO_LENGTH_MS, TEMPERATURE, TOPK
 
+##
+import wave
+_TorchTensor = torch.Tensor
+
+
+try:
+    from kokoro import KPipeline as _KokoroPipeline
+except Exception as e:
+    _KokoroPipeline = None
+    logging.getLogger(__name__).exception("kokoro import failed; TTS fallback disabled")
+
+##
 logger = logging.getLogger("voice-server")
 
 # Device fallback at load time
@@ -733,23 +726,6 @@ def pcm16le_to_wav_bytes(pcm: bytes, sample_rate: int = 16000, channels: int = 1
     return buf.getvalue()
 
 ###KOKORO TTS
-import base64, threading, functools, traceback, logging
-import numpy as np
-
-# optional torch import (don’t hard-crash if missing)
-try:
-    import torch
-    _TorchTensor = torch.Tensor
-except Exception:
-    torch = None
-    class _TorchTensor:  # sentinel
-        pass
-
-try:
-    from kokoro import KPipeline as _KokoroPipeline
-except Exception as e:
-    _KokoroPipeline = None
-    logging.getLogger(__name__).exception("kokoro import failed; TTS fallback disabled")
 
 _KOKORO = {"pipe": None, "lock": threading.Lock(), "lang_code": "a", "voice": "af_kore"}
 
@@ -798,7 +774,6 @@ def float32_to_pcm16le_bytes(audio_f32: np.ndarray) -> bytes:
     return pcm.tobytes()
 
 def wav_wrap(pcm16: bytes, sample_rate: int = 24000, channels: int = 1) -> bytes:
-    import io, wave
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(channels)
