@@ -32,6 +32,17 @@ class CatState:
     last_docs: List[Any] = field(default_factory=list)
     recent_tool_contexts: List[CachedToolContext] = field(default_factory=list)
     preferences: Dict[str, str] = field(default_factory=dict)
+    last_product_info: Optional[Dict[str, Any]] = None
+    last_product_timestamp: float = 0.0
+    recent_products: List["ProductMemoryEntry"] = field(default_factory=list)
+
+
+@dataclass
+class ProductMemoryEntry:
+    product: Dict[str, Any]
+    confidence: float
+    source: str
+    timestamp: float
 
 
 class Memory:
@@ -144,6 +155,71 @@ class Memory:
         for topic in topics:
             state.preferences.pop(topic, None)
 
+    def set_last_product(
+        self,
+        cat: str,
+        product: Dict[str, Any],
+        *,
+        confidence: float = 1.0,
+        source: str = "unknown",
+        max_entries: int = 5,
+    ) -> None:
+        state = self.get(cat)
+        entry = ProductMemoryEntry(
+            product=dict(product),
+            confidence=max(0.0, float(confidence)),
+            source=source,
+            timestamp=time.time(),
+        )
+        state.recent_products.insert(0, entry)
+
+        deduped: List[ProductMemoryEntry] = []
+        seen: set[str] = set()
+        for item in state.recent_products:
+            sku = str(
+                item.product.get("sku")
+                or item.product.get("SKU")
+                or item.product.get("id")
+                or item.product.get("product_id")
+                or ""
+            )
+            key = sku or str(id(item.product))
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(item)
+            if len(deduped) >= max_entries:
+                break
+
+        state.recent_products = deduped
+        state.last_product_info = dict(entry.product)
+        state.last_product_timestamp = entry.timestamp
+
+    def get_last_product_entry(
+        self,
+        cat: Optional[str],
+        *,
+        min_confidence: float = 0.0,
+    ) -> Optional[ProductMemoryEntry]:
+        if not cat:
+            return None
+        state = self.get(cat)
+        if not state.recent_products:
+            return None
+        for entry in state.recent_products:
+            if entry.confidence >= min_confidence:
+                return entry
+        # return most recent even if below threshold
+        return state.recent_products[0]
+
+    def get_last_product(self, cat: Optional[str], *, min_confidence: float = 0.0) -> Optional[Dict[str, Any]]:
+        if not cat:
+            return None
+        entry = self.get_last_product_entry(cat, min_confidence=min_confidence)
+        if not entry:
+            return None
+        return dict(entry.product)
+
     def last_k_text(self, cat: str, k: int) -> str:
         state = self.get(cat)
         return "\n".join(f"{turn.role}: {turn.text}" for turn in state.turns[-k:])
@@ -153,4 +229,4 @@ class Memory:
         return "\n".join(f"{turn.role}: {turn.text}" for turn in state.turns)
 
 
-__all__ = ["Turn", "CatState", "Memory"]
+__all__ = ["Turn", "CatState", "ProductMemoryEntry", "Memory"]

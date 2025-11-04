@@ -151,6 +151,7 @@ OPTION_NORMALIZATION = {
     "moisturizer": "Moisturizer",
     "serum": "Serum",
     "lip balm": "Lip Balm",
+    "lipbalm": "Lip Balm",
     "lip mask": "Lip Mask",
     "lip gloss": "Lip Gloss",
     "lip oil": "Lip Oil",
