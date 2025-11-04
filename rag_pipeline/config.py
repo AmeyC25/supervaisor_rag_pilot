@@ -10,6 +10,9 @@ MODEL_EMBED = "text-embedding-3-small"
 MODEL_SMALL = "gpt-4o-mini"
 MODEL_MAIN = "gpt-4o"
 MODEL_AUDIO = "gpt-4o-audio-preview"
+MODEL_SUMMARY = MODEL_SMALL
+
+USE_UNIFIED_CONTROLLER = os.getenv("USE_UNIFIED_CONTROLLER", "false").lower() == "true"
 
 MAX_PROMPT_TOKENS = 4096
 SUMMARIZE_THRESHOLD_TOKENS = 1024
@@ -56,6 +59,8 @@ __all__ = [
     "MODEL_EMBED",
     "MODEL_SMALL",
     "MODEL_MAIN",
+    "MODEL_SUMMARY",
+    "MODEL_AUDIO",
     "MAX_PROMPT_TOKENS",
     "SUMMARIZE_THRESHOLD_TOKENS",
     "RAW_TURNS_KEPT",
@@ -64,6 +69,7 @@ __all__ = [
     "TOPK_RETRIEVE",
     "TOPK_PASSAGES",
     "PIPELINE_LOG_LEVEL",
+    "USE_UNIFIED_CONTROLLER",
     "ModelConfig",
     "model_config",
 ]

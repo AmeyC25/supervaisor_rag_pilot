@@ -7,7 +7,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple, Set
+from typing import Any, Callable, Dict, List, Optional, Tuple, Set, Sequence
 
 import numpy as np
 
@@ -25,6 +25,7 @@ from .config import (
     TOPK_PASSAGES,
     TOPK_RETRIEVE,
     PIPELINE_LOG_LEVEL,
+    USE_UNIFIED_CONTROLLER,
     model_config,
 )
 from .index import Doc, EnhancedVectorIndex
@@ -40,6 +41,7 @@ from .tools import tool_executor, tool_registry
 from .utils import token_count, cosine
 from .recommendation_system import ProductRecommendationSystem
 from .canvas_agent import generate_canvas_spec
+from .unified_classifier import UnifiedClassifier
 
 
 CONTEXT_REUSE_SIM_THRESHOLD = 0.78
@@ -71,32 +73,126 @@ NON_INFORMATIVE_TOKENS: Set[str] = {
     "suggest",
     "suggestions",
     "help",
-    "shampoo",
-    "conditioner",
-    "serum",
-    "cleanser",
-    "moisturizer",
-    "moisturiser",
-    "lotion",
-    "cream",
-    "mask",
-    "toner",
-    "essence",
-    "oil",
-    "spray",
-    "mist",
-    "scrub",
-    "lipstick",
-    "concealer",
-    "foundation",
-    "palette",
-    "primer",
+    "dry",
+    "scalp",
+    "itch",
+    "itchy",
+    "hydration",
+    "hydrating",
+    "sensitive",
+    "sensitivity",
     "something",
     "anything",
     "thing",
     "items",
     "item",
     "please",
+}
+
+GENERIC_PRODUCT_TOKENS: Set[str] = {
+    "skincare",
+    "skin",
+    "haircare",
+    "hair",
+    "makeup",
+    "cosmetics",
+    "fragrance",
+    "perfume",
+    "cologne",
+    "shampoo",
+    "conditioner",
+    "serum",
+    "cleanser",
+    "toner",
+    "essence",
+    "mask",
+    "scrub",
+    "cream",
+    "lotion",
+    "moisturizer",
+    "moisturiser",
+    "oil",
+    "balm",
+    "spray",
+    "mist",
+    "gel",
+    "wash",
+    "body",
+    "face",
+    "blush",
+    "bronzer",
+    "highlighter",
+    "foundation",
+    "concealer",
+    "powder",
+    "palette",
+    "eyeshadow",
+    "lipstick",
+    "lip",
+    "lips",
+    "lipgloss",
+    "lipstain",
+    "liner",
+    "mascara",
+    "primer",
+    "brow",
+    "kit",
+    "set",
+}
+
+ACKNOWLEDGEMENT_TOKENS: Set[str] = {
+    "yes",
+    "yeah",
+    "yep",
+    "yup",
+    "sure",
+    "ok",
+    "okay",
+    "alright",
+    "cool",
+    "great",
+    "thanks",
+    "thank",
+    "thankyou",
+    "awesome",
+    "sounds",
+    "good",
+    "perfect",
+    "fine",
+    "yess",
+    "indeed",
+    "pls",
+    "please",
+}
+
+ACKNOWLEDGEMENT_PHRASES: Set[str] = {
+    "yes",
+    "yes please",
+    "yes sure",
+    "yes thanks",
+    "yes thank you",
+    "yeah",
+    "yeah please",
+    "yeah sure",
+    "yep",
+    "yep thanks",
+    "yup",
+    "sure",
+    "sure thanks",
+    "ok",
+    "ok thanks",
+    "okay",
+    "okay thanks",
+    "alright",
+    "sounds good",
+    "sounds great",
+    "sounds perfect",
+    "great",
+    "great thanks",
+    "thank you",
+    "thanks",
+    "cool",
+    "cool thanks",
 }
 
 DEFAULT_OPTION_THRESHOLD = 0.45
@@ -198,13 +294,13 @@ class EnhancedPipeline:
         except (FileNotFoundError, json.JSONDecodeError):
             self.store_json = {}
         self.query_stopwords = self._load_query_stopwords()
-        self.product_lookup_entries = self._build_product_lookup_entries()
         self.clarification_templates = self._build_clarification_templates()
         self.preference_labels = self._build_preference_labels()
         self.active_clarification: Optional[ClarificationFlowState] = None
         self.option_embedding_cache: Dict[str, np.ndarray] = {}
         self.preference_matchers = self._prepare_preference_matchers()
         self.placement_index = self._build_placement_index()
+        self.unified_classifier: Optional[UnifiedClassifier] = UnifiedClassifier() if USE_UNIFIED_CONTROLLER else None
 
     def _normalize_category_key(self, value: Optional[str]) -> Optional[str]:
         if not value:
@@ -246,6 +342,365 @@ class EnhancedPipeline:
         if score <= 0:
             return 0.0
         return min(1.0, score / DIRECT_MATCH_HIGH_SCORE)
+
+    def _is_generic_query_tokens(self, tokens: Sequence[str]) -> bool:
+        candidate_tokens: List[str] = []
+        for tok in tokens:
+            if not tok:
+                continue
+            if tok in self.query_stopwords:
+                continue
+            candidate_tokens.append(tok)
+        if not candidate_tokens:
+            return False
+        for tok in candidate_tokens:
+            if tok not in GENERIC_PRODUCT_TOKENS and tok not in NON_INFORMATIVE_TOKENS:
+                return False
+        return True
+
+    @staticmethod
+    def _recommendation_key(product: Dict[str, Any]) -> Optional[str]:
+        sku = str(
+            product.get("sku")
+            or product.get("SKU")
+            or product.get("product_id")
+            or product.get("id")
+            or ""
+        ).strip()
+        if sku:
+            return sku.lower()
+        title = str(product.get("title") or product.get("name") or "").strip().lower()
+        brand = str(product.get("brand") or "").strip().lower()
+        if title or brand:
+            return f"{brand}::{title}"
+        try:
+            return json.dumps(product, sort_keys=True)
+        except Exception:
+            return str(id(product))
+
+    def _resolve_direct_product(
+        self,
+        signals: Dict[str, Any],
+        user_query: str,
+        category_hint: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        queries: List[str] = []
+        sku_hint = signals.get("sku")
+        title_hint = str(signals.get("title") or "").strip()
+        brand_hint = str(signals.get("brand") or "").strip()
+        if sku_hint:
+            queries.append(str(sku_hint))
+        if title_hint and brand_hint:
+            queries.append(f"{brand_hint} {title_hint}")
+        if title_hint:
+            queries.append(title_hint)
+        if brand_hint and not title_hint:
+            queries.append(brand_hint)
+        queries.append(user_query)
+
+        normalized_sku = str(sku_hint or "").strip().lower()
+        seen_queries: Set[str] = set()
+
+        for raw_query in queries:
+            query = (raw_query or "").strip()
+            if not query:
+                continue
+            key = query.lower()
+            if key in seen_queries:
+                continue
+            seen_queries.add(key)
+
+            for candidate in self._lookup_product_via_tool(query, category_hint, num_results=5):
+                candidate_sku = str(candidate.get("sku") or candidate.get("id") or "").strip().lower()
+                candidate_title = str(candidate.get("title") or candidate.get("name") or "").strip().lower()
+                candidate_brand = str(candidate.get("brand") or "").strip().lower()
+
+                if normalized_sku and candidate_sku == normalized_sku:
+                    return candidate
+                if title_hint and title_hint.lower() in candidate_title:
+                    if not brand_hint or not candidate_brand or brand_hint.lower() in candidate_brand:
+                        return candidate
+                if brand_hint and not title_hint and brand_hint.lower() in candidate_brand:
+                    return candidate
+                if not normalized_sku and not title_hint and not brand_hint:
+                    return candidate
+        return None
+
+    def _apply_direct_product_selection(
+        self,
+        product: Dict[str, Any],
+        category_hint: Optional[str],
+        confidence: float,
+        metrics: Dict[str, Any],
+        current_category: Optional[str],
+        require_confirmation: bool = False,
+        source: str = "controller",
+    ) -> Tuple[Optional[str], float]:
+        resolved_category = self._category_for_memory(product.get("category")) or self._category_for_memory(category_hint)
+        confidence = max(0.0, min(1.0, confidence))
+        score = confidence * DIRECT_MATCH_HIGH_SCORE
+
+        if require_confirmation or confidence < 0.75:
+            metrics["candidate_product_info"] = product
+            metrics["candidate_product_score"] = score
+            metrics["candidate_product_category"] = resolved_category
+            metrics.pop("direct_product_info", None)
+            metrics.pop("direct_product_category", None)
+            metrics.pop("direct_product_match", None)
+        else:
+            metrics.pop("candidate_product_info", None)
+            metrics.pop("candidate_product_score", None)
+            metrics.pop("candidate_product_category", None)
+            metrics["direct_product_match"] = True
+            metrics["direct_product_info"] = product
+            if resolved_category and resolved_category != "general":
+                metrics["direct_product_category"] = resolved_category
+                current_category = resolved_category
+            if resolved_category:
+                metrics["recent_category"] = resolved_category
+            metrics["clarification_completed"] = True
+            metrics["controller_requested_clarification"] = False
+            metrics["direct_product_confidence"] = confidence
+            if resolved_category and resolved_category != "general":
+                self.memory.set_last_product(
+                    resolved_category,
+                    product,
+                    confidence=self._score_to_confidence(score),
+                    source=source,
+                )
+        return current_category, max(confidence, metrics.get("controller_category_confidence") or 0.0)
+
+    def _looks_like_direct_product_request(self, user_q: str) -> bool:
+        if not user_q:
+            return False
+        lowered = user_q.lower()
+        triggers = [
+            "do you have",
+            "have you got",
+            "looking for",
+            "searching for",
+            "trying to find",
+            "want",
+            "need",
+            "show me",
+            "get me",
+            "find me",
+        ]
+        if not any(trigger in lowered for trigger in triggers):
+            return False
+        tokens = [tok for tok in re.findall(r"[a-z0-9]+", lowered) if tok not in NON_INFORMATIVE_TOKENS]
+        return len(tokens) >= 2
+
+    def _is_detail_followup_query(self, user_q: str) -> bool:
+        if not user_q:
+            return False
+        lowered = user_q.strip().lower()
+        if not lowered:
+            return False
+        detail_keywords = [
+            "price",
+            "cost",
+            "how much",
+            "discount",
+            "sale",
+            "deal",
+            "rating",
+            "ratings",
+            "review",
+            "reviews",
+            "ingredient",
+            "ingredients",
+            "benefit",
+            "benefits",
+            "usage",
+            "use it",
+            "apply it",
+            "how to apply",
+            "how to use",
+            "size",
+            "ml",
+            "oz",
+            "available",
+            "stock",
+            "shade",
+            "color options",
+        ]
+        return any(keyword in lowered for keyword in detail_keywords)
+
+    def _is_acknowledgement(self, user_q: str) -> bool:
+        if not user_q:
+            return False
+        lowered = user_q.strip().lower()
+        if not lowered:
+            return False
+        if lowered in ACKNOWLEDGEMENT_PHRASES:
+            return True
+        tokens = re.findall(r"[a-z0-9']+", lowered)
+        if not tokens:
+            return False
+        for tok in tokens:
+            if tok not in ACKNOWLEDGEMENT_TOKENS:
+                return False
+        return True
+
+    def _ensure_recommendation_coverage(
+        self,
+        base: Sequence[Dict[str, Any]],
+        user_query: str,
+        category: Optional[str],
+        minimum: int,
+    ) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+
+        def add_items(items: Sequence[Dict[str, Any]]) -> None:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                key = self._recommendation_key(item)
+                if key is None:
+                    continue
+                title_text = str(item.get("title") or item.get("name") or "").strip()
+                brand_text = str(item.get("brand") or "").strip()
+                if not title_text and not brand_text:
+                    continue
+                if key in seen:
+                    continue
+                seen.add(key)
+                results.append(item if item in base else dict(item))
+
+        add_items(base)
+        if len(results) >= minimum:
+            return results
+
+        if rec_system is None:
+            return results
+
+        normalized_category = self._category_for_memory(category)
+        fetch_targets: List[Optional[str]] = [normalized_category]
+        if normalized_category and normalized_category != "general":
+            fetch_targets.append(None)
+
+        request_size = max(minimum * 2, minimum + 3)
+        for target in fetch_targets:
+            try:
+                extra = rec_system.get_recommendations(
+                    user_query=user_query,
+                    num_recommendations=request_size,
+                    fast_mode=True,
+                    category=target,
+                )
+            except Exception as exc:
+                logger.debug("recommendation expansion failed category=%s error=%s", target, exc)
+                continue
+            add_items(extra.get("recommendations") or [])
+            if len(results) >= minimum:
+                break
+
+        return results
+
+    @staticmethod
+    def _default_section_for_category(category: Optional[str]) -> Optional[str]:
+        mapping = {
+            "haircare": "F1-HAIRCARE",
+            "skincare": "F1-SKINCARE",
+            "makeup": "F1-MAKEUP",
+            "fragrance": "F1-FRAGRANCE",
+        }
+        return mapping.get((category or "").lower())
+
+    def _enforce_display_canvas(
+        self,
+        canvas_spec: Optional[Dict[str, Any]],
+        recommendations: List[Dict[str, Any]],
+        category: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        if not recommendations:
+            return canvas_spec
+
+        highlighted: List[Dict[str, Any]] = []
+        seen_highlight: Set[str] = set()
+        for rec in recommendations:
+            sku_raw = rec.get("sku") or rec.get("SKU") or rec.get("product_id")
+            if sku_raw:
+                sku_str = str(sku_raw)
+            else:
+                key = self._recommendation_key(rec)
+                sku_str = key if key else f"item-{len(highlighted) + 1}"
+            if sku_str in seen_highlight:
+                continue
+            seen_highlight.add(sku_str)
+            item = {"sku": sku_str}
+            placement = self.placement_index.get(sku_str)
+            if placement:
+                item["position"] = placement.get("position")
+                item["label"] = placement.get("position_label")
+            highlighted.append(item)
+            if len(highlighted) >= 5:
+                break
+
+        fallback_props: Dict[str, Any] = {
+            "section_id": self._default_section_for_category(category) or "F1-SKINCARE",
+            "highlighted": highlighted[:5],
+        }
+
+        if not isinstance(canvas_spec, dict):
+            return {"component": "Display", "props": fallback_props}
+
+        component = canvas_spec.get("component")
+        props = canvas_spec.setdefault("props", {})
+        if not isinstance(props, dict):
+            props = {}
+            canvas_spec["props"] = props
+
+        existing_highlighted = props.get("highlighted")
+        if (
+            component != "Display"
+            or not isinstance(existing_highlighted, list)
+            or len(existing_highlighted) < min(len(highlighted), 5)
+        ):
+            return {"component": "Display", "props": fallback_props}
+
+        if "section_id" not in props or not props["section_id"]:
+            props["section_id"] = fallback_props["section_id"]
+
+        return canvas_spec
+
+    def _controller_conversation_summary(self, limit: int = 6) -> str:
+        history = self.memory.conversation_history[-limit:]
+        if not history:
+            return "No prior conversation."
+        lines: List[str] = []
+        for turn in reversed(history):
+            role = turn.get("role", "")
+            text = turn.get("text", "")
+            lines.append(f"{role}: {text}")
+        return "\n".join(lines)
+
+    def _controller_preference_snapshot(self) -> Dict[str, Dict[str, str]]:
+        snapshot: Dict[str, Dict[str, str]] = {}
+        for cat, state in self.memory.by_cat.items():
+            if getattr(state, "preferences", None):
+                snapshot[cat] = dict(state.preferences)
+        return snapshot
+
+    def _controller_recent_product_titles(self, limit: int = 4) -> List[str]:
+        titles: List[str] = []
+        for state in self.memory.by_cat.items():
+            cat, cat_state = state
+            for entry in getattr(cat_state, "recent_products", []):
+                title = (
+                    entry.product.get("title")
+                    or entry.product.get("name")
+                    or entry.product.get("sku")
+                )
+                if title and title not in titles:
+                    titles.append(title)
+                if len(titles) >= limit:
+                    break
+            if len(titles) >= limit:
+                break
+        return titles
 
     def _build_clarification_templates(self) -> Dict[str, List[Dict[str, Any]]]:
         templates: Dict[str, List[Dict[str, Any]]] = {}
@@ -511,12 +966,50 @@ class EnhancedPipeline:
         if not products:
             return
 
+        def extract_product_phrases(product: Dict[str, Any]) -> Set[str]:
+            phrases: Set[str] = set()
+
+            def add_text(value: Any) -> None:
+                if not value:
+                    return
+                raw = str(value).lower()
+                for fragment in re.split(r"[\n,;/|]+", raw):
+                    fragment = fragment.strip()
+                    if not fragment:
+                        continue
+                    normalized = re.sub(r"[^a-z0-9 ]+", " ", fragment).strip()
+                    if not normalized:
+                        continue
+                    if 0 < len(normalized.split()) <= 6:
+                        phrases.add(normalized)
+                    for token in normalized.split():
+                        if len(token) >= 3:
+                            phrases.add(token)
+
+            add_text(product.get("title"))
+            add_text(product.get("name"))
+            add_text(product.get("product_type"))
+            add_text(product.get("category"))
+            add_text(product.get("brand"))
+            for tag in product.get("tags") or []:
+                add_text(tag)
+            for feature in product.get("features") or []:
+                add_text(feature)
+            metadata = product.get("metadata") or {}
+            for field in ("features", "benefits"):
+                for value in metadata.get(field) or []:
+                    add_text(value)
+            add_text(product.get("description"))
+            add_text(product.get("meta_keywords"))
+
+            return {phrase for phrase in phrases if phrase}
+
         for product in products:
             cat_key = self._category_for_memory(product.get("category"))
             if cat_key == "general" or cat_key not in matchers:
                 continue
 
-            descriptors = self._extract_product_phrases(product)
+            descriptors = extract_product_phrases(product)
             if not descriptors:
                 continue
 
@@ -745,233 +1238,72 @@ class EnhancedPipeline:
         stopwords.update(fallback_words)
         return stopwords
 
-    def _tokenize_lookup(self, text: Any) -> Set[str]:
-        tokens: Set[str] = set()
-        if not text:
-            return tokens
-        raw = str(text).lower()
-        for token in re.findall(r"[a-z0-9]+", raw):
-            if token and token not in self.query_stopwords:
-                tokens.add(token)
-        return tokens
-
-    def _build_product_lookup_entries(self) -> List[Dict[str, Any]]:
-        products = (self.store_json or {}).get("products", [])
-        entries: List[Dict[str, Any]] = []
-        for product in products:
-            if not isinstance(product, dict):
-                continue
-            brand_raw = product.get("brand")
-            product_type_raw = product.get("product_type")
-            title_raw = product.get("title")
-            brand = str(brand_raw or "").strip().lower()
-            product_type = str(product_type_raw or "").strip().lower()
-            title = str(title_raw or "").strip().lower()
-            searchable_parts: List[str] = []
-            for field_value in (title_raw, brand_raw, product_type_raw):
-                if field_value:
-                    searchable_parts.append(str(field_value))
-            phrases: Set[str] = set()
-            if title:
-                phrases.add(re.sub(r"\s+", " ", title))
-            if brand and product_type:
-                phrases.add(f"{brand} {product_type}")
-            if brand and title:
-                phrases.add(f"{brand} {title}")
-            tokens = set()
-            tokens.update(self._tokenize_lookup(title))
-            tokens.update(self._tokenize_lookup(brand))
-            tokens.update(self._tokenize_lookup(product_type))
-            tags = product.get("tags") or []
-            for tag in tags:
-                if tag:
-                    searchable_parts.append(str(tag))
-                    tokens.update(self._tokenize_lookup(tag))
-            metadata = product.get("metadata") or {}
-            for field in ("features", "benefits"):
-                values = metadata.get(field) or []
-                for value in values:
-                    searchable_parts.append(str(value))
-                    tokens.update(self._tokenize_lookup(value))
-            description = product.get("description")
-            if description:
-                searchable_parts.append(str(description))
-            tokens.update(self._tokenize_lookup(product.get("category")))
-            meta_keywords = product.get("meta_keywords")
-            if meta_keywords:
-                searchable_parts.append(str(meta_keywords))
-                tokens.update(self._tokenize_lookup(meta_keywords))
-            haystack = re.sub(r"\s+", " ", " ".join(str(part) for part in searchable_parts).lower())
-            entries.append(
-                {
-                    "product": product,
-                    "brand": brand,
-                    "product_type": product_type,
-                    "title": title,
-                    "tokens": tokens,
-                    "phrases": {phrase for phrase in phrases if phrase},
-                    "haystack": haystack,
-                }
-            )
-        return entries
-
-    def _extract_product_phrases(self, product: Dict[str, Any]) -> Set[str]:
-        phrases: Set[str] = set()
-
-        def add(text: Any) -> None:
-            if not text:
-                return
-            raw = str(text).lower()
-            for fragment in re.split(r"[\n,;/|]+", raw):
-                fragment = fragment.strip()
-                if not fragment:
-                    continue
-                normalized = re.sub(r"[^a-z0-9 ]+", " ", fragment).strip()
-                if not normalized:
-                    continue
-                words = normalized.split()
-                if 0 < len(words) <= 6:
-                    phrases.add(normalized)
-                for word in words:
-                    if len(word) >= 3:
-                        phrases.add(word)
-
-        add(product.get("title"))
-        add(product.get("product_type"))
-        add(product.get("category"))
-        add(product.get("brand"))
-        for tag in product.get("tags") or []:
-            add(tag)
-        for feature in product.get("features") or []:
-            add(feature)
-        for benefit in product.get("benefits") or []:
-            add(benefit)
-        meta_keywords = product.get("meta_keywords")
-        if meta_keywords:
-            add(meta_keywords)
-
-        return {phrase for phrase in phrases if phrase}
-
-    def _find_direct_product_match(self, query: str) -> Optional[Tuple[Dict[str, Any], float]]:
-        """
-        Return the best matching product together with a relevance score.
-        Higher scores represent stronger evidence that the user asked for that product.
-        """
-        if not query:
-            return None
-
-        if not self.product_lookup_entries:
-            return None
-
-        normalized = re.sub(r"[^a-z0-9\s]+", " ", query.lower())
-        tokens = [token for token in normalized.split() if token]
-        if not tokens:
-            return None
-
-        keywords = [
-            tok
-            for tok in tokens
-            if tok not in self.query_stopwords and tok not in NON_INFORMATIVE_TOKENS
-        ]
-        if len(keywords) < 1:
-            return self._fallback_direct_product_match(normalized, tokens)
-
-        keyword_set = set(keywords)
-        normalized_query_text = re.sub(r"\s+", " ", normalized).strip()
-        best_entry: Optional[Dict[str, Any]] = None
-        best_score = 0.0
-
-        for entry in self.product_lookup_entries:
-            tokens = entry.get("tokens") or set()
-            if not tokens:
-                continue
-
-            token_hits = len(tokens.intersection(keyword_set))
-            brand = entry.get("brand")
-            product_type = entry.get("product_type")
-            score = token_hits * 2.0
-
-            if brand and brand in keyword_set:
-                score += 3.0
-            if product_type and product_type in keyword_set:
-                score += 2.0
-
-            phrases = entry.get("phrases") or set()
-            phrase_hits = 0
-            for phrase in phrases:
-                if phrase and phrase in normalized_query_text:
-                    phrase_hits += 1
-                    score += max(4.0, len(phrase.split()) * 1.5)
-
-            haystack = entry.get("haystack", "")
-            if haystack:
-                joined_query = " ".join(keywords)
-                is_specific_query = len(keywords) > 1 or (joined_query and len(joined_query) > 10)
-                if is_specific_query and joined_query and joined_query in haystack:
-                    score += max(5.0, len(joined_query.split()))
-                else:
-                    match_count = sum(1 for token in keyword_set if token in haystack)
-                    score += match_count * 0.5
-
-            if brand and token_hits == 0 and phrase_hits == 0 and brand not in keyword_set:
-                continue
-
-            if score > best_score:
-                best_score = score
-                best_entry = entry
-
-        threshold = max(4.0, len(keywords) + 1.0)
-        if best_entry and best_score >= threshold:
-            match = dict(best_entry["product"])
-            match["_match_reason"] = match.get("_match_reason") or f"lookup_score:{best_score:.2f}"
-            match["_match_score"] = best_score
-            return match, best_score
-
-        return self._fallback_direct_product_match(normalized_query_text, tokens)
-
-    def _fallback_direct_product_match(
+    def _lookup_product_via_tool(
         self,
-        normalized_query_text: str,
-        tokens: List[str],
-    ) -> Optional[Tuple[Dict[str, Any], float]]:
-        """Attempt a looser match when meaningful keywords are absent."""
-        query = normalized_query_text.strip()
-        if not query:
-            return None
+        query: str,
+        category_hint: Optional[str] = None,
+        num_results: int = 5,
+    ) -> List[Dict[str, Any]]:
+        if not query or rec_system is None:
+            return []
+        try:
+            response = rec_system.get_recommendations(
+                user_query=query,
+                num_recommendations=max(1, num_results),
+                fast_mode=True,
+                category=category_hint,
+            )
+        except Exception as exc:
+            logger.debug("direct_product: tool lookup failed query=%s error=%s", query, exc)
+            return []
+        recs = response.get("recommendations") or []
+        return [rec for rec in recs if isinstance(rec, dict)]
 
-        best_entry: Optional[Dict[str, Any]] = None
-        best_score = 0.0
+    def _resolve_direct_product(
+        self,
+        signals: Dict[str, Any],
+        user_query: str,
+        category_hint: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        queries: List[str] = []
+        sku_hint = signals.get("sku")
+        title_hint = str(signals.get("title") or "").strip()
+        brand_hint = str(signals.get("brand") or "").strip()
+        if sku_hint:
+            queries.append(str(sku_hint))
+        if title_hint and brand_hint:
+            queries.append(f"{brand_hint} {title_hint}")
+        if title_hint:
+            queries.append(title_hint)
+        if brand_hint and not title_hint:
+            queries.append(brand_hint)
+        queries.append(user_query)
 
-        for entry in self.product_lookup_entries:
-            brand = entry.get("brand") or ""
-            product_type = entry.get("product_type") or ""
-            title = entry.get("title") or ""
-            haystack = entry.get("haystack") or ""
+        seen_queries: Set[str] = set()
+        normalized_sku = str(sku_hint or "").strip().lower()
+        for raw_query in queries:
+            query = (raw_query or "").strip()
+            if not query:
+                continue
+            key = query.lower()
+            if key in seen_queries:
+                continue
+            seen_queries.add(key)
 
-            score = 0.0
-            if title and query in title:
-                score += max(5.0, len(query.split()))
-            if brand and brand in query:
-                score += 3.0
-            if product_type and product_type in query:
-                score += 2.0
+            for candidate in self._lookup_product_via_tool(query, category_hint, num_results=5):
+                candidate_sku = str(candidate.get("sku") or candidate.get("id") or "").strip().lower()
+                candidate_title = str(candidate.get("title") or candidate.get("name") or "").strip().lower()
+                candidate_brand = str(candidate.get("brand") or "").strip().lower()
 
-            if haystack and query in haystack:
-                score += max(4.0, len(query.split()) * 1.5)
-            else:
-                match_count = sum(1 for token in tokens if token and token in haystack)
-                score += match_count * 0.5
-
-            if score > best_score:
-                best_score = score
-                best_entry = entry
-
-        if best_entry and best_score >= 3.5:
-            match = dict(best_entry["product"])
-            match["_match_reason"] = match.get("_match_reason") or f"fallback_score:{best_score:.2f}"
-            match["_match_score"] = best_score
-            return match, best_score
-
+                if normalized_sku and candidate_sku == normalized_sku:
+                    return candidate
+                if title_hint and title_hint.lower() in candidate_title:
+                    if not brand_hint or not candidate_brand or brand_hint.lower() in candidate_brand:
+                        return candidate
+                if brand_hint and not title_hint and brand_hint.lower() in candidate_brand:
+                    return candidate
+                if not normalized_sku and not title_hint and not brand_hint:
+                    return candidate
         return None
 
     def _rank_products_by_name_similarity(
@@ -1365,6 +1697,8 @@ class EnhancedPipeline:
         ]
         if any(keyword in lowered for keyword in keywords):
             return True
+        if self._looks_like_direct_product_request(lowered):
+            return True
         return lowered.endswith("?") or (len(lowered.split()) >= 7 and "product" in lowered)
 
     def _clarification_question_payload(self, question: ClarificationQuestion) -> Dict[str, Any]:
@@ -1478,6 +1812,11 @@ class EnhancedPipeline:
                 self.active_clarification.category,
                 self.active_clarification.awaiting_index,
             )
+            if (
+                self.active_clarification.awaiting_index is not None
+                and self.active_clarification.awaiting_index > 0
+            ):
+                self.active_clarification.current_index = len(self.active_clarification.questions)
         self.active_clarification = None
 
     def _handle_active_clarification_answer(
@@ -1529,12 +1868,54 @@ class EnhancedPipeline:
             response = self._ask_next_clarification_question(flow, request_id, t_start, stream_callback)
             return ClarificationAnswerResult(response=response)
 
-        self.memory.set_preference(flow.category, question.topic, answer_clean)
+        skip_preference_store = False
+        if question.topic == "candidate_product_confirm":
+            candidate_product = flow.metrics.get("candidate_product_info")
+            normalized_answer = answer_clean.lower()
+            positive_tokens = {"yes", "y", "yeah", "yep", "sure", "correct", "affirmative"}
+            negative_tokens = {"no", "n", "nope", "nah", "negative"}
+            answer_first_word = normalized_answer.split()[0] if normalized_answer else ""
+            positive_hit = normalized_answer in positive_tokens or answer_first_word in positive_tokens
+            negative_hit = normalized_answer in negative_tokens or answer_first_word in negative_tokens
+            if candidate_product and positive_hit:
+                target_cat = self._category_for_memory(candidate_product.get("category")) or flow.category
+                flow.metrics["direct_product_match"] = True
+                flow.metrics["direct_product_info"] = candidate_product
+                if target_cat and target_cat != "general":
+                    flow.metrics["direct_product_category"] = target_cat
+                flow.metrics["clarification_completed"] = True
+                flow.metrics.pop("candidate_product_info", None)
+                flow.metrics.pop("candidate_product_score", None)
+                flow.metrics.pop("candidate_product_category", None)
+                flow.answers[question.topic] = answer_clean
+                flow.awaiting_index = None
+                flow.current_index = len(flow.questions)
+                self._cancel_active_clarification()
+                logger.info(
+                    "req_id=%s clarification: candidate confirmed category=%s",
+                    request_id,
+                    target_cat,
+                )
+                return ClarificationAnswerResult(
+                    new_query=flow.original_query,
+                    classification_override=(target_cat, 0.95, flow.metrics.copy()),
+                    resume_category=target_cat,
+                    preference_summary=None,
+                )
+            elif negative_hit:
+                flow.metrics.pop("candidate_product_info", None)
+                flow.metrics.pop("candidate_product_score", None)
+                flow.metrics.pop("candidate_product_category", None)
+            skip_preference_store = True
+
+        if not skip_preference_store:
+            self.memory.set_preference(flow.category, question.topic, answer_clean)
         flow.answers[question.topic] = answer_clean
         flow.awaiting_index = None
-        topics = flow.metrics.setdefault("preference_topics", [])
-        if question.topic not in topics:
-            topics.append(question.topic)
+        if not skip_preference_store:
+            topics = flow.metrics.setdefault("preference_topics", [])
+            if question.topic not in topics:
+                topics.append(question.topic)
 
         logger.debug(
             "clarification: captured answer topic=%s value=%s category=%s",
@@ -1770,54 +2151,15 @@ class EnhancedPipeline:
 
         if self.active_clarification is not None:
             return False
-        metrics.pop("direct_product_match", None)
-        metrics.pop("direct_product_info", None)
-        metrics.pop("direct_product_category", None)
-        metrics.pop("direct_product_score", None)
-
-        normalized_query = user_q.lower()
-        meaningful_tokens = [
-            tok
-            for tok in re.findall(r"[a-z0-9]+", normalized_query)
-            if tok not in NON_INFORMATIVE_TOKENS
-        ]
-
-        direct_match: Optional[Tuple[Dict[str, Any], float]] = None
-        if meaningful_tokens:
-            direct_match = self._find_direct_product_match(user_q)
-        else:
-            logger.debug("clarification: no direct match (query lacks informative tokens)")
-        if direct_match:
-            direct_product, direct_score = direct_match
-            metrics["direct_product_score"] = direct_score
-            if direct_score >= DIRECT_MATCH_HIGH_SCORE:
-                metrics["direct_product_match"] = True
-                metrics["direct_product_info"] = direct_product
-                product_category = self._category_for_memory(direct_product.get("category"))
-                if product_category and product_category != "general":
-                    metrics["direct_product_category"] = product_category
-                target_cat = product_category or self._category_for_memory(category)
-                if target_cat:
-                    self.memory.set_last_product(
-                        target_cat,
-                        direct_product,
-                        confidence=self._score_to_confidence(direct_score),
-                        source="direct_match",
-                    )
-                logger.debug(
-                    "clarification: skipping (direct_product_match title=%s score=%.2f)",
-                    direct_product.get("title"),
-                    direct_score,
-                )
-                return False
-            else:
-                metrics["candidate_product_info"] = direct_product
-                metrics["candidate_product_score"] = direct_score
-                logger.debug(
-                    "clarification: candidate product match title=%s score=%.2f (below threshold)",
-                    direct_product.get("title"),
-                    direct_score,
-                )
+        if metrics.get("controller_requested_clarification"):
+            logger.debug("clarification: requested_by_controller")
+            return True
+        if metrics.get("direct_product_match"):
+            logger.debug("clarification: skipping (direct_product_match existing)")
+            return False
+        if metrics.get("likely_followup_query"):
+            logger.debug("clarification: skipping (likely_followup_query)")
+            return False
 
         preference_topics = metrics.get("preference_topics") or []
         if isinstance(preference_topics, list) and len(preference_topics) >= MAX_CLARIFICATION_QUESTIONS:
@@ -1844,7 +2186,12 @@ class EnhancedPipeline:
             logger.debug("clarification: skipping (empty query)")
             return False
 
-        if not meaningful_tokens:
+        informative_tokens = [
+            tok
+            for tok in re.findall(r"[a-z0-9]+", user_q.lower())
+            if tok not in NON_INFORMATIVE_TOKENS
+        ]
+        if not informative_tokens:
             logger.debug("clarification: needed (no_informative_tokens)")
             return True
 
@@ -1874,7 +2221,18 @@ class EnhancedPipeline:
         }
 
         candidate_product = metrics.get("candidate_product_info")
-        if candidate_product and "candidate_product_confirm" not in answered_topics:
+        candidate_score = metrics.get("candidate_product_score", 0.0)
+        candidate_category = metrics.get("candidate_product_category")
+        normalized_cat = self._category_for_memory(category)
+        if (
+            candidate_product
+            and candidate_score >= DIRECT_MATCH_MEDIUM_SCORE
+            and candidate_category
+            and normalized_cat
+            and normalized_cat != "general"
+            and candidate_category == normalized_cat
+            and "candidate_product_confirm" not in answered_topics
+        ):
             title = candidate_product.get("title") or candidate_product.get("name") or candidate_product.get("sku") or "this product"
             brand = candidate_product.get("brand")
             if brand and brand.lower() not in title.lower():
@@ -1891,21 +2249,9 @@ class EnhancedPipeline:
                 )
             )
         
-        # FIX Issue 2: Check if query is a generic single-word category term
-        # These should always generate specific clarification questions
-        generic_category_terms = {
-            "shampoo", "conditioner", "serum", "cream", "lotion", "moisturizer",
-            "cleanser", "toner", "mask", "scrub", "oil", "essence", "spray",
-            "foundation", "lipstick", "eyeshadow", "mascara", "blush", "bronzer",
-            "perfume", "fragrance", "cologne", "makeup", "skincare", "haircare"
-        }
-        
-        # Normalize query to check if it's just a generic term (allowing for typos/variations)
+        # Detect generic queries (category/product type only) to force clarifications
         query_tokens = [tok for tok in re.findall(r"[a-z0-9]+", query_lower) if tok]
-        is_generic_query = (
-            len(query_tokens) == 1 
-            and any(generic in query_tokens[0] or query_tokens[0] in generic for generic in generic_category_terms)
-        )
+        is_generic_query = self._is_generic_query_tokens(query_tokens)
 
         if any(keyword in query_lower for keyword in ("serum", "essence")):
             answered_topics.add("product_focus")
@@ -2162,6 +2508,199 @@ class EnhancedPipeline:
 
         return best_match
 
+    def _prepare_followup_context(
+        self,
+        category: Optional[str],
+        metrics: Dict[str, Any],
+        confidence: float,
+        request_id: str,
+        user_query: str,
+    ) -> Tuple[Optional[str], Optional[Tuple[str, CachedToolContext, float, float]], Optional[CachedToolContext], float]:
+        """Populate direct-product context or cached tool context for follow-up queries."""
+
+        if not metrics.get("likely_followup_query"):
+            return category, None, None, confidence
+
+        normalized_current = self._category_for_memory(category)
+        entry_current: Optional["ProductMemoryEntry"] = None
+        if normalized_current and normalized_current != "general":
+            entry_current = self.memory.get_last_product_entry(
+                normalized_current, min_confidence=RECENT_PRODUCT_MIN_CONFIDENCE
+            )
+
+        followup_context: Optional[CachedToolContext] = None
+        reuse_decision: Optional[Tuple[str, CachedToolContext, float, float]] = None
+
+        direct_info = metrics.get("direct_product_info")
+        if isinstance(direct_info, dict):
+            inferred_cat = (
+                metrics.get("direct_product_category")
+                or self._category_for_memory(direct_info.get("category"))
+            )
+            if inferred_cat and inferred_cat != "general":
+                metrics["direct_product_category"] = inferred_cat
+                metrics["recent_category"] = inferred_cat
+                category = inferred_cat
+            metrics["direct_product_match"] = True
+            metrics["context_inherited"] = True
+            return category, None, None, confidence
+
+        if entry_current:
+            product = dict(entry_current.product)
+            metrics["direct_product_match"] = True
+            metrics["direct_product_info"] = product
+            metrics["direct_product_category"] = normalized_current
+            metrics["recent_category"] = normalized_current
+            metrics["direct_product_confidence"] = entry_current.confidence
+            metrics["context_inherited"] = True
+            category = normalized_current
+            confidence = max(confidence, entry_current.confidence)
+            logger.debug(
+                "req_id=%s stage=context_followup_last_product category=%s sku=%s confidence=%.2f",
+                request_id,
+                normalized_current,
+                product.get("sku"),
+                entry_current.confidence,
+            )
+            return category, None, None, confidence
+
+        # No direct info available; reset any stale references.
+        metrics["direct_product_match"] = False
+        metrics.pop("direct_product_info", None)
+        metrics.pop("direct_product_category", None)
+
+        most_recent: Optional[Tuple[str, "ProductMemoryEntry"]] = None
+        detail_followup = self._is_detail_followup_query(user_query)
+        for cat_key, state in self.memory.by_cat.items():
+            if not getattr(state, "recent_products", None):
+                continue
+            for entry in state.recent_products:
+                if most_recent is None or entry.timestamp > most_recent[1].timestamp:
+                    most_recent = (cat_key, entry)
+                break
+
+        if detail_followup and most_recent:
+            recent_cat, recent_entry = most_recent
+            if recent_cat and recent_cat != "general" and recent_entry:
+                product_copy = dict(recent_entry.product)
+                metrics["controller_direct_candidate"] = metrics.get("controller_direct_candidate", False)
+                cat, confidence = self._apply_direct_product_selection(
+                    product_copy,
+                    recent_cat,
+                    recent_entry.confidence,
+                    metrics,
+                    recent_cat,
+                    require_confirmation=False,
+                    source="memory_followup",
+                )
+                metrics["context_inherited"] = True
+                metrics["recent_category"] = recent_cat
+                return cat, None, None, max(confidence, recent_entry.confidence)
+
+        candidate_cats: List[Optional[str]] = []
+
+        def add_candidate(value: Optional[str]) -> None:
+            norm = self._category_for_memory(value)
+            if norm and norm != "general" and norm not in candidate_cats:
+                candidate_cats.append(norm)
+
+        add_candidate(self.memory.get_last_user_category())
+        add_candidate(metrics.get("recent_category"))
+        add_candidate(metrics.get("direct_product_category"))
+        add_candidate(normalized_current)
+        for cat_key in self.memory.by_cat.keys():
+            add_candidate(cat_key)
+
+        deduped_candidates: List[str] = []
+        seen: Set[str] = set()
+        for candidate in candidate_cats:
+            if not candidate or candidate in seen:
+                continue
+            seen.add(candidate)
+            deduped_candidates.append(candidate)
+
+        best_candidate: Optional[Tuple[str, "ProductMemoryEntry"]] = None
+        for candidate in deduped_candidates:
+            entry = self.memory.get_last_product_entry(
+                candidate, min_confidence=0.0
+            )
+            if not entry:
+                continue
+            if (entry.confidence >= RECENT_PRODUCT_MIN_CONFIDENCE or best_candidate is None) and (
+                best_candidate is None or entry.timestamp > best_candidate[1].timestamp
+            ):
+                best_candidate = (candidate, entry)
+
+        if best_candidate:
+            candidate, entry = best_candidate
+            product = dict(entry.product)
+            metrics["direct_product_match"] = True
+            metrics["direct_product_info"] = product
+            metrics["direct_product_category"] = candidate
+            metrics["recent_category"] = candidate
+            metrics["direct_product_confidence"] = entry.confidence
+            metrics["context_inherited"] = True
+            category = candidate
+            confidence = max(confidence, entry.confidence, 0.85)
+            self.memory.set_last_product(
+                candidate,
+                product,
+                confidence=entry.confidence,
+                source="followup_memory",
+            )
+            logger.debug(
+                "req_id=%s stage=context_followup_memory category=%s sku=%s confidence=%.2f",
+                request_id,
+                candidate,
+                product.get("sku"),
+                entry.confidence,
+            )
+            return category, None, None, confidence
+
+        followup_context = self._get_followup_context(deduped_candidates)
+        if followup_context:
+            category = followup_context.category
+            metrics["context_inherited"] = True
+            metrics["recent_category"] = followup_context.category
+            metrics["reuse_similarity"] = 0.99
+            reuse_decision = (
+                followup_context.category,
+                followup_context,
+                0.99,
+                time.time() - followup_context.timestamp,
+            )
+            normalized_followup = self._category_for_memory(followup_context.category)
+            if (
+                normalized_followup
+                and normalized_followup != "general"
+                and followup_context.recommendations
+            ):
+                self.memory.set_last_product(
+                    normalized_followup,
+                    followup_context.recommendations[0],
+                    confidence=0.75,
+                    source="followup_tool",
+                )
+            logger.debug(
+                "req_id=%s stage=context_followup_forced category=%s products=%d",
+                request_id,
+                followup_context.category,
+                len(followup_context.recommendations),
+            )
+            return category, reuse_decision, followup_context, confidence
+
+        if normalized_current and normalized_current != "general":
+            metrics["recent_category"] = normalized_current
+            metrics["context_inherited"] = True
+            logger.debug(
+                "req_id=%s stage=context_followup_text_only category=%s",
+                request_id,
+                normalized_current,
+            )
+            return normalized_current, None, None, confidence
+
+        return category, None, None, confidence
+
     def _prefetch_primary_tool(self, category: Optional[str], user_query: str) -> Optional[Dict[str, Any]]:
         """Execute the primary recommendation tool ahead of the main LLM call.
 
@@ -2291,6 +2830,7 @@ class EnhancedPipeline:
                 stream_callback(token)
 
         preference_summary_from_flow: Optional[str] = None
+        clarification_result: Optional[ClarificationAnswerResult] = None
         classification_override: Optional[Tuple[str, float, Dict[str, Any]]] = None
         resumed_category: Optional[str] = None
 
@@ -2311,13 +2851,79 @@ class EnhancedPipeline:
                 classification_override = clarification_result.classification_override
             if clarification_result.resume_category:
                 resumed_category = clarification_result.resume_category
-            if clarification_result.preference_summary:
-                preference_summary_from_flow = clarification_result.preference_summary
+        if clarification_result and clarification_result.preference_summary:
+            preference_summary_from_flow = clarification_result.preference_summary
+
+        controller_payload: Optional[Dict[str, Any]] = None
+        controller_timings: Dict[str, float] = {}
+        controller_preferences: Dict[str, str] = {}
+        controller_followup = False
+        controller_meta: Dict[str, Any] = {}
+        intent_override: Optional[str] = None
+        controller_confidence: Optional[float] = None
+        controller_direct_candidate = False
+        controller_direct_confidence: Optional[float] = None
+        controller_direct_signals: Dict[str, Any] = {}
+        controller_needs_clarification: Optional[bool] = None
+        if self.unified_classifier:
+            summary = self._controller_conversation_summary()
+            pref_snapshot = self._controller_preference_snapshot()
+            recent_category_hint = self.memory.get_last_user_category()
+            product_titles = self._controller_recent_product_titles()
+            payload, controller_timings = self.unified_classifier.analyze(
+                user_q,
+                conversation_summary=summary,
+                recent_preferences=pref_snapshot,
+                recent_category=recent_category_hint,
+                last_product_titles=product_titles,
+                request_id=request_id,
+            )
+            timings.update(controller_timings)
+            if isinstance(payload, dict):
+                controller_payload = payload
+                intent_override = payload.get("intent")
+                controller_category = payload.get("category")
+                controller_confidence = payload.get("category_confidence")
+                controller_followup = bool(payload.get("is_followup"))
+                controller_preferences = payload.get("preferences") or {}
+                controller_direct_candidate = bool(payload.get("direct_product_candidate"))
+                controller_direct_confidence = payload.get("direct_product_confidence")
+                controller_direct_signals = payload.get("direct_product_signals") or {}
+                controller_needs_clarification = payload.get("needs_clarification")
+                if controller_needs_clarification is None:
+                    controller_needs_clarification = payload.get("clarification_needed")
+                if controller_direct_confidence is not None:
+                    try:
+                        controller_direct_confidence = float(controller_direct_confidence)
+                    except (TypeError, ValueError):
+                        controller_direct_confidence = None
+                controller_meta.update(
+                    {
+                        "controller_used": True,
+                        "controller_followup_reason": payload.get("followup_reason"),
+                        "controller_direct_candidate": controller_direct_candidate,
+                    }
+                )
+                if controller_confidence is not None:
+                    try:
+                        controller_confidence = float(controller_confidence)
+                    except (TypeError, ValueError):
+                        controller_confidence = None
+                    controller_meta["controller_category_confidence"] = controller_confidence
+                if controller_needs_clarification:
+                    controller_meta["controller_requested_clarification"] = True
+                    controller_meta["controller_clarification_topics"] = payload.get("clarification_topics") or []
+                if controller_category and classification_override is None:
+                    classification_override = (
+                        controller_category,
+                        controller_confidence if controller_confidence is not None else 0.0,
+                        {"controller": True, "controller_payload": payload},
+                    )
 
         # Classification
         t0 = time.perf_counter()
         true_recent_category = self.memory.get_last_user_category()
-        intent = classify_intent(user_q)
+        intent = intent_override or classify_intent(user_q)
 
         if classification_override is not None:
             cat, confidence, metrics = classification_override
@@ -2399,14 +3005,14 @@ class EnhancedPipeline:
         ]
 
         lowered_query = user_q.lower()
-        for target_category, keywords in keyword_category_overrides:
-            if any(keyword in lowered_query for keyword in keywords):
-                if cat != target_category:
-                    metrics.setdefault("keyword_override", True)
-                    metrics["original_category"] = cat
-                    cat = target_category
-                    confidence = max(confidence or 0.0, 0.92)
-                break
+        # for target_category, keywords in keyword_category_overrides:
+        #     if any(keyword in lowered_query for keyword in keywords):
+        #         if cat != target_category:
+        #             metrics.setdefault("keyword_override", True)
+        #             metrics["original_category"] = cat
+        #             cat = target_category
+        #             confidence = max(confidence or 0.0, 0.92)
+        #         break
 
         if resumed_category and (cat is None or cat == "general"):
             cat = resumed_category
@@ -2414,7 +3020,18 @@ class EnhancedPipeline:
         if preference_summary_from_flow:
             metrics["preference_summary"] = preference_summary_from_flow
 
+        if controller_meta:
+            for key, value in controller_meta.items():
+                if value is not None:
+                    metrics[key] = value
+
         normalized_cat = self._category_for_memory(cat)
+        if controller_preferences and normalized_cat and normalized_cat != "general":
+            metrics.setdefault("controller_preferences", {})
+            metrics["controller_preferences"].update(controller_preferences)
+            for topic, value in controller_preferences.items():
+                if value:
+                    self.memory.set_preference(normalized_cat, topic, value)
         inferred_topics = self._auto_fill_preferences(normalized_cat, user_q)
         if inferred_topics:
             pref_topics = metrics.setdefault("preference_topics", [])
@@ -2430,7 +3047,48 @@ class EnhancedPipeline:
                     pref_topics.append(topic)
             metrics["preference_summary"] = self._format_preference_summary(normalized_cat)
 
-        lowered_query = user_q.strip().lower()
+        if controller_direct_candidate and not metrics.get("direct_product_match"):
+            resolved_product = self._resolve_direct_product(
+                controller_direct_signals,
+                user_q,
+                controller_category,
+            )
+            if resolved_product:
+                direct_conf = controller_direct_confidence
+                if direct_conf is None:
+                    direct_conf = controller_confidence if controller_confidence is not None else 0.0
+                metrics["controller_direct_candidate"] = True
+                cat, confidence = self._apply_direct_product_selection(
+                    resolved_product,
+                    controller_category,
+                    direct_conf,
+                    metrics,
+                    cat,
+                    require_confirmation=bool(controller_needs_clarification),
+                    source="controller",
+                )
+                if controller_needs_clarification:
+                    controller_meta["controller_requested_confirmation"] = True
+                    controller_meta.setdefault("controller_requested_clarification", True)
+
+        if (
+            not metrics.get("direct_product_match")
+            and not metrics.get("candidate_product_info")
+            and self._looks_like_direct_product_request(user_q)
+        ):
+            fallback_product = self._resolve_direct_product({}, user_q, cat)
+            if fallback_product:
+                cat, confidence = self._apply_direct_product_selection(
+                    fallback_product,
+                    cat,
+                    0.8,
+                    metrics,
+                    cat,
+                    require_confirmation=False,
+                    source="fallback",
+                )
+
+        lowered_affirm = user_q.strip().lower()
         affirmative_tokens = {
             "yes",
             "yeah",
@@ -2443,87 +3101,38 @@ class EnhancedPipeline:
             "sounds good",
             "go ahead",
         }
-        if lowered_query in affirmative_tokens and true_recent_category:
-            normalized_cat = self._category_for_memory(true_recent_category)
-            cat = true_recent_category
-            metrics["recent_category"] = true_recent_category
-            metrics["context_inherited"] = True
-            metrics.setdefault("preference_topics", [])
-            for topic in self.memory.get_preferences(normalized_cat).keys():
-                if topic not in metrics["preference_topics"]:
-                    metrics["preference_topics"].append(topic)
-            metrics["preference_summary"] = self._format_preference_summary(normalized_cat)
-
-        clarification_response = self._maybe_begin_clarification_flow(
-            cat,
-            user_q,
-            intent,
-            metrics,
-            confidence if confidence is not None else 0.0,
-            request_id,
-            t_start,
-            emit,
-        )
-        if clarification_response is not None:
-            return clarification_response
-
-        if (
-            not metrics.get("direct_product_info")
-            and metrics.get("likely_followup_query")
-        ):
-            candidate_cats: List[str] = []
-            if cat:
-                normalized_cat = self._category_for_memory(cat)
-                if normalized_cat and normalized_cat != "general":
-                    candidate_cats.append(normalized_cat)
-            recent_category = metrics.get("recent_category")
-            if recent_category:
-                normalized_recent = self._category_for_memory(recent_category)
-                if normalized_recent and normalized_recent != "general":
-                    candidate_cats.append(normalized_recent)
-            last_user_cat = self.memory.get_last_user_category()
-            if last_user_cat:
-                normalized_last = self._category_for_memory(last_user_cat)
-                if normalized_last and normalized_last != "general":
-                    candidate_cats.append(normalized_last)
-
-            seen_cats: Set[str] = set()
-            fallback_product: Optional[Dict[str, Any]] = None
-            fallback_category: Optional[str] = None
-            for candidate in candidate_cats:
-                if not candidate or candidate in seen_cats:
-                    continue
-                seen_cats.add(candidate)
-                entry = self.memory.get_last_product_entry(
-                    candidate, min_confidence=RECENT_PRODUCT_MIN_CONFIDENCE
-                )
-                if entry:
-                    fallback_product = dict(entry.product)
-                    fallback_category = candidate
-                    break
-
-            if fallback_product:
-                metrics["direct_product_info"] = fallback_product
-                metrics["direct_product_match"] = True
-                metrics.setdefault("direct_product_category", fallback_category)
-                cat = fallback_category or cat
-                confidence = max(confidence or 0.0, 0.85)
-                if fallback_category:
-                    self.memory.set_last_product(
-                        fallback_category,
-                        fallback_product,
-                        confidence=max(RECENT_PRODUCT_MIN_CONFIDENCE, 0.8),
-                        source="followup_seed",
-                    )
-
-        if not cat:
-            cat = "general"
+        if lowered_affirm in affirmative_tokens and true_recent_category:
+            normalized_recent = self._category_for_memory(true_recent_category)
+            if normalized_recent:
+                cat = true_recent_category
+                metrics["recent_category"] = true_recent_category
+                metrics["context_inherited"] = True
+                pref_topics = metrics.setdefault("preference_topics", [])
+                stored_preferences = self.memory.get_preferences(normalized_recent)
+                for topic in stored_preferences.keys():
+                    if topic not in pref_topics:
+                        pref_topics.append(topic)
+                metrics["preference_summary"] = self._format_preference_summary(normalized_recent)
 
         continuation_score = metrics.get("continuation_score", 0.0)
-        likely_followup_query = self._is_followup_query(user_q, continuation_score)
+        if controller_payload is not None:
+            likely_followup_query = controller_followup
+        else:
+            likely_followup_query = self._is_followup_query(user_q, continuation_score)
         metrics["likely_followup_query"] = likely_followup_query
 
-        if not likely_followup_query:
+        followup_context: Optional[CachedToolContext] = None
+        reuse_decision: Optional[Tuple[str, Any, float, float]] = None
+        confidence = float(confidence or 0.0)
+        if likely_followup_query:
+            cat, reuse_decision, followup_context, confidence = self._prepare_followup_context(
+                cat,
+                metrics,
+                confidence,
+                request_id,
+                user_q,
+            )
+        else:
             direct_product_category = metrics.get("direct_product_category")
             if direct_product_category and direct_product_category != cat:
                 logger.debug(
@@ -2533,128 +3142,30 @@ class EnhancedPipeline:
                     direct_product_category,
                 )
                 cat = direct_product_category
-                confidence = max(confidence or 0.0, 0.95)
+                confidence = max(confidence, 0.95)
                 metrics["context_inherited"] = False
                 metrics["recent_category"] = direct_product_category
 
-        followup_context: Optional[CachedToolContext] = None
-        reuse_decision: Optional[Tuple[str, Any, float, float]] = None
-        if likely_followup_query:
-            metrics["direct_product_match"] = False
-            metrics.pop("direct_product_info", None)
-            metrics.pop("direct_product_category", None)
-            normalized_current = self._category_for_memory(cat)
-            entry_current = None
-            if normalized_current and normalized_current != "general":
-                entry_current = self.memory.get_last_product_entry(
-                    normalized_current,
-                    min_confidence=RECENT_PRODUCT_MIN_CONFIDENCE,
-                )
+        if not cat:
+            cat = "general"
 
-            if entry_current:
-                product = dict(entry_current.product)
-                metrics["direct_product_match"] = True
-                metrics["direct_product_info"] = product
-                metrics["direct_product_category"] = normalized_current
-                metrics["recent_category"] = normalized_current
-                metrics["direct_product_confidence"] = entry_current.confidence
-                metrics["context_inherited"] = True
-                cat = normalized_current
-                logger.debug(
-                    "req_id=%s stage=context_followup_last_product category=%s sku=%s confidence=%.2f",
-                    request_id,
-                    normalized_current,
-                    product.get("sku"),
-                    entry_current.confidence,
-                )
-            else:
-                candidate_cats: List[Optional[str]] = []
-                if normalized_current and normalized_current != "general":
-                    candidate_cats.append(normalized_current)
-                direct_cat_hint = self._category_for_memory(metrics.get("direct_product_category"))
-                if direct_cat_hint and direct_cat_hint != "general" and direct_cat_hint not in candidate_cats:
-                    candidate_cats.append(direct_cat_hint)
-                recent_cat_metric = self._category_for_memory(metrics.get("recent_category"))
-                if recent_cat_metric and recent_cat_metric != "general" and recent_cat_metric not in candidate_cats:
-                    candidate_cats.append(recent_cat_metric)
-                for cat_key in self.memory.by_cat.keys():
-                    if cat_key and cat_key != "general" and cat_key not in candidate_cats:
-                        candidate_cats.append(cat_key)
+        clarification_response = self._maybe_begin_clarification_flow(
+            cat,
+            user_q,
+            intent,
+            metrics,
+            confidence,
+            request_id,
+            t_start,
+            emit,
+        )
+        if clarification_response is not None:
+            return clarification_response
 
-                found_entry: Optional["ProductMemoryEntry"] = None
-                found_category: Optional[str] = None
-                for candidate_cat in candidate_cats:
-                    entry = self.memory.get_last_product_entry(
-                        candidate_cat,
-                        min_confidence=RECENT_PRODUCT_MIN_CONFIDENCE,
-                    )
-                    if entry:
-                        found_entry = entry
-                        found_category = candidate_cat
-                        break
-
-                if found_entry and found_category:
-                    product = dict(found_entry.product)
-                    metrics["direct_product_match"] = True
-                    metrics["direct_product_info"] = product
-                    metrics["direct_product_category"] = found_category
-                    metrics["recent_category"] = found_category
-                    metrics["direct_product_confidence"] = found_entry.confidence
-                    metrics["context_inherited"] = True
-                    cat = found_category
-                    self.memory.set_last_product(
-                        found_category,
-                        product,
-                        confidence=found_entry.confidence,
-                        source="followup_memory",
-                    )
-                    logger.debug(
-                        "req_id=%s stage=context_followup_memory category=%s sku=%s confidence=%.2f",
-                        request_id,
-                        found_category,
-                        product.get("sku"),
-                        found_entry.confidence,
-                    )
-                else:
-                    followup_context = self._get_followup_context(candidate_cats)
-                    if followup_context:
-                        cat = followup_context.category
-                        reuse_decision = (
-                            followup_context.category,
-                            followup_context,
-                            0.99,
-                            time.time() - followup_context.timestamp,
-                        )
-                        metrics["context_inherited"] = True
-                        metrics["recent_category"] = followup_context.category
-                        metrics["reuse_similarity"] = 0.99
-                        intent = "RAG"
-                        normalized_followup = self._category_for_memory(cat)
-                        if (
-                            normalized_followup
-                            and normalized_followup != "general"
-                            and followup_context.recommendations
-                        ):
-                            self.memory.set_last_product(
-                                normalized_followup,
-                                followup_context.recommendations[0],
-                                confidence=0.75,
-                                source="followup_tool",
-                            )
-                        logger.debug(
-                            "req_id=%s stage=context_followup_forced category=%s products=%d",
-                            request_id,
-                            followup_context.category,
-                            len(followup_context.recommendations),
-                        )
-                    elif normalized_current and normalized_current != "general":
-                        metrics["recent_category"] = normalized_current
-                        metrics["context_inherited"] = True
-                        logger.debug(
-                            "req_id=%s stage=context_followup_text_only category=%s",
-                            request_id,
-                            normalized_current,
-                        )
+        if followup_context and reuse_decision:
+            intent = "RAG"
+        elif likely_followup_query and metrics.get("context_inherited"):
+            intent = "RAG"
 
         direct_product = bool(metrics.get("direct_product_match"))
 
@@ -2895,17 +3406,23 @@ class EnhancedPipeline:
                 if value:
                     prefetch_query_parts.append(str(value))
             prefetch_query = " ".join(prefetch_query_parts) or user_q
-            prefetch_start = time.perf_counter()
-            prefetched = self._prefetch_primary_tool(direct_category, prefetch_query)
+            acknowledgement_only = self._is_acknowledgement(user_q)
+            prefetched = None
             cached_flag = None
-            if prefetched:
-                cached_flag = prefetched.get("result", {}).get("cached")
-            timings["tool_execution_ms"] = log_stage(
-                "tool_prefetch",
-                prefetch_start,
-                success=bool(prefetched),
-                cached=cached_flag,
-            )
+            if not acknowledgement_only:
+                prefetch_start = time.perf_counter()
+                prefetched = self._prefetch_primary_tool(direct_category, prefetch_query)
+                if prefetched:
+                    cached_flag = prefetched.get("result", {}).get("cached")
+                timings["tool_execution_ms"] = log_stage(
+                    "tool_prefetch",
+                    prefetch_start,
+                    success=bool(prefetched),
+                    cached=cached_flag,
+                )
+            else:
+                timings.setdefault("tool_execution_ms", 0.0)
+
             if prefetched:
                 forced_tool_result = prefetched
                 payload = prefetched.get("result", {}) or {}
@@ -3174,19 +3691,45 @@ class EnhancedPipeline:
             primary_tool_payload = tool_results[0].get("result", {}) or {}
 
         recommendations: List[Dict[str, Any]] = []
-        if primary_tool_payload:
-            # allow both nested {result: {recommendations: [...]}} and flat recommendations key
+        if direct_product:
+            direct_info = metrics.get("direct_product_info")
+            if isinstance(direct_info, dict):
+                recommendations = [direct_info]
+        if not recommendations and primary_tool_payload:
             nested_result = primary_tool_payload.get("result", {}) or {}
             recs = nested_result.get("recommendations") or primary_tool_payload.get("recommendations")
             if isinstance(recs, list):
                 recommendations = recs
-        canvas_start = time.perf_counter()
         if not recommendations:
             recommendations = top_recommendations or []
+        canvas_start = time.perf_counter()
+        normalized_cat = self._category_for_memory(cat)
+        pref_count = len(self.memory.get_preferences(normalized_cat)) if normalized_cat else 0
+        enforce_rich_canvas = bool(
+            (metrics.get("clarification_completed") or pref_count > 0 or metrics.get("context_inherited"))
+            and not direct_product
+        )
+        if direct_product:
+            minimum_cards = 1
+        elif enforce_rich_canvas:
+            minimum_cards = 5
+        else:
+            minimum_cards = 3
+        if minimum_cards > len(recommendations) and not direct_product:
+            recommendations = self._ensure_recommendation_coverage(
+                recommendations,
+                user_q,
+                cat,
+                minimum_cards,
+            )
         canvas_spec: Optional[Dict[str, Any]] = None
         if recommendations:
-            recommendations = self._rank_products_by_name_similarity(user_q, recommendations, metrics)
-            normalized_cat = self._category_for_memory(cat)
+            ranked_recommendations = (
+                self._rank_products_by_name_similarity(user_q, recommendations, metrics)
+                if not direct_product
+                else recommendations
+            )
+            recommendations = ranked_recommendations
             if normalized_cat and normalized_cat != "general" and recommendations:
                 self.memory.set_last_product(
                     normalized_cat,
@@ -3194,14 +3737,17 @@ class EnhancedPipeline:
                     confidence=0.8,
                     source="final_recommendation",
                 )
+            canvas_recommendations = (
+                recommendations[:minimum_cards] if enforce_rich_canvas else recommendations[:minimum_cards]
+            )
             canvas_input = {
-                "recommendations": recommendations,
+                "recommendations": canvas_recommendations if canvas_recommendations else recommendations,
                 "category": cat,
                 "intent": intent,
             }
             canvas_spec = generate_canvas_spec(
                 store_json=self.store_json,
-        user_journey=self.memory.conversation_history,
+                user_journey=self.memory.conversation_history,
                 history=self.memory.conversation_history,
                 visible_products=[],
                 rag_output=canvas_input,
@@ -3211,7 +3757,21 @@ class EnhancedPipeline:
             print("Canvas SPEC>>>>>>>=================",canvas_spec)
             if isinstance(canvas_spec, dict):
                 canvas_spec.pop("speak", None)
-            canvas_spec = self._augment_canvas_spec(canvas_spec, recommendations)
+            if enforce_rich_canvas:
+                canvas_spec = self._enforce_display_canvas(canvas_spec, canvas_recommendations or recommendations, normalized_cat or cat)
+            if direct_product:
+                primary = canvas_recommendations[0] if canvas_recommendations else recommendations[0]
+                sku_value = primary.get("sku") or primary.get("SKU") or primary.get("product_id") or primary.get("id")
+                if sku_value:
+                    canvas_spec = {
+                        "component": "Product",
+                        "props": {
+                            "products": [
+                                {"sku": str(sku_value)}
+                            ]
+                        },
+                    }
+            canvas_spec = self._augment_canvas_spec(canvas_spec, canvas_recommendations or recommendations)
         canvas_component = canvas_spec.get("component") if isinstance(canvas_spec, dict) else None
         log_stage("canvas_spec", canvas_start, component=canvas_component)
         final_result = {
