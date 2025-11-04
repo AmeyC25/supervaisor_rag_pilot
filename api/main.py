@@ -161,6 +161,7 @@ async def eleven_transcribe_wav(wav_bytes: bytes, *, tag_audio_events: bool = Tr
             file=BytesIO(wav_bytes),
             model_id="scribe_v1",
             tag_audio_events=tag_audio_events,
+            language_code="en"
         )
         # SDK: either dict-like with ["text"] or object with .text
         return getattr(resp, "text", None) or (resp.get("text") if isinstance(resp, dict) else "")
