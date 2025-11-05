@@ -16,3 +16,4 @@ sounddevice
 RealtimeSTT 
 hf_transfer
 kokoro
+elevenlabs

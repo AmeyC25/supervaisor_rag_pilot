@@ -7,20 +7,22 @@ import time
 import uuid
 import json
 import base64
-import functools # NEW: For running sync code in executor
+import functools  # For running sync code in executor
 
 import threading
 import contextlib
-from typing import Optional, List, Dict, Any, TypedDict # NEW: Added TypedDict
+from typing import Optional, List, Dict, Any, TypedDict
 import numpy as np
 from huggingface_hub import login
 import logging
 import asyncio
 
+from io import BytesIO
+from elevenlabs.client import ElevenLabs  # NEW: ElevenLabs client
 
 from scipy.signal import resample  # For resampling
 # pip install soundfile
-from RealtimeSTT import AudioToTextRecorder  
+from RealtimeSTT import AudioToTextRecorder  # still used for VAD/segmentation only
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -43,7 +45,7 @@ from .schemas import ChatRequest, SessionResponse, HealthResponse, AppState, Sto
 from .session_manager import SessionStore
 
 from tts_stt.chunker import SentenceChunker
-from tts_stt.stt import stt_function
+# from tts_stt.stt import stt_function
 from tts_stt.transcript_fixing import fix_transcript, fix_transcript_audio
 from tts_stt.kokoro_tts import kokoro_tts_wav_bytes, chunk_bytes
 
@@ -51,14 +53,18 @@ from .helpers import kokoro_readiness_check, pcm16le_to_wav_bytes
 
 import traceback
 
-
 ##
 import wave
-
 
 ##
 logger = logging.getLogger("voice-server")
 state = AppState()
+
+# ===== NEW: ElevenLabs client =====
+ELEVEN_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
+if not ELEVEN_API_KEY:
+    logger.warning("ELEVENLABS_API_KEY not set; STT will fail.")
+eleven = ElevenLabs(api_key=ELEVEN_API_KEY)
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -140,6 +146,36 @@ def decode_and_resample(audio_data: bytes, original_sample_rate: int, target_sam
         logger.error(f"Resampling error: {e}")
         return b''
 
+# ===== NEW: ElevenLabs STT helper =====
+async def eleven_transcribe_wav(wav_bytes: bytes, *, tag_audio_events: bool = True, timeout: float = 30.0) -> str:
+    """
+    Send a single WAV utterance to ElevenLabs STT and return plain text.
+    """
+    if not wav_bytes:
+        return ""
+    loop = asyncio.get_running_loop()
+
+    def _call():
+        # Model: "scribe_v1". Accepts file-like object.
+        resp = eleven.speech_to_text.convert(
+            file=BytesIO(wav_bytes),
+            model_id="scribe_v1",
+            tag_audio_events=tag_audio_events,
+            language_code="en"
+        )
+        # SDK: either dict-like with ["text"] or object with .text
+        return getattr(resp, "text", None) or (resp.get("text") if isinstance(resp, dict) else "")
+
+    try:
+        text = await asyncio.wait_for(loop.run_in_executor(None, _call), timeout=timeout)
+    except asyncio.TimeoutError:
+        logger.warning("ElevenLabs STT timed out")
+        return ""
+    except Exception:
+        logger.exception("ElevenLabs STT failed")
+        return ""
+    return (text or "").strip()
+
 # ------------------------------------------------------------------
 # RAG pipeline bootstrap (NOW USED)
 # ------------------------------------------------------------------
@@ -171,7 +207,6 @@ def build_shared_index() -> EnhancedVectorIndex:
 # NEW: Function to load the store JSON
 def load_store_json() -> StoreJSON:
     """Loads the product.json data."""
-    # Assumes product.json is in the root 'gemini' folder
     root_dir = os.path.dirname(os.path.abspath(__file__))
     product_json_path = os.path.join(root_dir, "..", "product.json")
     
@@ -207,21 +242,6 @@ def pipeline_factory() -> SessionPipelines:
     rag_pipeline = EnhancedPipeline(state.shared_index, rag_cache, rag_memory)
 
     return {"rag_pipeline": rag_pipeline}
-
-
-# @app.on_event("startup")
-# async def on_startup():
-#     # NEW: Load RAG index
-#     state.shared_index = build_shared_index()
-    
-#     # Load store JSON for CanvasAgent
-#     state.store_json = load_store_json()
-    
-#     # Session store will now create sessions with BOTH pipelines
-#     state.session_store = SessionStore(shared_pipeline_factory=pipeline_factory)
-
-
-
 
 # ------------------------------------------------------------------
 # Health + session mgmt
@@ -261,29 +281,16 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
         raise HTTPException(status_code=401, detail="Invalid session")
     
     try:
-        # session.pipeline is now a SessionPipelines (dict)
         rag_pipeline: EnhancedPipeline = session.pipeline["rag_pipeline"]
-        # canvas_agent: CanvasAgent = session.pipeline["canvas_agent"]
 
         # 1. Get RAG response (speech)
-        # Note: .handle() is sync, run in thread
         loop = asyncio.get_running_loop()
         rag_result = await loop.run_in_executor(
             None, functools.partial(rag_pipeline.handle, req.query)
         )
         speak_text = (rag_result.get("answer", "")).strip()
         canvas_spec_pipeline = (rag_result.get("canvas_spec", ""))
-
         
-        # 2. Update CanvasAgent with the full turn
-        # canvas_agent.add("user", req.query)
-        # if speak_text:
-        #     canvas_agent.add("assistant", speak_text)
-        
-        # 3. Get CanvasAgent response (UI)
-        # canvas_spec = await canvas_agent.generate() # This returns RenderSpec
-
-        # 4. Combine results for the text response
         combined_response = {
             "canvas_spec": canvas_spec_pipeline,
             "speak_text": speak_text,
@@ -294,12 +301,10 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
                 "tools_used": rag_result.get("tools_used"),
             }
         }
-            
         return JSONResponse(combined_response)
     except Exception as exc:
         logger.exception("Chat endpoint error")
         raise HTTPException(status_code=500, detail=str(exc))
-
 
 
 # ===================== UPDATED WEBSOCKET ENDPOINT =====================
@@ -309,11 +314,11 @@ async def websocket_endpoint(websocket: WebSocket):
     Unified voice+chat socket.
 
     Client can:
-      1) Send BINARY audio frames (existing behavior)
+      1) Send BINARY audio frames
          - 4-byte little-endian header for metadata length, then UTF-8 JSON metadata, then raw PCM16LE
       2) Send TEXT control packets:
-         - {"type":"text_query","text":"..."}        -> runs a normal turn with the given text (no user echo, no transcript fixing)
-         - {"type":"context","text":"..."}      -> logs to memory only, sends NOTHING back
+         - {"type":"text_query","text":"..."}        -> runs a normal turn with the given text
+         - {"type":"context","text":"..."}           -> logs to memory only, sends NOTHING back
          - {"type":"cancel_tts"}                     -> barge-in: cancels current TTS/audio stream (if any)
 
     Outbound (normal turns only): "text_delta" (stream), "canvas_update", "text_chunk", "assistant_transcript", "turn_end".
@@ -338,7 +343,7 @@ async def websocket_endpoint(websocket: WebSocket):
     # ---- Per-connection state ----
     messages = [{"role": "system", "content": "CanvasAgent session"}]
     ws_send_lock = asyncio.Lock()
-    transcripts_q: asyncio.Queue[str] = asyncio.Queue(maxsize=4)   # user utterances (from ASR OR text_query)
+    transcripts_q: asyncio.Queue[str] = asyncio.Queue(maxsize=4)   # user utterances (now from ElevenLabs STT OR text_query)
     events_q: asyncio.Queue[dict] = asyncio.Queue(maxsize=128)     # VAD/recorder events
     cancel_tts_event = asyncio.Event()                             # UI-only signal to cancel ongoing TTS/audio
     stop_event = asyncio.Event()
@@ -371,15 +376,12 @@ async def websocket_endpoint(websocket: WebSocket):
             t0 = time.perf_counter()
             _trim_messages()
 
-            # NO transcript fixing; NO echo back to client
             messages.append({"role": "user", "content": user_text})
             _trim_messages()
 
-            # streaming queues
             token_q: asyncio.Queue[str] = asyncio.Queue(maxsize=256)  # tokens from RAG (text)
             STREAM_END = object()
 
-            # per-turn metrics
             ttft_ms: Optional[int] = None
             first_audio_ms: Optional[int] = None
             ttft_trigger = False
@@ -476,17 +478,13 @@ async def websocket_endpoint(websocket: WebSocket):
                         if wav_bytes_kokoro:
                             tts_active.set()
                             for part in chunk_bytes(wav_bytes_kokoro, sz=48_000):
-                                # base64-encode to match your existing "audio_chunk" contract
                                 b64 = base64.b64encode(part).decode("ascii")
-                                # allow barge-in cancel
                                 if cancel_tts_event.is_set():
                                     break
                                 ok = await send_json_safe(websocket, {"type": "audio_chunk", "data": b64}, ws_send_lock, logger)
                                 if not ok:
                                     break
-                            # done streaming Kokoro audio
                         else:
-                            import traceback
                             traceback.print_exc()
                             logger.info("kokoro_tts: unavailable or returned empty audio; skipping fallback")
                     except Exception:
@@ -496,18 +494,14 @@ async def websocket_endpoint(websocket: WebSocket):
                 logger.exception(f"RAG Pipeline .handle() failed for turn {turn_id}")
                 await send_json_safe(websocket, {"type": "error", "data": "rag_pipeline_error"}, ws_send_lock, logger)
             finally:
-                # signal end of token stream
                 with contextlib.suppress(Exception):
                     await token_q.put(STREAM_END)
 
-            # drain streaming pipeline
             with contextlib.suppress(asyncio.CancelledError):
                 await chunk_task
 
-            # mark speaking done if we streamed audio
             tts_active.clear()
 
-            # Final transcript + turn_end
             if speak_text:
                 await send_json_safe(websocket, {"type": "assistant_transcript", "data": speak_text}, ws_send_lock, logger)
             await send_json_safe(websocket, {"type": "turn_end"}, ws_send_lock, logger)
@@ -519,7 +513,7 @@ async def websocket_endpoint(websocket: WebSocket):
             if first_audio_ms is None: first_audio_ms = -1
             logger.info("turn_done turn_id=%s total_ms=%d ttft_ms=%d first_audio_ms=%d", turn_id, total_ms, ttft_ms, first_audio_ms)
 
-        # consume transcripts (from ASR OR text_query)
+        # consume transcripts (from STT OR text_query)
         while not stop_event.is_set():
             transcript = await transcripts_q.get()
             if transcript is None:
@@ -536,7 +530,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 logger.warning("utterance_audio_q.timeout; proceeding without audio")
 
             # barge-in: cancel prior turn if speaking
-            if current_turn_task and not current_turn_task.done():
+            if (current_turn_task and not current_turn_task.done()):
                 cancel_tts_event.set()
                 current_turn_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -580,12 +574,26 @@ async def websocket_endpoint(websocket: WebSocket):
                         wav_bytes = pcm16le_to_wav_bytes(pcm_bytes, sample_rate=_current_sample_rate, channels=1)
                         await utterance_audio_q.put(wav_bytes)
                     else:
+                        wav_bytes = b""
                         await utterance_audio_q.put(b"")
                 except Exception:
                     logger.exception("utterance_audio.finalize_failed")
+                    wav_bytes = b""
                     with contextlib.suppress(Exception):
                         await utterance_audio_q.put(b"")
-                # forward event
+
+                # ===== NEW: transcribe with ElevenLabs, then feed your pipeline =====
+                try:
+                    transcript_text = await eleven_transcribe_wav(wav_bytes) if wav_bytes else ""
+                    if transcript_text:
+                        await q_put_or_drop(transcripts_q, transcript_text, "transcripts", logger)
+                        await q_put_or_drop(events_q, {"type": "fullSentence", "data": transcript_text}, "events", logger)
+                    else:
+                        logger.info("ElevenLabs STT returned empty transcript.")
+                except Exception:
+                    logger.exception("elevenlabs_stt.failed")
+
+                # forward event to client
                 await send_json_safe(websocket, evt, ws_send_lock, logger)
                 continue
 
@@ -605,7 +613,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 device="cpu",
                 realtime_model_type="tiny.en",
                 language="en",
-                enable_realtime_transcription=True,
+                enable_realtime_transcription=False,   # CHANGED: disable live transcription
                 use_main_model_for_realtime=False,
                 realtime_processing_pause=0.15,
                 init_realtime_after_seconds=0.2,
@@ -618,8 +626,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 early_transcription_on_silence=0.25,
                 use_microphone=False,
                 spinner=False,
-                on_realtime_transcription_update=lambda txt: asyncio.run_coroutine_threadsafe(
-                    q_put_or_drop(events_q, {"type": "realtime", "data": txt}, "events", logger), loop_),
+                on_realtime_transcription_update=None,  # CHANGED: no live text
                 on_recording_start=lambda: asyncio.run_coroutine_threadsafe(
                     q_put_or_drop(events_q, {"type": "recording_start"}, "events", logger), loop_),
                 on_recording_stop=lambda: asyncio.run_coroutine_threadsafe(
@@ -632,15 +639,12 @@ async def websocket_endpoint(websocket: WebSocket):
             recorder = rec
             recorder_ready.set()
 
-            def full_sentence_callback(text: str):
-                asyncio.run_coroutine_threadsafe(
-                    q_put_or_drop(transcripts_q, text, "transcripts", logger), loop_)
-                asyncio.run_coroutine_threadsafe(
-                    q_put_or_drop(events_q, {"type": "fullSentence", "data": text}, "events", logger), loop_)
+            # NOTE: We no longer use rec.text(...) to get final transcripts.
+            # It only provides VAD segmentation; final text comes from ElevenLabs in event_sender.
 
             while not recorder_stop.is_set():
                 try:
-                    rec.text(full_sentence_callback)
+                    rec.text(lambda _ignored: None)  # keep VAD loop alive
                 except Exception as e:
                     logger.error(f"Recorder error: {e}")
                     time.sleep(0.1) # prevent hot-loop
@@ -727,7 +731,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     # unknown text control packet -> ignore
                     continue
 
-                # --- BINARY audio frames (existing behavior) ---
+                # --- BINARY audio frames ---
                 if "bytes" not in message or message["bytes"] is None:
                     continue
                 raw = message["bytes"]
