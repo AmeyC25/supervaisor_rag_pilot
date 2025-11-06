@@ -317,11 +317,15 @@ def llm_generate_with_tools(
                 stream_callback(answer)
             return answer, tool_results, time.perf_counter() - t0, first_token_latency or 0.0
 
+        # Don't force any specific tool - let LLM decide based on needs
+        # Canvas spec is generated separately by canvas_agent for better latency
+        tool_choice_param = None
+
         full_text, ft_latency, streamed_calls = _stream_bimodal_from_audio_model(
             running_messages,
             max_tokens=max_tokens,
             tools=tools_schema,
-            tool_choice=None,
+            tool_choice=tool_choice_param,
         )
         if ft_latency is not None:
             first_token_latency = ft_latency

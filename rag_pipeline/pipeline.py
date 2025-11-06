@@ -73,6 +73,14 @@ NON_INFORMATIVE_TOKENS: Set[str] = {
     "suggest",
     "suggestions",
     "help",
+    "i",
+    "im",
+    "i'm",
+    "am",
+    "hey",
+    "hi",
+    "hello",
+    "hiya",
     "dry",
     "scalp",
     "itch",
@@ -1970,6 +1978,12 @@ class EnhancedPipeline:
             "different option",
             "more options",
             "more option",
+            "more products",  # Added
+            "similar products",  # Added
+            "similar product",  # Added
+            "any similar",  # Added
+            "more similar",  # Added
+            "show me more",  # Added
             "anything else",
             "else instead",
             "else you have",
@@ -1988,6 +2002,79 @@ class EnhancedPipeline:
         if "other" in lowered and ("this" in lowered or "one" in lowered):
             return True
         return False
+
+    def _get_product_types(self) -> Dict[str, str]:
+        """Build a dynamic map of available product types from store_json.
+
+        Returns mapping of lowercased type -> original type string.
+        """
+        if getattr(self, "_product_types_map", None):
+            return self._product_types_map  # type: ignore[attr-defined]
+
+        types_map: Dict[str, str] = {}
+        data = self.store_json
+        items: List[Dict[str, Any]] = []
+        if isinstance(data, list):
+            items = [x for x in data if isinstance(x, dict)]
+        elif isinstance(data, dict):
+            # Common shapes: {"products": [...]}
+            for key in ("products", "items", "data"):
+                arr = data.get(key)
+                if isinstance(arr, list):
+                    items = [x for x in arr if isinstance(x, dict)]
+                    break
+
+        for it in items:
+            t = it.get("product_type")
+            if isinstance(t, str) and t.strip():
+                lower = t.strip().lower()
+                types_map.setdefault(lower, t.strip())
+
+        # Cache
+        self._product_types_map = types_map  # type: ignore[attr-defined]
+        return types_map
+
+    def _infer_product_type(self, user_q: str) -> Optional[str]:
+        """Infer product type from user query using product.json types (no hardcoding)."""
+        q = (user_q or "").strip().lower()
+        if not q:
+            return None
+        types_map = self._get_product_types()
+        if not types_map:
+            return None
+        # Prefer longest phrases first
+        sorted_types = sorted(types_map.keys(), key=len, reverse=True)
+        for t in sorted_types:
+            if t in q:
+                return types_map[t]
+        return None
+
+    def _filter_by_product_type(self, recs: List[Dict[str, Any]], product_type: Optional[str]) -> List[Dict[str, Any]]:
+        if not isinstance(recs, list) or not product_type:
+            return recs
+        pt_lower = product_type.lower()
+        filtered: List[Dict[str, Any]] = []
+        for r in recs:
+            rtype = str(r.get("product_type") or r.get("type") or "").lower()
+            title = str(r.get("title") or "").lower()
+            if pt_lower in rtype or pt_lower in title:
+                filtered.append(r)
+        return filtered
+
+    def _is_no_results_answer(self, answer: Optional[str]) -> bool:
+        if not answer:
+            return False
+        a = answer.strip().lower()
+        patterns = (
+            "no product",
+            "couldn't find",
+            "could not find",
+            "not available",
+            "none found",
+            "don't have",
+            "do not have",
+        )
+        return any(p in a for p in patterns)
 
     def _clarification_question_payload(self, question: ClarificationQuestion) -> Dict[str, Any]:
         return {
@@ -3047,6 +3134,15 @@ class EnhancedPipeline:
         if category:
             params["category_hint"] = category
 
+        # Log the query passed to the recommendation tool
+        logger.info(
+            "req_id=%s tool=product_knowledge_base_retriever query=%r category_hint=%r",
+            # request_id not in scope; log without it to avoid changing signature
+            "n/a",
+            user_query,
+            category,
+        )
+
         exec_result = tool_executor.execute_tool(tool, params)
         result_payload = exec_result.get("result")
         if not exec_result.get("success") or not isinstance(result_payload, dict):
@@ -3066,6 +3162,30 @@ class EnhancedPipeline:
         lowered = user_q.strip().lower()
         if not lowered:
             return False
+        pronoun_terms = (
+            "it",
+            "that",
+            "this",
+            "those",
+            "them",
+            "there",
+        )
+        pronoun_phrases = (
+            "what is the name of it",
+            "what's the name of it",
+            "what is the name of that",
+            "what's the name of that",
+            "what is it called",
+            "what's it called",
+            "what is that called",
+            "what's that called",
+            "what is the price of it",
+            "what's the price of it",
+            "how much is it",
+            "tell me the name",
+            "name of it",
+            "name of that",
+        )
         phrases = (
             "yes",
             "yeah",
@@ -3104,9 +3224,25 @@ class EnhancedPipeline:
             "cost of it",
             "cost of that",
             "review",
-            "reviews"
+            "reviews",
+            "any more",
+            "any other",
+            "more suggestions",
+            "more recommendation",
+            "more recommendations",
+            "more ideas",
+            "more products",
+            "other options",
+            "anything else",
+            "show me more",
+            "show more",
+            "more choices",
         )
         if any(phrase in lowered for phrase in phrases):
+            return True
+        if any(phrase in lowered for phrase in pronoun_phrases):
+            return True
+        if len(lowered.split()) <= 6 and any(token in pronoun_terms for token in lowered.split()):
             return True
         return continuation_score >= 0.15
 
@@ -3484,6 +3620,25 @@ class EnhancedPipeline:
                 confidence = max(confidence, 0.95)
                 metrics["context_inherited"] = False
                 metrics["recent_category"] = direct_product_category
+            else:
+                normalized_cat = self._category_for_memory(cat)
+                last_entry = self.memory.get_last_product_entry(normalized_cat, min_confidence=0.6)
+                lowered_q = user_q.strip().lower()
+                pronoun_tokens = {"it", "that", "this", "them", "those"}
+                if last_entry and len(lowered_q.split()) <= 6 and any(tok in pronoun_tokens for tok in lowered_q.split()):
+                    metrics["direct_product_match"] = True
+                    metrics["direct_product_info"] = dict(last_entry.product)
+                    metrics["direct_product_category"] = normalized_cat
+                    metrics["direct_product_confidence"] = last_entry.confidence
+                    direct_product = True
+                    cat = normalized_cat
+                    confidence = max(confidence, last_entry.confidence)
+                    logger.debug(
+                        "req_id=%s followup_pronoun_shortcut sku=%s confidence=%.2f",
+                        request_id,
+                        last_entry.product.get("sku"),
+                        last_entry.confidence,
+                    )
 
         if not cat:
             cat = "general"
@@ -3526,8 +3681,19 @@ class EnhancedPipeline:
             metrics["continuation_score"] = 0.0
             metrics["context_inherited"] = False
             metrics["reuse_similarity"] = 0.0
+        
+        # Skip context reuse if clarification just completed - force fresh search with new preferences
+        clarification_just_completed = metrics.get("clarification_completed", False)
+        if clarification_just_completed:
+            logger.debug("req_id=%s stage=context_reuse_skipped reason=clarification_completed category=%s", 
+                        request_id, cat)
+            continuation_score = 0.0
+            metrics["context_inherited"] = False
+            metrics["reuse_similarity"] = 0.0
+            reuse_decision = None
+        
         classification_confidence = confidence if confidence is not None else 0.0
-        if reuse_decision is None and not direct_product:
+        if reuse_decision is None and not direct_product and not clarification_just_completed:
             reuse_decision = self._select_reusable_context(
                 q_emb, user_q, true_recent_category, continuation_score, cat
             )
@@ -3751,6 +3917,12 @@ class EnhancedPipeline:
             cached_flag = None
             if not acknowledgement_only:
                 prefetch_start = time.perf_counter()
+                logger.info(
+                    "req_id=%s stage=tool_prefetch_call reason=direct_product query=%r category_hint=%r",
+                    request_id,
+                    prefetch_query,
+                    direct_category,
+                )
                 prefetched = self._prefetch_primary_tool(direct_category, prefetch_query)
                 if prefetched:
                     cached_flag = prefetched.get("result", {}).get("cached")
@@ -3809,11 +3981,21 @@ class EnhancedPipeline:
         else:
             if wants_alternative and forced_tool_result is None:
                 cat_key = self._category_for_memory(cat)
+                logger.info(
+                    "req_id=%s stage=tool_prefetch_call reason=alternatives query=%r category_hint=%r",
+                    request_id,
+                    user_q,
+                    cat,
+                )
                 prefetch_alt = self._prefetch_primary_tool(cat, user_q)
                 if prefetch_alt:
                     payload = prefetch_alt.get("result", {}) or {}
                     recs = payload.get("recommendations") or payload.get("products") or []
                     filtered = self._filter_seen_recommendations(recs, cat_key, preserve_first=False)
+                    # Enforce product-type filter if query includes a strong type
+                    req_type = self._infer_product_type(user_q)
+                    if req_type:
+                        filtered = self._filter_by_product_type(filtered, req_type)
                     if filtered:
                         payload["recommendations"] = filtered
                         prefetch_alt["result"] = payload
@@ -3863,6 +4045,12 @@ class EnhancedPipeline:
                     timings.setdefault("tool_execution_ms", 0.0)
                 else:
                     prefetch_start = time.perf_counter()
+                    logger.info(
+                        "req_id=%s stage=tool_prefetch_call reason=default query=%r category_hint=%r",
+                        request_id,
+                        user_q,
+                        cat,
+                    )
                     prefetched = self._prefetch_primary_tool(cat, user_q)
                     cached_flag = None
                     if prefetched:
@@ -3879,6 +4067,12 @@ class EnhancedPipeline:
                         payload = prefetched.get("result", {}) or {}
                         recs = payload.get("recommendations") or []
                         if recs:
+                            # Enforce product-type filter if applicable
+                            req_type = self._infer_product_type(user_q)
+                            if req_type:
+                                recs = self._filter_by_product_type(recs, req_type)
+                                payload["recommendations"] = recs
+                                forced_tool_result["result"] = payload
                             top_recommendations = recs
                             allow_direct_answer = True
 
@@ -3980,17 +4174,24 @@ class EnhancedPipeline:
         canvas_payload: Optional[Dict[str, Any]] = None
         knowledge_results: List[Dict[str, Any]] = []
         if effective_enable_tools and tool_results:
+            logger.debug("req_id=%s processing %d tool_results", request_id, len(tool_results))
             for entry in tool_results:
                 if not isinstance(entry, dict):
                     continue
+                tool_name = entry.get("tool_name")
                 if "result" in entry:
                     knowledge_results.append(entry)
-                elif entry.get("tool_name") == "canvas_payload":
+                    logger.debug("req_id=%s found knowledge result from tool=%s", request_id, tool_name)
+                elif tool_name == "canvas_payload":
+                    # Extract canvas_payload from the tool call arguments
                     payload_args = entry.get("arguments")
                     if isinstance(payload_args, dict):
                         canvas_payload = payload_args
+                        logger.info("req_id=%s canvas_payload extracted from LLM tool call: component=%s", 
+                                   request_id, payload_args.get("component"))
                     elif isinstance(entry.get("result"), dict):
                         canvas_payload = entry["result"]
+                        logger.info("req_id=%s canvas_payload extracted from tool result", request_id)
 
         if knowledge_results:
             tool_output = knowledge_results[0].get("result", {}) or {}
@@ -4082,6 +4283,9 @@ class EnhancedPipeline:
         )
         if direct_product:
             minimum_cards = 1
+        elif wants_alternative:
+            # User asking for more/similar products - show at least 7 so canvas agent can pick 5+
+            minimum_cards = 7
         elif enforce_rich_canvas:
             minimum_cards = 5
         else:
@@ -4093,11 +4297,12 @@ class EnhancedPipeline:
                 cat,
                 minimum_cards,
             )
-        canvas_spec: Optional[Dict[str, Any]] = None
-        if canvas_payload:
-            canvas_spec = canvas_payload
-            metrics["canvas_payload_from_llm"] = True
-        elif recommendations:
+        # IMPORTANT: Preserve original recommendations BEFORE any ranking/filtering for canvas agent
+        # Canvas agent needs the same recommendations the LLM used for spoken response
+        recommendations_for_canvas = recommendations[:] if recommendations else []
+        
+        # Process recommendations for memory and ranking
+        if recommendations:
             ranked_recommendations = (
                 self._rank_products_by_name_similarity(user_q, recommendations, metrics)
                 if not direct_product
@@ -4128,11 +4333,31 @@ class EnhancedPipeline:
                     confidence=0.8,
                     source="final_recommendation",
                 )
-            canvas_recommendations = (
-                recommendations[:minimum_cards] if enforce_rich_canvas else recommendations[:minimum_cards]
-            )
+        
+        # Generate canvas spec using separate canvas agent for better latency
+        # Pass the ORIGINAL recommendations (before ranking) and spoken response to ensure sync
+        canvas_spec: Optional[Dict[str, Any]] = None
+        if canvas_payload:
+            # If LLM provided canvas_payload (rare), use it
+            canvas_spec = canvas_payload
+            metrics["canvas_payload_from_llm"] = True
+            logger.info("req_id=%s canvas_spec source=llm_tool_call component=%s", 
+                       request_id, canvas_payload.get("component"))
+            if isinstance(canvas_spec, dict):
+                canvas_spec.pop("speak", None)
+        elif recommendations_for_canvas:
+            # If spoken answer indicates no results, return Options to keep in sync
+            if self._is_no_results_answer(answer):
+                canvas_spec = {
+                    "component": "Options",
+                    "props": {"category": cat or metrics.get("recent_category") or "general"},
+                }
+                logger.info("req_id=%s canvas_spec source=no_results_sync component=Options", request_id)
+            else:
+                # Use separate canvas agent with SAME recommendations LLM saw
+                canvas_recommendations = recommendations_for_canvas[:minimum_cards]
             canvas_input = {
-                "recommendations": canvas_recommendations if canvas_recommendations else recommendations,
+                    "recommendations": canvas_recommendations,
                 "category": cat,
                 "intent": intent,
             }
@@ -4143,15 +4368,24 @@ class EnhancedPipeline:
                 visible_products=[],
                 rag_output=canvas_input,
                 user_query=user_q,
-                spoken_response=answer,
+                    spoken_response=answer,  # CRITICAL: Pass spoken response to match products
             )
-            print("Canvas SPEC>>>>>>>=================",canvas_spec)
+                logger.info("req_id=%s canvas_spec source=canvas_agent component=%s", 
+                           request_id, canvas_spec.get("component") if canvas_spec else None)
             if isinstance(canvas_spec, dict):
                 canvas_spec.pop("speak", None)
+        
+        # Apply minimal post-processing
+        if canvas_spec and isinstance(canvas_spec, dict):
+            canvas_recommendations = recommendations_for_canvas[:minimum_cards] if recommendations_for_canvas else []
+            
             if enforce_rich_canvas:
-                canvas_spec = self._enforce_display_canvas(canvas_spec, canvas_recommendations or recommendations, normalized_cat or cat)
-            if direct_product:
-                primary = canvas_recommendations[0] if canvas_recommendations else recommendations[0]
+                canvas_spec = self._enforce_display_canvas(canvas_spec, canvas_recommendations, normalized_cat or cat)
+            
+            # Only override to Product component if it's a direct product request 
+            # AND user is NOT asking for alternatives/more products
+            if direct_product and canvas_recommendations and not wants_alternative:
+                primary = canvas_recommendations[0]
                 sku_value = primary.get("sku") or primary.get("SKU") or primary.get("product_id") or primary.get("id")
                 if sku_value:
                     canvas_spec = {
@@ -4162,7 +4396,12 @@ class EnhancedPipeline:
                             ]
                         },
                     }
-            canvas_spec = self._augment_canvas_spec(canvas_spec, canvas_recommendations or recommendations)
+                    logger.debug("req_id=%s Overriding canvas to Product (direct_product)", request_id)
+            elif wants_alternative:
+                # User wants alternatives - ensure Display component with multiple products
+                logger.debug("req_id=%s User wants alternatives - preserving Display component", request_id)
+            
+            canvas_spec = self._augment_canvas_spec(canvas_spec, canvas_recommendations)
         canvas_component = canvas_spec.get("component") if isinstance(canvas_spec, dict) else None
         log_stage("canvas_spec", canvas_start, canvas_payload=canvas_spec)
         final_result = {
