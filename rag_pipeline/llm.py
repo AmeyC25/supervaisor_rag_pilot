@@ -94,18 +94,25 @@ def llm_generate_with_tools(
     first_token_latency: Optional[float] = None
 
     # ---------- Bimodal streaming (Chat Completions + audio) ----------
-    def _stream_bimodal_from_audio_model(messages: List[Dict[str, Any]]) -> str:
+    def _stream_bimodal_from_audio_model(
+        messages: List[Dict[str, Any]],
+        *,
+        max_tokens: int,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[str] = None,
+    ) -> Tuple[str, Optional[float], List[Dict[str, Any]]]:
         """
         Calls MODEL_AUDIO once with stream=True and modalities=["text","audio"] (pcm16).
         Streams BOTH text & audio via stream_callback.
-        Returns final accumulated text (from audio transcripts and/or text content).
+        Returns final accumulated text plus any tool calls emitted during the stream.
         """
         nonlocal first_token_latency
         final_text_parts: List[str] = []
+        collected_calls: Dict[int, Dict[str, Any]] = {}
         try:
             if openai_client is None:
                 logger.debug("Audio streaming skipped: OpenAI client unavailable.")
-                return ""
+                return "", None, []
 
             logger.info("req_id=%s starting audio+bimodal stream model=%s", request_id, MODEL_AUDIO)
 
@@ -113,32 +120,32 @@ def llm_generate_with_tools(
                 model=MODEL_AUDIO,
                 messages=messages,
                 modalities=["text", "audio"],
-                audio={"voice": "alloy", "format": "pcm16"},  # streaming requires pcm16 (not wav)
+                audio={"voice": "alloy", "format": "pcm16"},
                 max_tokens=max_tokens,
                 temperature=0.3,
                 top_p=0.9,
                 stream=True,
+                tools=tools,
+                tool_choice=tool_choice,
             )
 
-            seen_any_delta = False
             for chunk in stream:
+                if not chunk.choices:
+                    continue
                 choice = chunk.choices[0]
                 delta = getattr(choice, "delta", None)
                 if not delta:
                     continue
 
-                # First delta (text or audio) -> TTFT
-                has_text_delta = getattr(delta, "content", None)
-                has_audio_delta = getattr(delta, "audio", None)
+                content_block = getattr(delta, "content", None)
+                audio_obj = getattr(delta, "audio", None)
+                tool_calls_delta = getattr(delta, "tool_calls", None)
 
-                if not seen_any_delta and (has_text_delta or has_audio_delta):
-                    seen_any_delta = True
-                    if first_token_latency is None:
-                        first_token_latency = time.perf_counter() - t0
+                if first_token_latency is None and (content_block or audio_obj):
+                    first_token_latency = time.perf_counter() - t0
 
-                # 1) Text content (sometimes present)
-                if has_text_delta:
-                    content_block = delta.content
+                # 1) Text content (may be list of chunks)
+                if content_block:
                     if isinstance(content_block, list):
                         for item in content_block:
                             text = getattr(item, "text", None)
@@ -152,20 +159,15 @@ def llm_generate_with_tools(
                             stream_callback(content_block)
 
                 # 2) Audio dict (SDK 2.6.1 shape is a dict)
-                audio_obj = getattr(delta, "audio", None)
                 if isinstance(audio_obj, dict):
-                    # transcript tokens -> treat as text tokens
                     tr = audio_obj.get("transcript")
                     if tr:
                         final_text_parts.append(tr)
                         if stream_callback:
                             stream_callback(tr)
-                    # pcm16 base64 data -> forward to caller
                     data_b64 = audio_obj.get("data")
                     if data_b64 and stream_callback:
                         stream_callback({"audio": data_b64})
-
-                # 3) Fallback: class-like audio object (future SDKs)
                 elif audio_obj is not None:
                     tr = getattr(audio_obj, "transcript", None)
                     if tr:
@@ -176,38 +178,68 @@ def llm_generate_with_tools(
                     if data_b64 and stream_callback:
                         stream_callback({"audio": data_b64})
 
-            return "".join(final_text_parts).strip()
+                # 3) Tool calls (arguments stream in chunks)
+                if tool_calls_delta:
+                    for call in tool_calls_delta:
+                        idx = getattr(call, "index", 0)
+                        entry = collected_calls.setdefault(
+                            idx, {"id": None, "name": None, "arguments": ""}
+                        )
+                        if getattr(call, "id", None):
+                            entry["id"] = call.id
+                        function = getattr(call, "function", None)
+                        if function:
+                            if getattr(function, "name", None):
+                                entry["name"] = function.name
+                            if getattr(function, "arguments", None):
+                                entry["arguments"] += function.arguments
+
+            final_text = "".join(
+                part if isinstance(part, str) else str(part) for part in final_text_parts
+            ).strip()
+
+            # Fallback text completion if audio stream produced nothing
+            if not final_text:
+                try:
+                    logger.debug(
+                        "Audio stream produced no transcript; falling back to text-only completion."
+                    )
+                    fallback_resp = openai_client.chat.completions.create(
+                        model=model_config.get_main_model(),
+                        messages=messages,
+                        max_tokens=max_tokens,
+                        temperature=0.3,
+                        stream=False,
+                    )
+                    fallback_content = fallback_resp.choices[0].message.content
+                    if fallback_content:
+                        final_text = fallback_content.strip()
+                        if stream_callback:
+                            stream_callback(final_text)
+                        if first_token_latency is None:
+                            first_token_latency = time.perf_counter() - t0
+                except Exception as fallback_exc:
+                    logger.warning("Fallback text completion failed: %s", fallback_exc)
+
+            tool_calls: List[Dict[str, Any]] = []
+            for entry in collected_calls.values():
+                arguments = entry.get("arguments") or ""
+                parsed_args = _maybe_json(arguments) if arguments else None
+                tool_calls.append(
+                    {
+                        "id": entry.get("id"),
+                        "name": entry.get("name"),
+                        "arguments": parsed_args if isinstance(parsed_args, dict) else arguments,
+                    }
+                )
+
+            return final_text, first_token_latency, tool_calls
 
         except Exception as e:
             logger.warning("Audio+bimodal stream failed: %s", e)
             return "".join(
                 part if isinstance(part, str) else str(part) for part in final_text_parts
-            ).strip()
-
-        final_text = "".join(
-            part if isinstance(part, str) else str(part) for part in final_text_parts
-        ).strip()
-
-        if not final_text:
-            try:
-                logger.debug("Audio stream produced no transcript; falling back to text-only completion.")
-                fallback_resp = openai_client.chat.completions.create(
-                    model=model_config.get_main_model(),
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=0.3,
-                    stream=False,
-                )
-                fallback_content = fallback_resp.choices[0].message.content
-                if fallback_content:
-                    final_text = fallback_content.strip()
-                    if stream_callback:
-                        stream_callback(final_text)
-            except Exception as fallback_exc:
-                logger.warning("Fallback text completion failed: %s", fallback_exc)
-                final_text = ""
-
-        return final_text
+            ).strip(), first_token_latency, []
 
     try:
         available_tools = tool_registry.get_tools_for_category(category) if enable_tools else []
@@ -215,158 +247,101 @@ def llm_generate_with_tools(
         tools_schema = _functions_to_tools(functions) if (enable_tools and functions) else None
 
         base_messages = build_conversation_messages(system, prompt, conversation_turns)
+        running_messages = base_messages[:]
 
-        # ----- forced tool branch (rare) -----
+        preloaded_tool_results: List[Dict[str, Any]] = []
         if forced_tool_result is not None:
-            tool_results.append(forced_tool_result)
+            payload = forced_tool_result.get("result", {}) or {}
             tool_name = forced_tool_result.get("tool_name", "product_knowledge_base_retriever")
-            fake_call_id = "tc-forced-1"
-            running = base_messages + [
-                {
-                    "role": "assistant",
-                    "tool_calls": [{
-                        "id": fake_call_id,
-                        "type": "function",
-                        "function": {"name": tool_name, "arguments": json.dumps({"query": "cached_context"})},
-                    }],
-                },
-                {
-                    "role": "tool",
-                    "tool_call_id": fake_call_id,
-                    "name": tool_name,
-                    "content": json.dumps(forced_tool_result),
-                },
-            ]
+            fake_call_id = forced_tool_result.get("id", "prefetch-1")
+            call_args: Dict[str, Any] = {}
+            if isinstance(payload, dict):
+                if "query" in payload:
+                    call_args["query"] = payload["query"]
+                if "category_hint" in payload:
+                    call_args["category_hint"] = payload["category_hint"]
+            if not call_args:
+                call_args = {"note": "prefetched_context"}
 
-            payload_bytes, content_chars = _message_stats(running)
-            full_text = _stream_bimodal_from_audio_model(running)
-            stage = "forced(model_audio)"
-            model_used = MODEL_AUDIO
-
-            total_elapsed = time.perf_counter() - t0
-            logger.info(
-                "req_id=%s llm_call stage=%s model=%s enable_tools=%s tool_results=%d first_token_ms=%.1f total_ms=%.1f payload_bytes=%d content_chars=%d",
-                request_id,
-                stage,
-                model_used,
-                enable_tools,
-                len(tool_results),
-                (first_token_latency or 0.0) * 1000,
-                total_elapsed * 1000,
-                payload_bytes,
-                content_chars,
-            )
-            return full_text, tool_results, total_elapsed, first_token_latency or total_elapsed
-
-        # ----- tool probe + execution -----
-        executed: List[dict] = []
-        msg: Optional[Dict[str, Any]] = None
-
-        if tools_schema:
-            payload_bytes, content_chars = _message_stats(base_messages)
-            probe_start = time.perf_counter()
-            resp = openai_client.chat.completions.create(
-                model=actual_model,  # probe with your usual text model
-                messages=base_messages,
-                max_tokens=max_tokens,
-                temperature=0.0,
-                tools=tools_schema,
-                tool_choice="required",
-                stream=False,
-            )
-            probe_ms = (time.perf_counter() - probe_start) * 1000
-            usage = getattr(resp, "usage", None)
-            completion_tokens = getattr(usage, "completion_tokens", None)
-            prompt_tokens = getattr(usage, "prompt_tokens", None)
-            logger.info(
-                "req_id=%s llm_call stage=tool_probe model=%s enable_tools=%s duration_ms=%.1f payload_bytes=%d content_chars=%d prompt_tokens=%s completion_tokens=%s",
-                request_id,
-                actual_model,
-                enable_tools,
-                probe_ms,
-                payload_bytes,
-                content_chars,
-                prompt_tokens,
-                completion_tokens,
-            )
-
-            raw_msg = resp.choices[0].message
-            msg = {"role": raw_msg.role, "tool_calls": getattr(raw_msg, "tool_calls", None)}
-
-            tool_calls = getattr(raw_msg, "tool_calls", None)
-            if tool_calls:
-                for tc in tool_calls:
-                    name = tc.function.name
-                    args = _maybe_json(tc.function.arguments) or {}
-                    impl = tool_registry.get_tool(name)
-                    result = tool_executor.execute_tool(impl, args)
-                    executed.append({"id": tc.id, "name": name, "result": result})
-
-            # Fallback: pseudo tool call encoded in content
-            if not executed and isinstance(getattr(raw_msg, "content", None), str):
-                pseudo = _maybe_json(raw_msg.content)
-                if pseudo and tools_schema:
-                    chosen_name = pseudo.get("name") or tools_schema[0]["function"]["name"]
-                    impl = tool_registry.get_tool(chosen_name)
-                    args = pseudo.get("arguments", {})
-                    result = tool_executor.execute_tool(impl, args)
-                    executed.append({"id": "tc-fallback-1", "name": chosen_name, "result": result})
-                    msg = {
+            running_messages.extend(
+                [
+                    {
                         "role": "assistant",
                         "tool_calls": [{
-                            "id": executed[0]["id"],
+                            "id": fake_call_id,
                             "type": "function",
-                            "function": {"name": chosen_name, "arguments": json.dumps(args)},
+                            "function": {"name": tool_name, "arguments": json.dumps(call_args)},
                         }],
-                    }
-
-        # ----- no tools used -> final stream (AUDIO MODEL) -----
-        if not executed:
-            payload_bytes, content_chars = _message_stats(base_messages)
-            full_text = _stream_bimodal_from_audio_model(base_messages)
-            stage = "direct(model_audio)"
-            model_used = MODEL_AUDIO
-
-            total_elapsed = time.perf_counter() - t0
-            logger.info(
-                "req_id=%s llm_call stage=%s model=%s enable_tools=%s tool_results=0 first_token_ms=%.1f total_ms=%.1f payload_bytes=%d content_chars=%d",
-                request_id,
-                stage,
-                model_used,
-                enable_tools,
-                (first_token_latency or 0.0) * 1000,
-                total_elapsed * 1000,
-                payload_bytes,
-                content_chars,
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": fake_call_id,
+                        "name": tool_name,
+                        "content": json.dumps(payload),
+                    },
+                ]
             )
-            return full_text, [], total_elapsed, first_token_latency or total_elapsed
-
-        # ----- tools used -> append tool results and stream final (AUDIO MODEL) -----
-        running = base_messages[:]
-        if msg:
-            running.append(msg)
-        for item in executed:
-            running.append(
+            preloaded_tool_results.append(
                 {
-                    "role": "tool",
-                    "tool_call_id": item["id"],
-                    "name": item["name"],
-                    "content": json.dumps(item["result"]),
+                    "tool_name": tool_name,
+                    "result": payload,
+                    "success": forced_tool_result.get("success", True),
+                    "from_cache": payload.get("from_cache") if isinstance(payload, dict) else None,
                 }
             )
 
-        payload_bytes, content_chars = _message_stats(running)
-        full_text = _stream_bimodal_from_audio_model(running)
-        stage = "tool_response(model_audio)"
-        model_used = MODEL_AUDIO
+        payload_bytes, content_chars = _message_stats(running_messages)
 
-        tool_results = [{"tool_name": x["name"], "result": x["result"]} for x in executed]
+        if openai_client is None:
+            # Offline fallback – reuse previous behaviour
+            tool_results = preloaded_tool_results[:]
+            offline_tool_result = forced_tool_result
+            if offline_tool_result is None and enable_tools:
+                tool = tool_registry.get_tool("product_knowledge_base_retriever")
+                if tool:
+                    params: Dict[str, Any] = {"query": prompt}
+                    exec_result = tool_executor.execute_tool(tool, params)
+                    if isinstance(exec_result, dict) and exec_result.get("success"):
+                        payload = exec_result.get("result", {}) or {}
+                        tool_results.append({"tool_name": tool.name, "result": payload})
+
+            answer = ""
+            if tool_results:
+                payload = tool_results[0].get("result", {}) or {}
+                recommendations = payload.get("recommendations") if isinstance(payload, dict) else None
+                if recommendations:
+                    answer = (recommendations[0].get("title") or "").strip()
+            if not answer:
+                answer = "I'm having trouble fetching products right now."
+            if stream_callback:
+                stream_callback(answer)
+            return answer, tool_results, time.perf_counter() - t0, first_token_latency or 0.0
+
+        full_text, ft_latency, streamed_calls = _stream_bimodal_from_audio_model(
+            running_messages,
+            max_tokens=max_tokens,
+            tools=tools_schema,
+            tool_choice=None,
+        )
+        if ft_latency is not None:
+            first_token_latency = ft_latency
+
+        tool_results = preloaded_tool_results[:]
+        for call in streamed_calls:
+            if call.get("name"):
+                tool_results.append(
+                    {
+                        "tool_name": call.get("name"),
+                        "arguments": call.get("arguments"),
+                        "tool_call_id": call.get("id"),
+                    }
+                )
+
         total_elapsed = time.perf_counter() - t0
         logger.info(
-            "req_id=%s llm_call stage=%s model=%s enable_tools=%s tool_results=%d first_token_ms=%.1f total_ms=%.1f payload_bytes=%d content_chars=%d",
+            "req_id=%s llm_call stage=audio_stream model=%s enable_tools=%s tool_results=%d first_token_ms=%.1f total_ms=%.1f payload_bytes=%d content_chars=%d",
             request_id,
-            stage,
-            model_used,
+            MODEL_AUDIO,
             enable_tools,
             len(tool_results),
             (first_token_latency or 0.0) * 1000,

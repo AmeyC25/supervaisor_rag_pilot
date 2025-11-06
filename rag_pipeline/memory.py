@@ -35,6 +35,7 @@ class CatState:
     last_product_info: Optional[Dict[str, Any]] = None
     last_product_timestamp: float = 0.0
     recent_products: List["ProductMemoryEntry"] = field(default_factory=list)
+    next_recommendation_offset: int = 0
 
 
 @dataclass
@@ -219,6 +220,37 @@ class Memory:
         if not entry:
             return None
         return dict(entry.product)
+
+    def get_recommendation_offset(self, cat: Optional[str]) -> int:
+        if not cat:
+            return 0
+        return self.get(cat).next_recommendation_offset
+
+    def set_recommendation_offset(self, cat: Optional[str], offset: int) -> None:
+        if not cat:
+            return
+        self.get(cat).next_recommendation_offset = max(0, int(offset))
+
+    def get_seen_skus(self, cat: Optional[str], limit: int = 12) -> List[str]:
+        if not cat:
+            return []
+        state = self.get(cat)
+        seen: List[str] = []
+        for entry in state.recent_products:
+            sku = (
+                entry.product.get("sku")
+                or entry.product.get("SKU")
+                or entry.product.get("product_id")
+                or entry.product.get("id")
+            )
+            if not sku:
+                continue
+            sku_str = str(sku).strip().lower()
+            if sku_str and sku_str not in seen:
+                seen.append(sku_str)
+            if len(seen) >= limit:
+                break
+        return seen
 
     def last_k_text(self, cat: str, k: int) -> str:
         state = self.get(cat)

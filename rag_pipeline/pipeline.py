@@ -140,6 +140,20 @@ GENERIC_PRODUCT_TOKENS: Set[str] = {
     "set",
 }
 
+GENERIC_DIRECT_REQUEST_FILLERS: Set[str] = {
+    "for",
+    "to",
+    "a",
+    "an",
+    "the",
+    "some",
+    "any",
+    "my",
+    "me",
+    "please",
+    "one",
+}
+
 ACKNOWLEDGEMENT_TOKENS: Set[str] = {
     "yes",
     "yeah",
@@ -489,7 +503,14 @@ class EnhancedPipeline:
         if not any(trigger in lowered for trigger in triggers):
             return False
         tokens = [tok for tok in re.findall(r"[a-z0-9]+", lowered) if tok not in NON_INFORMATIVE_TOKENS]
-        return len(tokens) >= 2
+        if len(tokens) < 2:
+            return False
+        informative_tokens = [
+            tok
+            for tok in tokens
+            if tok not in GENERIC_PRODUCT_TOKENS and tok not in GENERIC_DIRECT_REQUEST_FILLERS
+        ]
+        return bool(informative_tokens)
 
     def _is_detail_followup_query(self, user_q: str) -> bool:
         if not user_q:
@@ -1404,6 +1425,211 @@ class EnhancedPipeline:
             )
         return questions
 
+    def _reprioritize_by_focus(
+        self,
+        recommendations: List[Dict[str, Any]],
+        category: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        if not recommendations:
+            return recommendations
+
+        cat_key = self._category_for_memory(category)
+        if not cat_key or cat_key == "general":
+            return recommendations
+
+        preferences = self.memory.get_preferences(cat_key)
+        if not preferences:
+            return recommendations
+
+        focus_value = preferences.get("product_focus") or preferences.get("concern")
+        if not focus_value:
+            return recommendations
+
+        focus_tokens = {token.strip().lower() for token in focus_value.split() if token}
+        if not focus_tokens:
+            return recommendations
+
+        matched: List[Dict[str, Any]] = []
+        unmatched: List[Dict[str, Any]] = []
+
+        for rec in recommendations:
+            haystack_parts: List[str] = []
+            title = rec.get("title") or rec.get("name")
+            if title:
+                haystack_parts.append(str(title))
+            product_type = rec.get("product_type")
+            if product_type:
+                haystack_parts.append(str(product_type))
+            tags = rec.get("tags")
+            if isinstance(tags, list):
+                haystack_parts.extend(str(tag) for tag in tags if tag)
+            haystack = " ".join(haystack_parts).lower()
+            if not haystack:
+                unmatched.append(rec)
+                continue
+
+            if any(token in haystack for token in focus_tokens):
+                matched.append(rec)
+            else:
+                unmatched.append(rec)
+
+        if not matched:
+            return recommendations
+
+        reordered: List[Dict[str, Any]] = []
+        seen_ids: Set[int] = set()
+        for group in (matched, unmatched):
+            for rec in group:
+                rec_id = id(rec)
+                if rec_id in seen_ids:
+                    continue
+                seen_ids.add(rec_id)
+                reordered.append(rec)
+
+        return reordered
+
+    def _deprioritize_recent_products(
+        self,
+        recommendations: List[Dict[str, Any]],
+        category: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        if not recommendations:
+            return recommendations
+
+        cat_key = self._category_for_memory(category)
+        if cat_key == "general":
+            return recommendations
+
+        state = self.memory.get(cat_key)
+        recent_entries = getattr(state, "recent_products", []) or []
+        if not recent_entries:
+            return recommendations
+
+        recent_skus: List[str] = []
+        for entry in recent_entries:
+            sku = (
+                entry.product.get("sku")
+                or entry.product.get("SKU")
+                or entry.product.get("product_id")
+                or entry.product.get("id")
+            )
+            if not sku:
+                continue
+            sku_str = str(sku).strip().lower()
+            if sku_str and sku_str not in recent_skus:
+                recent_skus.append(sku_str)
+            if len(recent_skus) >= 8:
+                break
+
+        if not recent_skus:
+            return recommendations
+
+        reordered: List[Dict[str, Any]] = []
+        seen_ids: Set[int] = set()
+
+        def sku_key(rec: Dict[str, Any]) -> Optional[str]:
+            value = (
+                rec.get("sku")
+                or rec.get("SKU")
+                or rec.get("product_id")
+                or rec.get("id")
+            )
+            if not value:
+                return None
+            return str(value).strip().lower()
+
+        for rec in recommendations:
+            key = sku_key(rec)
+            if key and key in recent_skus:
+                continue
+            rec_id = id(rec)
+            if rec_id in seen_ids:
+                continue
+            seen_ids.add(rec_id)
+            reordered.append(rec)
+
+        for rec in recommendations:
+            rec_id = id(rec)
+            if rec_id in seen_ids:
+                continue
+            seen_ids.add(rec_id)
+            reordered.append(rec)
+
+        return reordered
+
+    def _filter_seen_recommendations(
+        self,
+        recommendations: List[Dict[str, Any]],
+        category: Optional[str],
+        *,
+        preserve_first: bool = False,
+    ) -> List[Dict[str, Any]]:
+        if not recommendations:
+            return recommendations
+
+        cat_key = self._category_for_memory(category)
+        if cat_key == "general":
+            return recommendations
+
+        seen_skus = self.memory.get_seen_skus(cat_key)
+        if not seen_skus:
+            return recommendations
+
+        filtered: List[Dict[str, Any]] = []
+        seen_set = set(seen_skus)
+
+        for rec in recommendations:
+            sku = (
+                rec.get("sku")
+                or rec.get("SKU")
+                or rec.get("product_id")
+                or rec.get("id")
+            )
+            key = str(sku).strip().lower() if sku else None
+            if key and key in seen_set:
+                continue
+            filtered.append(rec)
+
+        if filtered:
+            return filtered
+
+        if not preserve_first:
+            return recommendations
+
+        # allow at least first unseen if everything filtered; pick next after removing duplicates
+        unique: List[Dict[str, Any]] = []
+        seen_keys: Set[str] = set()
+        for rec in recommendations:
+            key = str(
+                rec.get("sku")
+                or rec.get("SKU")
+                or rec.get("product_id")
+                or rec.get("id")
+                or ""
+            ).strip().lower()
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            unique.append(rec)
+        return unique
+
+    def _missing_required_topics(self, category: Optional[str]) -> List[str]:
+        cat_key = self._category_for_memory(category)
+        if cat_key == "general":
+            return []
+        templates = self.clarification_templates.get(cat_key, [])
+        preferences = self.memory.get_preferences(cat_key)
+        missing: List[str] = []
+        for template in templates:
+            topic = template.get("topic")
+            if not topic or not template.get("required", True):
+                continue
+            value = preferences.get(topic)
+            if value:
+                continue
+            missing.append(topic)
+        return missing
+
     def _get_text_embedding(self, text: str) -> Optional[np.ndarray]:
         if not text:
             return None
@@ -1550,11 +1776,39 @@ class EnhancedPipeline:
                 if key not in props or not props[key]:
                     props[key] = value
         elif component == "Options":
+            flow = self.active_clarification
+            if "category" not in props and isinstance(flow, ClarificationFlowState):
+                props["category"] = flow.category
+
+            active_question: Optional[ClarificationQuestion] = None
+            if isinstance(flow, ClarificationFlowState):
+                if flow.awaiting_index is not None and 0 <= flow.awaiting_index < len(flow.questions):
+                    active_question = flow.questions[flow.awaiting_index]
+                elif flow.current_index > 0 and flow.current_index - 1 < len(flow.questions):
+                    active_question = flow.questions[flow.current_index - 1]
+                elif flow.questions:
+                    active_question = flow.questions[0]
+
             questions_payload = props.get("questions")
-            if questions_payload is None:
-                props["questions"] = []
-            elif not isinstance(questions_payload, list):
-                props["questions"] = []
+            if not isinstance(questions_payload, list) or not questions_payload:
+                if isinstance(flow, ClarificationFlowState) and active_question:
+                    props["questions"] = self._build_canvas_clarification_questions(flow, active_question.topic)
+                else:
+                    props["questions"] = []
+
+            if "active_question_id" not in props and active_question is not None:
+                props["active_question_id"] = active_question.id
+
+            progress = props.get("progress")
+            if not isinstance(progress, dict) and isinstance(flow, ClarificationFlowState):
+                current_position = len(flow.answers) + 1
+                total_questions = len(flow.questions)
+                if current_position > total_questions:
+                    current_position = total_questions
+                props["progress"] = {
+                    "current": current_position,
+                    "total": total_questions,
+                }
 
         return canvas_spec
 
@@ -1701,6 +1955,40 @@ class EnhancedPipeline:
             return True
         return lowered.endswith("?") or (len(lowered.split()) >= 7 and "product" in lowered)
 
+    def _wants_alternative(self, user_q: str) -> bool:
+        lowered = user_q.strip().lower()
+        if not lowered:
+            return False
+        alt_phrases = [
+            "another option",
+            "another one",
+            "something else",
+            "someone else",
+            "other than this",
+            "other than that",
+            "different one",
+            "different option",
+            "more options",
+            "more option",
+            "anything else",
+            "else instead",
+            "else you have",
+            "else can i get",
+            "else do you have",
+            "show me others",
+            "other options",
+            "other products",
+            "other conditioner",
+            "other shampoo",
+        ]
+        if any(phrase in lowered for phrase in alt_phrases):
+            return True
+        if "more" in lowered and "option" in lowered:
+            return True
+        if "other" in lowered and ("this" in lowered or "one" in lowered):
+            return True
+        return False
+
     def _clarification_question_payload(self, question: ClarificationQuestion) -> Dict[str, Any]:
         return {
             "id": question.id,
@@ -1744,6 +2032,37 @@ class EnhancedPipeline:
             "max_questions": MAX_CLARIFICATION_QUESTIONS,
         }
 
+    def _build_canvas_clarification_questions(
+        self,
+        flow: ClarificationFlowState,
+        active_topic: str,
+    ) -> List[Dict[str, Any]]:
+        questions_payload: List[Dict[str, Any]] = []
+        for question in flow.questions:
+            if not question:
+                continue
+            status = "upcoming"
+            if question.topic in flow.answers:
+                status = "answered"
+            elif question.topic == active_topic:
+                status = "active"
+            entry: Dict[str, Any] = {
+                "id": question.id,
+                "topic": question.topic,
+                "title": question.text,
+                "text": question.text,
+                "required": question.required,
+                "status": status,
+                "options": [
+                    {"title": option, "value": option}
+                    for option in (question.options or [])
+                ],
+            }
+            if question.topic in flow.answers:
+                entry["answer"] = flow.answers[question.topic]
+            questions_payload.append(entry)
+        return questions_payload
+
     def _ask_next_clarification_question(
         self,
         flow: ClarificationFlowState,
@@ -1763,15 +2082,7 @@ class EnhancedPipeline:
         if stream_callback:
             stream_callback(message)
 
-        pending_questions_payload: List[Dict[str, Any]] = [
-            {
-                "title": question.text,
-                "options": [
-                    {"title": option}
-                    for option in (question.options or [])
-                ],
-            }
-        ]
+        questions_payload = self._build_canvas_clarification_questions(flow, question.topic)
 
         logger.info(
             "req_id=%s event=clarification_question index=%d/%d category=%s topic=%s",
@@ -1798,7 +2109,13 @@ class EnhancedPipeline:
             "canvas_spec": {
                 "component": "Options",
                 "props": {
-                    "questions": pending_questions_payload,
+                    "category": flow.category,
+                    "questions": questions_payload,
+                    "active_question_id": question.id,
+                    "progress": {
+                        "current": len(flow.answers) + 1,
+                        "total": len(flow.questions),
+                    },
                 },
             },
             "clarification_options": question.options or [],
@@ -2151,22 +2468,27 @@ class EnhancedPipeline:
 
         if self.active_clarification is not None:
             return False
-        if metrics.get("controller_requested_clarification"):
-            logger.debug("clarification: requested_by_controller")
-            return True
-        if metrics.get("direct_product_match"):
+
+        missing_required_topics = metrics.get("missing_required_topics") or []
+        if not isinstance(missing_required_topics, list):
+            missing_required_topics = []
+        if metrics.get("direct_product_match") and not missing_required_topics:
             logger.debug("clarification: skipping (direct_product_match existing)")
             return False
-        if metrics.get("likely_followup_query"):
+        if metrics.get("likely_followup_query") and not missing_required_topics:
             logger.debug("clarification: skipping (likely_followup_query)")
             return False
 
         preference_topics = metrics.get("preference_topics") or []
-        if isinstance(preference_topics, list) and len(preference_topics) >= MAX_CLARIFICATION_QUESTIONS:
+        if (
+            not missing_required_topics
+            and isinstance(preference_topics, list)
+            and len(preference_topics) >= MAX_CLARIFICATION_QUESTIONS
+        ):
             logger.debug("clarification: skipping (preferences already collected)")
             return False
 
-        if metrics.get("clarification_completed"):
+        if metrics.get("clarification_completed") and not missing_required_topics:
             logger.debug("clarification: skipping (already completed for this query)")
             return False
 
@@ -2193,6 +2515,16 @@ class EnhancedPipeline:
         ]
         if not informative_tokens:
             logger.debug("clarification: needed (no_informative_tokens)")
+            return True
+        if self._looks_like_direct_product_request(user_q):
+            logger.debug("clarification: skipping (specific_direct_request_detected)")
+            return False
+
+        if missing_required_topics:
+            logger.debug(
+                "clarification: needed (missing_required_topics=%s)",
+                ",".join(missing_required_topics),
+            )
             return True
 
         # Default behaviour: gather clarifications for any fresh product request.
@@ -3040,6 +3372,12 @@ class EnhancedPipeline:
                     pref_topics.append(topic)
 
         current_preferences = self.memory.get_preferences(normalized_cat)
+        if normalized_cat:
+            missing_required_topics = self._missing_required_topics(normalized_cat)
+            if missing_required_topics:
+                metrics["missing_required_topics"] = missing_required_topics
+            else:
+                metrics.pop("missing_required_topics", None)
         if current_preferences:
             pref_topics = metrics.setdefault("preference_topics", [])
             for topic in current_preferences.keys():
@@ -3071,10 +3409,11 @@ class EnhancedPipeline:
                     controller_meta["controller_requested_confirmation"] = True
                     controller_meta.setdefault("controller_requested_clarification", True)
 
+        fallback_direct_request = self._looks_like_direct_product_request(user_q)
         if (
-            not metrics.get("direct_product_match")
+            fallback_direct_request
+            and not metrics.get("direct_product_match")
             and not metrics.get("candidate_product_info")
-            and self._looks_like_direct_product_request(user_q)
         ):
             fallback_product = self._resolve_direct_product({}, user_q, cat)
             if fallback_product:
@@ -3394,6 +3733,7 @@ class EnhancedPipeline:
         top_recommendations: List[Dict[str, Any]] = []
         forced_tool_result: Optional[Dict[str, Any]] = None
         enable_tools = True
+        wants_alternative = self._wants_alternative(user_q)
 
         direct_product_info = metrics.get("direct_product_info")
         if isinstance(direct_product_info, dict):
@@ -3452,7 +3792,6 @@ class EnhancedPipeline:
                 top_recommendations = [direct_product_info]
 
             allow_direct_answer = True
-            enable_tools = False
             metrics["direct_product_served"] = True
         elif reuse_decision:
             _, reuse_context, reuse_similarity, _ = reuse_decision
@@ -3468,6 +3807,20 @@ class EnhancedPipeline:
                 len(top_recommendations),
             )
         else:
+            if wants_alternative and forced_tool_result is None:
+                cat_key = self._category_for_memory(cat)
+                prefetch_alt = self._prefetch_primary_tool(cat, user_q)
+                if prefetch_alt:
+                    payload = prefetch_alt.get("result", {}) or {}
+                    recs = payload.get("recommendations") or payload.get("products") or []
+                    filtered = self._filter_seen_recommendations(recs, cat_key, preserve_first=False)
+                    if filtered:
+                        payload["recommendations"] = filtered
+                        prefetch_alt["result"] = payload
+                        forced_tool_result = prefetch_alt
+                        top_recommendations = filtered
+                        enable_tools = False
+                        metrics["requested_alternative"] = True
             continuation_score = metrics.get("continuation_score", 0.0)
             user_lower = user_q.lower()
             followup_signals = (
@@ -3506,25 +3859,28 @@ class EnhancedPipeline:
                     continuation_score,
                 )
             else:
-                prefetch_start = time.perf_counter()
-                prefetched = self._prefetch_primary_tool(cat, user_q)
-                cached_flag = None
-                if prefetched:
-                    cached_flag = prefetched.get("result", {}).get("cached")
-                timings["tool_execution_ms"] = log_stage(
-                    "tool_prefetch",
-                    prefetch_start,
-                    success=bool(prefetched),
-                    cached=cached_flag,
-                )
-                if prefetched:
-                    forced_tool_result = prefetched
-                    enable_tools = False
-                    payload = prefetched.get("result", {}) or {}
-                    recs = payload.get("recommendations") or []
-                    if recs:
-                        top_recommendations = recs
-                        allow_direct_answer = True
+                if forced_tool_result is not None:
+                    timings.setdefault("tool_execution_ms", 0.0)
+                else:
+                    prefetch_start = time.perf_counter()
+                    prefetched = self._prefetch_primary_tool(cat, user_q)
+                    cached_flag = None
+                    if prefetched:
+                        cached_flag = prefetched.get("result", {}).get("cached")
+                    timings["tool_execution_ms"] = log_stage(
+                        "tool_prefetch",
+                        prefetch_start,
+                        success=bool(prefetched),
+                        cached=cached_flag,
+                    )
+                    if prefetched:
+                        forced_tool_result = prefetched
+                        enable_tools = False
+                        payload = prefetched.get("result", {}) or {}
+                        recs = payload.get("recommendations") or []
+                        if recs:
+                            top_recommendations = recs
+                            allow_direct_answer = True
 
         system = get_professional_system_prompt(cat, allow_direct_answer=allow_direct_answer)
 
@@ -3621,10 +3977,25 @@ class EnhancedPipeline:
             len(tool_results),
         )
 
+        canvas_payload: Optional[Dict[str, Any]] = None
+        knowledge_results: List[Dict[str, Any]] = []
         if effective_enable_tools and tool_results:
-            tool_output = tool_results[0].get("result", {})
+            for entry in tool_results:
+                if not isinstance(entry, dict):
+                    continue
+                if "result" in entry:
+                    knowledge_results.append(entry)
+                elif entry.get("tool_name") == "canvas_payload":
+                    payload_args = entry.get("arguments")
+                    if isinstance(payload_args, dict):
+                        canvas_payload = payload_args
+                    elif isinstance(entry.get("result"), dict):
+                        canvas_payload = entry["result"]
+
+        if knowledge_results:
+            tool_output = knowledge_results[0].get("result", {}) or {}
             recommendations = tool_output.get("recommendations")
-            if tool_output.get("success") and recommendations and not tool_output.get("from_cache"):
+            if isinstance(recommendations, list) and tool_output.get("success") and not tool_output.get("from_cache"):
                 self.memory.store_tool_context(
                     cat,
                     user_q,
@@ -3723,13 +4094,33 @@ class EnhancedPipeline:
                 minimum_cards,
             )
         canvas_spec: Optional[Dict[str, Any]] = None
-        if recommendations:
+        if canvas_payload:
+            canvas_spec = canvas_payload
+            metrics["canvas_payload_from_llm"] = True
+        elif recommendations:
             ranked_recommendations = (
                 self._rank_products_by_name_similarity(user_q, recommendations, metrics)
                 if not direct_product
                 else recommendations
             )
             recommendations = ranked_recommendations
+            if not direct_product:
+                recommendations = self._reprioritize_by_focus(recommendations, cat)
+                if wants_alternative and "requested_alternative" not in metrics:
+                    metrics["requested_alternative"] = True
+                cat_key = normalized_cat or self._category_for_memory(cat)
+                if wants_alternative:
+                    recommendations = self._deprioritize_recent_products(recommendations, cat_key)
+                    if recommendations:
+                        offset = self.memory.get_recommendation_offset(cat_key) % len(recommendations)
+                        if offset <= 0:
+                            offset = 1 % len(recommendations)
+                        if offset > 0:
+                            recommendations = recommendations[offset:] + recommendations[:offset]
+                        next_offset = (offset + 1) % len(recommendations)
+                        self.memory.set_recommendation_offset(cat_key, next_offset)
+                else:
+                    self.memory.set_recommendation_offset(cat_key, 1 if recommendations else 0)
             if normalized_cat and normalized_cat != "general" and recommendations:
                 self.memory.set_last_product(
                     normalized_cat,
@@ -3773,7 +4164,7 @@ class EnhancedPipeline:
                     }
             canvas_spec = self._augment_canvas_spec(canvas_spec, canvas_recommendations or recommendations)
         canvas_component = canvas_spec.get("component") if isinstance(canvas_spec, dict) else None
-        log_stage("canvas_spec", canvas_start, component=canvas_component)
+        log_stage("canvas_spec", canvas_start, canvas_payload=canvas_spec)
         final_result = {
             "category": cat,
             "intent": intent,
