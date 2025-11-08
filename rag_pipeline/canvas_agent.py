@@ -67,9 +67,18 @@ PAGE COMPONENT RULES
 - Add "highlighted": [{{"sku": "...", "position": "..."}}] for each recommendation with a placement. If a placement is unknown, still include {{"sku": "..."}}.
 
 2) "Options"
-- Use when gathering more preferences (finish, concern, shade, etc.).
-- Props MUST include "category" (haircare/skincare/makeup/fragrance).
-- If products are available, include "skus": ["..."] so the UI can show them.
+- Use when the assistant is asking clarifying questions to gather preferences.
+- Props MUST include "questions" array with ALL questions from VOICE RESPONSE SUMMARY.
+- The assistant typically asks 3 clarifying questions, parse them ALL from the spoken response.
+- Extract ALL question texts from the assistant's spoken response (look for question marks).
+- Generate 3-5 relevant options for each question based on context:
+  * Hair type questions → Dry, Oily, Normal, Combination
+  * Skin type questions → Dry, Oily, Combination, Sensitive, Normal
+  * Concern questions → Damage, Volume, Hydration, Repair, Brightening, etc.
+  * Budget questions → Under $20, $20-$50, $50-$100, Over $100
+- If the assistant's question already mentions options (e.g., "dry, oily, or normal"), extract those exact options.
+- Return component "Options" with "questions" prop containing array of question objects.
+- Each question object has "title" (the question text) and "options" (array of option objects with "title" field).
 
 3) "Product"
 - Use when focusing on 1-2 hero items.
@@ -94,10 +103,24 @@ PROMOTION & HIGHLIGHTING
 
 OUTPUT REQUIREMENTS
 - Always respond with JSON: {{"component": "...", "props": {{...}}}}.
-- "props" must never be empty. Include section_id, highlighted SKUs, or products.
+- "props" must never be empty.
+- For "Options" component: MUST include "questions" array with question from assistant's response and relevant options.
+- For "Display" component: Include section_id and highlighted SKUs.
+- For "Product" component: Include products array with SKUs.
 - SKUs MUST come ONLY from RETRIEVED PRODUCT CONTEXT. Use STORE_JSON only to attach placement {{"position": "..."}} when known and the correct section_id.
 - When user asked for "more/similar/alternatives", include AT LEAST 5 SKUs in highlighted.
-- Example: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}, {{"sku": "2266765"}}, {{"sku": "1234567"}}, {{"sku": "3456789"}}, {{"sku": "4567890"}}]}}}}
+
+EXAMPLES:
+1) Clarification questions (3 questions):
+   Assistant: "What's your hair type - dry, oily, or normal? What's your main concern - damage, volume, or hydration? Any budget preference?"
+   Return: {{"component": "Options", "props": {{"questions": [
+     {{"title": "What's your hair type - dry, oily, or normal?", "options": [{{"title": "Dry"}}, {{"title": "Oily"}}, {{"title": "Normal"}}]}},
+     {{"title": "What's your main concern - damage, volume, or hydration?", "options": [{{"title": "Damage"}}, {{"title": "Volume"}}, {{"title": "Hydration"}}]}},
+     {{"title": "Any budget preference?", "options": [{{"title": "Under $20"}}, {{"title": "$20-$50"}}, {{"title": "$50+"}}]}}
+   ]}}}}
+
+2) Product recommendations:
+   Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}, {{"sku": "2266765"}}, {{"sku": "1234567"}}]}}}}
 """
     return prompt
 
