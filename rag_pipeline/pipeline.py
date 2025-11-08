@@ -4370,7 +4370,7 @@ class EnhancedPipeline:
                 user_query=user_q,
                     spoken_response=answer,  # CRITICAL: Pass spoken response to match products
             )
-                logger.info("req_id=%s canvas_spec source=canvas_agent component=%s", 
+            logger.info("req_id=%s canvas_spec source=canvas_agent component=%s", 
                            request_id, canvas_spec.get("component") if canvas_spec else None)
             if isinstance(canvas_spec, dict):
                 canvas_spec.pop("speak", None)
