@@ -36,6 +36,7 @@ GUIDANCE_COMMON: List[str] = [
     "find anything and ask if they have questions about other products.",
     "- Be conversational and helpful, not robotic.",
     "- Do not make up information about products.",
+    "- After speaking your answer, immediately call the `canvas_payload` tool with a JSON payload that matches what you just said. The payload must include the component and props (with SKUs) for the shopper display.",
 ]
 
 GUIDANCE_ALLOW_DIRECT: List[str] = [
@@ -50,6 +51,7 @@ GUIDANCE_ALLOW_DIRECT: List[str] = [
     "- Speak in a single, short sentence (max 20 words).",
     "- Mention only the top product name and one short benefit or action.",
     "- End with a yes/no follow-up question phrased in six words or fewer.",
+    "- After speaking, call `canvas_payload` with the same recommendation. Use component \"Product\" for one item or \"Display\" with props.highlighted listing the SKUs in spoken order.",
     "- If clarification is needed, say exactly 'Follow-up question: <12 word question>'.",
 ]
 
@@ -65,6 +67,7 @@ GUIDANCE_REQUIRE_TOOL: List[str] = [
     "- Reply with one short sentence naming the single best product.",
     "- Never cite more than one benefit; avoid feature lists.",
     "- Always finish with a yes/no follow-up question under six words.",
+    "- After speaking, call `canvas_payload` with the exact product(s) you just described. Use component \"Product\" for a single hero or \"Display\" with props.highlighted including SKUs.",
 ]
 
 

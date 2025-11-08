@@ -86,12 +86,18 @@ PROMOTION & HIGHLIGHTING
 - If the user requests a comparison, return "Comparison" with two SKUs.
 - If they drill into a specific product, return "Product" with that SKU.
 - Otherwise, return "Display" with the appropriate section and highlighted SKUs.
+- Read USER QUERY and VOICE RESPONSE SUMMARY to understand what the user asked for.
+- If user query contains "more", "similar", "alternative", "other", "show me more" → Show AT LEAST 5 products.
+- Match product names/brands from VOICE RESPONSE to products in RETRIEVED PRODUCT CONTEXT.
+- Use SKUs in the SAME ORDER as RETRIEVED PRODUCT CONTEXT (first product = most relevant).
+- If uncertain, use "Display" with first 5 products from RETRIEVED PRODUCT CONTEXT.
 
 OUTPUT REQUIREMENTS
 - Always respond with JSON: {{"component": "...", "props": {{...}}}}.
 - "props" must never be empty. Include section_id, highlighted SKUs, or products.
-- Only use SKUs found in RETRIEVED PRODUCT CONTEXT or STORE_JSON placements.
-- Example: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}, {{"sku": "2266765"}}]}}}}
+- SKUs MUST come ONLY from RETRIEVED PRODUCT CONTEXT. Use STORE_JSON only to attach placement {{"position": "..."}} when known and the correct section_id.
+- When user asked for "more/similar/alternatives", include AT LEAST 5 SKUs in highlighted.
+- Example: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}, {{"sku": "2266765"}}, {{"sku": "1234567"}}, {{"sku": "3456789"}}, {{"sku": "4567890"}}]}}}}
 """
     return prompt
 

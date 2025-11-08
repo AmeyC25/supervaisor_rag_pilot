@@ -298,8 +298,30 @@ class SemanticContextManager:
         if not self.category_embeddings:
             return self._classify_category_fallback(text), 0.5
 
+        text_lower = text.lower().strip()
+        
+        # CRITICAL: Detect ambiguous follow-up queries that should inherit recent_category
+        # These queries don't have explicit category keywords and must use context
+        followup_patterns = [
+            'similar', 'more', 'other', 'alternative', 'another', 'different',
+            'any more', 'show me more', 'more options', 'other options',
+            'cheaper', 'expensive', 'affordable', 'price', 'cost',
+            'any other', 'something else', 'what else'
+        ]
+        
+        # Check if this is a short follow-up query without explicit category mention
+        is_followup_query = any(pattern in text_lower for pattern in followup_patterns)
+        has_explicit_category = any(cat in text_lower for cat in ['haircare', 'hair', 'skincare', 'skin', 'makeup', 'fragrance', 'perfume'])
+        
+        # If it's a follow-up query without explicit category AND we have recent_category
+        # Return recent_category with high confidence
+        if is_followup_query and not has_explicit_category and recent_category and recent_category != "general":
+            # Verify recent_category is valid
+            if recent_category in self.category_embeddings or recent_category in ['haircare', 'skincare', 'makeup', 'fragrance']:
+                return recent_category, 0.95
+
         # EXPLICIT KEYWORD OVERRIDES for common misclassifications
-        text_lower = text.lower()
+        # (text_lower already defined above)
         
         # Makeup products (often confused with skincare)
         makeup_keywords = [
@@ -321,6 +343,9 @@ class SemanticContextManager:
             'lipstain',
             'lip gloss',
             'lip liner',
+            'lip oil',  # Added: lip oil is makeup
+            'lip balm',  # Added: lip balm is makeup
+            'lip color',  # Added
             'eye makeup',
             'face makeup',
         ]
