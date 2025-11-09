@@ -67,7 +67,8 @@ PAGE COMPONENT RULES
 - Add "highlighted": [{{"sku": "...", "position": "..."}}] for each recommendation with a placement. If a placement is unknown, still include {{"sku": "..."}}.
 
 2) "Options"
-- Use when the assistant is asking clarifying questions to gather preferences.
+- 🚨 ONLY use when RETRIEVED PRODUCT CONTEXT is EMPTY and assistant is asking clarifying questions.
+- If RETRIEVED PRODUCT CONTEXT has products, use "Display" or "Product" instead (even if voice response contains questions).
 - Props MUST include "questions" array with ALL questions from VOICE RESPONSE SUMMARY.
 - The assistant typically asks 3 clarifying questions, parse them ALL from the spoken response.
 - Extract ALL question texts from the assistant's spoken response (look for question marks).
@@ -90,16 +91,23 @@ PAGE COMPONENT RULES
 
 5) Never return "Home" or "Map" in this flow.
 
-PROMOTION & HIGHLIGHTING
-- Use the latest USER plus ASSISTANT message and the RAG recommendations.
-- If the user requests a comparison, return "Comparison" with two SKUs.
-- If they drill into a specific product, return "Product" with that SKU.
-- Otherwise, return "Display" with the appropriate section and highlighted SKUs.
-- Read USER QUERY and VOICE RESPONSE SUMMARY to understand what the user asked for.
-- If user query contains "more", "similar", "alternative", "other", "show me more" → Show AT LEAST 5 products.
-- Match product names/brands from VOICE RESPONSE to products in RETRIEVED PRODUCT CONTEXT.
-- Use SKUs in the SAME ORDER as RETRIEVED PRODUCT CONTEXT (first product = most relevant).
-- If uncertain, use "Display" with first 5 products from RETRIEVED PRODUCT CONTEXT.
+DECISION FLOW (Follow this order):
+
+1. CHECK RETRIEVED PRODUCT CONTEXT FIRST:
+   - If RETRIEVED PRODUCT CONTEXT is NOT EMPTY (has products) → Use "Display" or "Product" component
+   - If RETRIEVED PRODUCT CONTEXT is EMPTY → Use "Options" component (if assistant is asking questions)
+
+2. PROMOTION & HIGHLIGHTING (when products available):
+   - If the user requests a comparison, return "Comparison" with two SKUs.
+   - If they drill into a specific product, return "Product" with that SKU.
+   - Otherwise, return "Display" with the appropriate section and highlighted SKUs.
+   - If user query contains "more", "similar", "alternative", "other", "show me more" → Show AT LEAST 5 products.
+   - Match product names/brands from VOICE RESPONSE to products in RETRIEVED PRODUCT CONTEXT.
+   - Use SKUs in the SAME ORDER as RETRIEVED PRODUCT CONTEXT (first product = most relevant).
+
+3. IGNORE trailing questions in VOICE RESPONSE when products are available:
+   - If assistant says "Product X is great. Do you prefer Y?" and products are in RETRIEVED PRODUCT CONTEXT → Show "Display" with products
+   - Simple engagement questions like "Want to see more?" should NOT trigger Options component
 
 OUTPUT REQUIREMENTS
 - Always respond with JSON: {{"component": "...", "props": {{...}}}}.
@@ -111,7 +119,9 @@ OUTPUT REQUIREMENTS
 - When user asked for "more/similar/alternatives", include AT LEAST 5 SKUs in highlighted.
 
 EXAMPLES:
-1) Clarification questions (3 questions):
+
+1) Clarification questions (NO products in RETRIEVED PRODUCT CONTEXT):
+   RETRIEVED PRODUCT CONTEXT: []
    Assistant: "What's your hair type - dry, oily, or normal? What's your main concern - damage, volume, or hydration? Any budget preference?"
    Return: {{"component": "Options", "props": {{"questions": [
      {{"title": "What's your hair type - dry, oily, or normal?", "options": [{{"title": "Dry"}}, {{"title": "Oily"}}, {{"title": "Normal"}}]}},
@@ -119,8 +129,16 @@ EXAMPLES:
      {{"title": "Any budget preference?", "options": [{{"title": "Under $20"}}, {{"title": "$20-$50"}}, {{"title": "$50+"}}]}}
    ]}}}}
 
-2) Product recommendations:
-   Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}, {{"sku": "2266765"}}, {{"sku": "1234567"}}]}}}}
+2) Product recommendations (products in RETRIEVED PRODUCT CONTEXT):
+   RETRIEVED PRODUCT CONTEXT: [{{"sku": "2442200", ...}}, {{"sku": "2266765", ...}}]
+   Assistant: "The Repair Shampoo is great. Want to see more?"
+   Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}, {{"sku": "2266765"}}]}}}}
+
+3) ❌ WRONG - Products available but showing Options:
+   RETRIEVED PRODUCT CONTEXT: [{{"sku": "2442200", ...}}]
+   Assistant: "The Repair Shampoo is great. Do you prefer sulfate-free?"
+   ❌ WRONG Return: {{"component": "Options", "props": ...}}
+   ✅ CORRECT Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}]}}}}
 """
     return prompt
 
