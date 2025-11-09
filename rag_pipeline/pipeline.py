@@ -34,7 +34,7 @@ from .llm import llm_generate, llm_generate_with_tools, summarize_text
 from .local_embeddings import embed_text
 from .memory import CachedToolContext, Memory
 from .performance import performance_profiler
-from .prompts import build_professional_answer_prompt, get_professional_system_prompt
+from .prompts import build_professional_answer_prompt, get_professional_system_prompt, get_llm_first_system_prompt
 from .providers import openai_client
 from .semantic import classify_category_nlp, classify_intent
 from .tools import tool_executor, tool_registry
@@ -3260,7 +3260,27 @@ class EnhancedPipeline:
         clarification_context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
-        Main pipeline handler with clarification support.
+        Simplified LLM-first pipeline handler - LLM handles all classification and decisions.
+        
+        Args:
+            user_q: User query text
+            stream_callback: Optional callback for streaming responses
+            clarification_context: Context from previous clarification round (for backward compatibility)
+                
+        Returns:
+            Dict with spoken_response, recommendations, canvas_spec, etc.
+        """
+        return self.handle_llm_first(user_q, stream_callback, clarification_context)
+    
+    def handle_llm_first(
+        self, 
+        user_q: str, 
+        stream_callback: Optional[Callable[[str], None]] = None,
+        clarification_context: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """
+        LLM-first pipeline: All decisions (category, intent, product search, clarification) 
+        are made by the main LLM, not hardcoded classifiers.
         
         Args:
             user_q: User query text
@@ -3268,7 +3288,7 @@ class EnhancedPipeline:
             clarification_context: Context from previous clarification round
                 
         Returns:
-            Dict with spoken_response containing either clarifying question or answer
+            Dict with spoken_response, recommendations, canvas_spec, etc.
         """
         timings: Dict[str, float] = {}
         t_start = time.perf_counter()
@@ -3287,8 +3307,7 @@ class EnhancedPipeline:
             )
             return duration_ms
 
-        logger.info("req_id=%s event=request_start query=%r clarification=%s", 
-                   request_id, user_q, bool(clarification_context))
+        logger.info("req_id=%s event=request_start_llm_first query=%r", request_id, user_q)
 
         def emit(token: str) -> None:
             if not token:
@@ -3297,1132 +3316,168 @@ class EnhancedPipeline:
             if stream_callback:
                 stream_callback(token)
 
-        preference_summary_from_flow: Optional[str] = None
-        clarification_result: Optional[ClarificationAnswerResult] = None
-        classification_override: Optional[Tuple[str, float, Dict[str, Any]]] = None
-        resumed_category: Optional[str] = None
-
-        if clarification_context:
-            logger.debug(
-                "req_id=%s note=legacy_clarification_context_ignored", request_id
-            )
-
-        if self.active_clarification and clarification_context is None:
-            clarification_result = self._handle_active_clarification_answer(
-                user_q, request_id, t_start, emit
-            )
-            if clarification_result.response is not None:
-                return clarification_result.response
-            if clarification_result.new_query is not None:
-                user_q = clarification_result.new_query
-            if clarification_result.classification_override is not None:
-                classification_override = clarification_result.classification_override
-            if clarification_result.resume_category:
-                resumed_category = clarification_result.resume_category
-        if clarification_result and clarification_result.preference_summary:
-            preference_summary_from_flow = clarification_result.preference_summary
-
-        controller_payload: Optional[Dict[str, Any]] = None
-        controller_timings: Dict[str, float] = {}
-        controller_preferences: Dict[str, str] = {}
-        controller_followup = False
-        controller_meta: Dict[str, Any] = {}
-        intent_override: Optional[str] = None
-        controller_confidence: Optional[float] = None
-        controller_direct_candidate = False
-        controller_direct_confidence: Optional[float] = None
-        controller_direct_signals: Dict[str, Any] = {}
-        controller_needs_clarification: Optional[bool] = None
-        if self.unified_classifier:
-            summary = self._controller_conversation_summary()
-            pref_snapshot = self._controller_preference_snapshot()
-            recent_category_hint = self.memory.get_last_user_category()
-            product_titles = self._controller_recent_product_titles()
-            payload, controller_timings = self.unified_classifier.analyze(
-                user_q,
-                conversation_summary=summary,
-                recent_preferences=pref_snapshot,
-                recent_category=recent_category_hint,
-                last_product_titles=product_titles,
-                request_id=request_id,
-            )
-            timings.update(controller_timings)
-            if isinstance(payload, dict):
-                controller_payload = payload
-                intent_override = payload.get("intent")
-                controller_category = payload.get("category")
-                controller_confidence = payload.get("category_confidence")
-                controller_followup = bool(payload.get("is_followup"))
-                controller_preferences = payload.get("preferences") or {}
-                controller_direct_candidate = bool(payload.get("direct_product_candidate"))
-                controller_direct_confidence = payload.get("direct_product_confidence")
-                controller_direct_signals = payload.get("direct_product_signals") or {}
-                controller_needs_clarification = payload.get("needs_clarification")
-                if controller_needs_clarification is None:
-                    controller_needs_clarification = payload.get("clarification_needed")
-                if controller_direct_confidence is not None:
-                    try:
-                        controller_direct_confidence = float(controller_direct_confidence)
-                    except (TypeError, ValueError):
-                        controller_direct_confidence = None
-                controller_meta.update(
-                    {
-                        "controller_used": True,
-                        "controller_followup_reason": payload.get("followup_reason"),
-                        "controller_direct_candidate": controller_direct_candidate,
-                    }
-                )
-                if controller_confidence is not None:
-                    try:
-                        controller_confidence = float(controller_confidence)
-                    except (TypeError, ValueError):
-                        controller_confidence = None
-                    controller_meta["controller_category_confidence"] = controller_confidence
-                if controller_needs_clarification:
-                    controller_meta["controller_requested_clarification"] = True
-                    controller_meta["controller_clarification_topics"] = payload.get("clarification_topics") or []
-                if controller_category and classification_override is None:
-                    classification_override = (
-                        controller_category,
-                        controller_confidence if controller_confidence is not None else 0.0,
-                        {"controller": True, "controller_payload": payload},
-                    )
-
-        # Classification
-        t0 = time.perf_counter()
-        true_recent_category = self.memory.get_last_user_category()
-        intent = intent_override or classify_intent(user_q)
-
-        if classification_override is not None:
-            cat, confidence, metrics = classification_override
-            metrics = metrics or {}
-            confidence_value = confidence if confidence is not None else 0.0
-            timings["classification_ms"] = log_stage(
-                "classification",
-                t0,
-                category=cat,
-                confidence=f"{confidence_value:.2f}",
-                intent=intent,
-                recent=true_recent_category,
-            )
-        else:
-            cat, confidence, metrics = classify_category_nlp(user_q, self.memory, true_recent_category)
-            timings["classification_ms"] = log_stage(
-                "classification",
-                t0,
-                category=cat,
-                confidence=f"{confidence:.2f}",
-                intent=intent,
-                recent=true_recent_category,
-            )
-
-        keyword_category_overrides = [
-            ("skincare", [
-                "moisturizer",
-                "moisturiser",
-                "serum",
-                "face cream",
-                "cleanser",
-                "toner",
-                "essence",
-                "mask",
-                "sheet mask",
-                "eye cream",
-                "hydrating mist",
-                "lotion",
-            ]),
-            ("haircare", [
-                "shampoo",
-                "conditioner",
-                "hair mask",
-                "hair oil",
-                "heat protectant",
-                "styling cream",
-                "hair serum",
-                "leave-in",
-            ]),
-            ("makeup", [
-                "makeup",
-                "make up",
-                "cosmetics",
-                "lip balm",
-                "lip mask"
-                "lipstick",
-                "lip stain",
-                "lipstain",
-                "lip gloss",
-                "mascara",
-                "foundation",
-                "concealer",
-                "blush",
-                "eyeshadow",
-                "highlighter",
-                "contour",
-                "setting powder",
-                "setting spray",
-            ]),
-            ("fragrance", [
-                "perfume",
-                "cologne",
-                "fragrance",
-                "eau de parfum",
-                "body mist",
-                "scent",
-                "edp",
-            ]),
-        ]
-
-        lowered_query = user_q.lower()
-        # for target_category, keywords in keyword_category_overrides:
-        #     if any(keyword in lowered_query for keyword in keywords):
-        #         if cat != target_category:
-        #             metrics.setdefault("keyword_override", True)
-        #             metrics["original_category"] = cat
-        #             cat = target_category
-        #             confidence = max(confidence or 0.0, 0.92)
-        #         break
-
-        if resumed_category and (cat is None or cat == "general"):
-            cat = resumed_category
-
-        if preference_summary_from_flow:
-            metrics["preference_summary"] = preference_summary_from_flow
-
-        if controller_meta:
-            for key, value in controller_meta.items():
-                if value is not None:
-                    metrics[key] = value
-
-        normalized_cat = self._category_for_memory(cat)
-        if controller_preferences and normalized_cat and normalized_cat != "general":
-            metrics.setdefault("controller_preferences", {})
-            metrics["controller_preferences"].update(controller_preferences)
-            for topic, value in controller_preferences.items():
-                if value:
-                    self.memory.set_preference(normalized_cat, topic, value)
-        inferred_topics = self._auto_fill_preferences(normalized_cat, user_q)
-        if inferred_topics:
-            pref_topics = metrics.setdefault("preference_topics", [])
-            for topic in inferred_topics:
-                if topic not in pref_topics:
-                    pref_topics.append(topic)
-
-        current_preferences = self.memory.get_preferences(normalized_cat)
-        if normalized_cat:
-            missing_required_topics = self._missing_required_topics(normalized_cat)
-            if missing_required_topics:
-                metrics["missing_required_topics"] = missing_required_topics
-            else:
-                metrics.pop("missing_required_topics", None)
-        if current_preferences:
-            pref_topics = metrics.setdefault("preference_topics", [])
-            for topic in current_preferences.keys():
-                if topic not in pref_topics:
-                    pref_topics.append(topic)
-            metrics["preference_summary"] = self._format_preference_summary(normalized_cat)
-
-        if controller_direct_candidate and not metrics.get("direct_product_match"):
-            resolved_product = self._resolve_direct_product(
-                controller_direct_signals,
-                user_q,
-                controller_category,
-            )
-            if resolved_product:
-                direct_conf = controller_direct_confidence
-                if direct_conf is None:
-                    direct_conf = controller_confidence if controller_confidence is not None else 0.0
-                metrics["controller_direct_candidate"] = True
-                cat, confidence = self._apply_direct_product_selection(
-                    resolved_product,
-                    controller_category,
-                    direct_conf,
-                    metrics,
-                    cat,
-                    require_confirmation=bool(controller_needs_clarification),
-                    source="controller",
-                )
-                if controller_needs_clarification:
-                    controller_meta["controller_requested_confirmation"] = True
-                    controller_meta.setdefault("controller_requested_clarification", True)
-
-        fallback_direct_request = self._looks_like_direct_product_request(user_q)
-        if (
-            fallback_direct_request
-            and not metrics.get("direct_product_match")
-            and not metrics.get("candidate_product_info")
-        ):
-            fallback_product = self._resolve_direct_product({}, user_q, cat)
-            if fallback_product:
-                cat, confidence = self._apply_direct_product_selection(
-                    fallback_product,
-                    cat,
-                    0.8,
-                    metrics,
-                    cat,
-                    require_confirmation=False,
-                    source="fallback",
-                )
-
-        lowered_affirm = user_q.strip().lower()
-        affirmative_tokens = {
-            "yes",
-            "yeah",
-            "yep",
-            "sure",
-            "okay",
-            "ok",
-            "please do",
-            "please",
-            "sounds good",
-            "go ahead",
-        }
-        if lowered_affirm in affirmative_tokens and true_recent_category:
-            normalized_recent = self._category_for_memory(true_recent_category)
-            if normalized_recent:
-                cat = true_recent_category
-                metrics["recent_category"] = true_recent_category
-                metrics["context_inherited"] = True
-                pref_topics = metrics.setdefault("preference_topics", [])
-                stored_preferences = self.memory.get_preferences(normalized_recent)
-                for topic in stored_preferences.keys():
-                    if topic not in pref_topics:
-                        pref_topics.append(topic)
-                metrics["preference_summary"] = self._format_preference_summary(normalized_recent)
-
-        continuation_score = metrics.get("continuation_score", 0.0)
-        if controller_payload is not None:
-            likely_followup_query = controller_followup
-        else:
-            likely_followup_query = self._is_followup_query(user_q, continuation_score)
-        metrics["likely_followup_query"] = likely_followup_query
-
-        followup_context: Optional[CachedToolContext] = None
-        reuse_decision: Optional[Tuple[str, Any, float, float]] = None
-        confidence = float(confidence or 0.0)
-        if likely_followup_query:
-            cat, reuse_decision, followup_context, confidence = self._prepare_followup_context(
-                cat,
-                metrics,
-                confidence,
-                request_id,
-                user_q,
-            )
-        else:
-            direct_product_category = metrics.get("direct_product_category")
-            if direct_product_category and direct_product_category != cat:
-                logger.debug(
-                    "req_id=%s stage=direct_product_category_override from=%s to=%s",
-                    request_id,
-                    cat,
-                    direct_product_category,
-                )
-                cat = direct_product_category
-                confidence = max(confidence, 0.95)
-                metrics["context_inherited"] = False
-                metrics["recent_category"] = direct_product_category
-            else:
-                normalized_cat = self._category_for_memory(cat)
-                last_entry = self.memory.get_last_product_entry(normalized_cat, min_confidence=0.6)
-                lowered_q = user_q.strip().lower()
-                pronoun_tokens = {"it", "that", "this", "them", "those"}
-                if last_entry and len(lowered_q.split()) <= 6 and any(tok in pronoun_tokens for tok in lowered_q.split()):
-                    metrics["direct_product_match"] = True
-                    metrics["direct_product_info"] = dict(last_entry.product)
-                    metrics["direct_product_category"] = normalized_cat
-                    metrics["direct_product_confidence"] = last_entry.confidence
-                    direct_product = True
-                    cat = normalized_cat
-                    confidence = max(confidence, last_entry.confidence)
-                    logger.debug(
-                        "req_id=%s followup_pronoun_shortcut sku=%s confidence=%.2f",
-                        request_id,
-                        last_entry.product.get("sku"),
-                        last_entry.confidence,
-                    )
-
-        if not cat:
-            cat = "general"
-
-        clarification_response = self._maybe_begin_clarification_flow(
-            cat,
-            user_q,
-            intent,
-            metrics,
-            confidence,
-            request_id,
-            t_start,
-            emit,
-        )
-        if clarification_response is not None:
-            return clarification_response
-
-        if followup_context and reuse_decision:
-            intent = "RAG"
-        elif likely_followup_query and metrics.get("context_inherited"):
-            intent = "RAG"
-
-        direct_product = bool(metrics.get("direct_product_match"))
-
-        # Continue with normal flow
-        context_inherited = metrics.get("context_inherited", False)
-        recent_category = metrics.get("recent_category")
-
-        t0 = time.perf_counter()
-        q_emb = embed_text(user_q)
-        if q_emb is not None:
-            q_emb = np.array(q_emb, dtype=np.float32)
-        else:
-            res = openai_client.embeddings.create(input=[user_q], model=MODEL_EMBED)
-            q_emb = np.array(res.data[0].embedding, dtype=np.float32)
-        timings["embed_ms"] = log_stage("embedding", t0, category=cat, intent=intent, shape=q_emb.shape)
-
-        if direct_product:
-            continuation_score = 0.0
-            metrics["continuation_score"] = 0.0
-            metrics["context_inherited"] = False
-            metrics["reuse_similarity"] = 0.0
+        # Build conversation context for LLM
+        recent_category = self.memory.get_last_user_category()
+        st = self.memory.get(recent_category or "general")
         
-        # Skip context reuse if clarification just completed - force fresh search with new preferences
-        clarification_just_completed = metrics.get("clarification_completed", False)
-        if clarification_just_completed:
-            logger.debug("req_id=%s stage=context_reuse_skipped reason=clarification_completed category=%s", 
-                        request_id, cat)
-            continuation_score = 0.0
-            metrics["context_inherited"] = False
-            metrics["reuse_similarity"] = 0.0
-            reuse_decision = None
-        
-        classification_confidence = confidence if confidence is not None else 0.0
-        if reuse_decision is None and not direct_product and not clarification_just_completed:
-            reuse_decision = self._select_reusable_context(
-                q_emb, user_q, true_recent_category, continuation_score, cat
-            )
-
-        if reuse_decision:
-            reuse_category, _, reuse_similarity, reuse_age = reuse_decision
-            if (
-                reuse_category != cat
-                and cat
-                and cat != "general"
-                and classification_confidence >= 0.8
-            ):
-                logger.debug(
-                    "req_id=%s stage=context_reuse_skipped reason=strong_classification classified=%s reuse=%s conf=%.2f sim=%.3f age=%.1fs",
-                    request_id,
-                    cat,
-                    reuse_category,
-                    classification_confidence,
-                    reuse_similarity,
-                    reuse_age,
-                )
-                reuse_decision = None
-            else:
-                logger.debug(
-                    "req_id=%s stage=context_reuse category=%s similarity=%.3f age=%.1fs",
-                    request_id,
-                    reuse_category,
-                    reuse_similarity,
-                    reuse_age,
-                )
-                cat = reuse_category
-                metrics["context_inherited"] = True
-                metrics["recent_category"] = reuse_category
-                metrics["reuse_similarity"] = reuse_similarity
-        if not reuse_decision:
-            metrics["reuse_similarity"] = 0.0
-            if (
-                not direct_product
-                and self._is_followup_query(user_q, continuation_score)
-                and (
-                    classification_confidence < 0.8 or not cat or cat == "general"
-                )
-            ):
-                preferred_categories: List[Optional[str]] = [
-                    metrics.get("recent_category"),
-                    recent_category,
-                    self.memory.get_last_user_category(),
-                    cat,
-                ]
-                followup_context = self._get_followup_context(preferred_categories)
-                if followup_context:
-                    cat = followup_context.category
-                    reuse_decision = (
-                        followup_context.category,
-                        followup_context,
-                        0.99,
-                        time.time() - followup_context.timestamp,
-                    )
-                    metrics["context_inherited"] = True
-                    metrics["recent_category"] = followup_context.category
-                    metrics["reuse_similarity"] = reuse_decision[2]
-                    intent = "RAG"
-                    logger.debug(
-                        "req_id=%s stage=context_followup category=%s products=%d",
-                        request_id,
-                        followup_context.category,
-                        len(followup_context.recommendations),
-                    )
-
+        # Get conversation summary and recent turns
         t0 = time.perf_counter()
-        cached = None
-        if not (direct_product or likely_followup_query):
-            cached = self.cache.lookup(cat, q_emb)
-        timings["cache_lookup_ms"] = log_stage("cache_lookup", t0, category=cat, hit=bool(cached))
-        if cached:
-            t_end = time.perf_counter()
-            e2e_ms = (t_end - t_start) * 1000
-            timings["tool_execution_ms"] = 0.0
-            timings["first_token_overall_ms"] = e2e_ms
-            log_stage(
-                "final_response",
-                t_start,
-                category=cat,
-                intent=intent,
-                cached=True,
-            )
-            return {
-                "category": cat,
-                "intent": intent,
-                "cached": True,
-                "answer": cached,
-                "spoken_response": cached,
-                "recommendations": [],
-                "timings_ms": {**timings, "e2e_ms": e2e_ms},
-                "context_inherited": context_inherited,
-                "recent_category": recent_category,
-                "nlp_metrics": metrics,
-                "tools_used": [],
-                "tool_results": [],
-                "answer_stream": [cached],
-                "canvas_spec": None,
-            }
-
-        st = self.memory.get(cat)
-        self.memory.append_user(cat, user_q, None)
-
-        t0 = time.perf_counter()
-        last_k = self.memory.last_k_text(cat, RAW_TURNS_KEPT)
-        full = self.memory.full_text(cat)
+        last_k = self.memory.last_k_text(recent_category or "general", RAW_TURNS_KEPT)
+        full = self.memory.full_text(recent_category or "general")
         full_tokens = token_count(full)
-        turn_count = min(len(st.turns), RAW_TURNS_KEPT)
         use_summary = full_tokens >= SUMMARIZE_THRESHOLD_TOKENS or (st.rolling_summary is not None)
-
+        
         summary_time_ms = 0.0
         if use_summary and not st.rolling_summary:
             st.rolling_summary, dt = summarize_text(full, budget_tokens=120, request_id=f"{request_id}-summary")
             summary_time_ms = dt * 1000
-            logger.debug(
-                "req_id=%s stage=summary_build category=%s summary_len=%d duration_ms=%.2f",
-                request_id,
-                cat,
-                len(st.rolling_summary),
-                summary_time_ms,
-            )
+        
         timings["summarizer_ms"] = summary_time_ms
-        timings["context_build_ms"] = log_stage(
-            "context_build",
-            t0,
-            category=cat,
-            use_summary=use_summary,
-            summary_present=st.rolling_summary is not None,
-            turns=turn_count,
-            tokens=full_tokens,
+        timings["context_build_ms"] = log_stage("context_build", t0, use_summary=use_summary)
+        
+        # Build comprehensive system prompt for LLM-first approach
+        system = get_llm_first_system_prompt(
+            conversation_summary=st.rolling_summary,
+            recent_category=recent_category
         )
-
-        if intent == "chitchat" and direct_product:
-            logger.debug(
-                "req_id=%s intent_override=direct_product categories=%s",
-                request_id,
-                cat,
-            )
-            intent = "RAG"
-
-        if intent == "chitchat":
-            system = get_professional_system_prompt(cat)
-            prompt = build_professional_answer_prompt(st.rolling_summary, last_k, user_q)
-            llm_start = time.perf_counter()
-            answer, gen_dt, first_latency = llm_generate(
-                MODEL_SMALL,
-                system,
-                prompt,
-                max_tokens=256,
-                is_main_llm=False,
-                stream_callback=emit,
-                conversation_turns=st.turns,
-                request_id=f"{request_id}-chitchat",
-            )
-            self.memory.append_assistant(cat, answer)
-            self.cache.write(cat, q_emb, user_q, answer)
-
-            gen_dt = gen_dt if gen_dt is not None else 0.0
-            first_latency = first_latency if first_latency is not None else 0.0
-            timings["chitchat_first_token_ms"] = first_latency * 1000
-            timings["chitchat_ms"] = max(gen_dt - first_latency, 0.0) * 1000
-            timings["first_token_overall_ms"] = ((llm_start - t_start) + first_latency) * 1000
-            timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
-            timings.setdefault("tool_execution_ms", 0.0)
-            log_stage(
-                "llm_call",
-                llm_start,
-                model=MODEL_SMALL,
-                enable_tools=False,
-                tool_count=0,
-                first_token_ms=round(first_latency * 1000, 1),
-                generation_ms=round(timings["chitchat_ms"], 1),
-                prompt_chars=len(prompt),
-            )
-            log_stage(
-                "final_response",
-                t_start,
-                category=cat,
-                intent=intent,
-                cached=False,
-            )
-            return {
-                "category": cat,
-                "intent": intent,
-                "cached": False,
-                "answer": answer,
-                "spoken_response": answer,
-                "recommendations": [],
-                "timings_ms": timings,
-                "context_inherited": context_inherited,
-                "recent_category": recent_category,
-                "nlp_metrics": metrics,
-                "tools_used": [],
-                "tool_results": [],
-                "answer_stream": answer_tokens or [answer],
-                "canvas_spec": None,
-            }
-
-        allow_direct_answer = False
-        top_recommendations: List[Dict[str, Any]] = []
-        forced_tool_result: Optional[Dict[str, Any]] = None
-        enable_tools = True
-        wants_alternative = self._wants_alternative(user_q)
-
-        direct_product_info = metrics.get("direct_product_info")
-        if isinstance(direct_product_info, dict):
-            direct_category = direct_product_info.get("category") or cat
-            if direct_category:
-                direct_product_info["category"] = direct_category
-            prefetch_query_parts: List[str] = []
-            for key in ("title", "brand", "product_type"):
-                value = direct_product_info.get(key)
-                if value:
-                    prefetch_query_parts.append(str(value))
-            prefetch_query = " ".join(prefetch_query_parts) or user_q
-            acknowledgement_only = self._is_acknowledgement(user_q)
-            prefetched = None
-            cached_flag = None
-            if not acknowledgement_only:
-                prefetch_start = time.perf_counter()
-                logger.info(
-                    "req_id=%s stage=tool_prefetch_call reason=direct_product query=%r category_hint=%r",
-                    request_id,
-                    prefetch_query,
-                    direct_category,
-                )
-                prefetched = self._prefetch_primary_tool(direct_category, prefetch_query)
-                if prefetched:
-                    cached_flag = prefetched.get("result", {}).get("cached")
-                timings["tool_execution_ms"] = log_stage(
-                    "tool_prefetch",
-                    prefetch_start,
-                    success=bool(prefetched),
-                    cached=cached_flag,
-                )
-            else:
-                timings.setdefault("tool_execution_ms", 0.0)
-
-            if prefetched:
-                forced_tool_result = prefetched
-                payload = prefetched.get("result", {}) or {}
-                recs = payload.get("recommendations") or payload.get("products") or []
-                if isinstance(recs, list) and recs:
-                    matched_sku = str(direct_product_info.get("sku") or "").strip()
-                    prioritized: List[Dict[str, Any]] = []
-                    others: List[Dict[str, Any]] = []
-                    for rec in recs:
-                        rec_sku = str(
-                            rec.get("sku")
-                            or rec.get("SKU")
-                            or rec.get("product_id")
-                            or rec.get("id")
-                            or ""
-                        ).strip()
-                        if matched_sku and rec_sku == matched_sku:
-                            prioritized.append(rec)
-                        else:
-                            others.append(rec)
-                    if not prioritized:
-                        prioritized.append(direct_product_info)
-                    top_recommendations = prioritized + others
-                else:
-                    top_recommendations = [direct_product_info]
-            else:
-                top_recommendations = [direct_product_info]
-
-            allow_direct_answer = True
-            metrics["direct_product_served"] = True
-        elif reuse_decision:
-            _, reuse_context, reuse_similarity, _ = reuse_decision
-            allow_direct_answer = True
-            top_recommendations = reuse_context.recommendations
-            enable_tools = False
-            timings["tool_execution_ms"] = 0.0
-            logger.debug(
-                "req_id=%s stage=reuse_cached_context category=%s similarity=%.3f products=%d",
-                request_id,
-                cat,
-                reuse_similarity,
-                len(top_recommendations),
-            )
-        else:
-            if wants_alternative and forced_tool_result is None:
-                cat_key = self._category_for_memory(cat)
-                logger.info(
-                    "req_id=%s stage=tool_prefetch_call reason=alternatives query=%r category_hint=%r",
-                    request_id,
-                    user_q,
-                    cat,
-                )
-                prefetch_alt = self._prefetch_primary_tool(cat, user_q)
-                if prefetch_alt:
-                    payload = prefetch_alt.get("result", {}) or {}
-                    recs = payload.get("recommendations") or payload.get("products") or []
-                    filtered = self._filter_seen_recommendations(recs, cat_key, preserve_first=False)
-                    # Enforce product-type filter if query includes a strong type
-                    req_type = self._infer_product_type(user_q)
-                    if req_type:
-                        filtered = self._filter_by_product_type(filtered, req_type)
-                    if filtered:
-                        payload["recommendations"] = filtered
-                        prefetch_alt["result"] = payload
-                        forced_tool_result = prefetch_alt
-                        top_recommendations = filtered
-                        enable_tools = False
-                        metrics["requested_alternative"] = True
-            continuation_score = metrics.get("continuation_score", 0.0)
-            user_lower = user_q.lower()
-            followup_signals = (
-                "more about",
-                "tell me more",
-                "more details",
-                "more detail",
-                "about it",
-                "about that",
-                "the one",
-                "same one",
-                "which you",
-            )
-            is_followup_query = continuation_score >= 0.2 or any(sig in user_lower for sig in followup_signals)
-
-            fallback_category = metrics.get("recent_category") or recent_category
-            fallback_context = None
-            if is_followup_query and fallback_category:
-                fallback_context = self.memory.get_latest_tool_context(fallback_category)
-                if fallback_context is None and fallback_category != cat:
-                    fallback_context = self.memory.get_latest_tool_context(cat)
-
-            if fallback_context:
-                allow_direct_answer = True
-                top_recommendations = fallback_context.recommendations
-                enable_tools = False
-                cat = fallback_context.category
-                timings["tool_execution_ms"] = 0.0
-                metrics["context_inherited"] = True
-                metrics["recent_category"] = fallback_context.category
-                logger.debug(
-                    "req_id=%s stage=reuse_fallback category=%s products=%d continuation_score=%.2f",
-                    request_id,
-                    fallback_context.category,
-                    len(top_recommendations),
-                    continuation_score,
-                )
-            else:
-                if forced_tool_result is not None:
-                    timings.setdefault("tool_execution_ms", 0.0)
-                else:
-                    prefetch_start = time.perf_counter()
-                    logger.info(
-                        "req_id=%s stage=tool_prefetch_call reason=default query=%r category_hint=%r",
-                        request_id,
-                        user_q,
-                        cat,
-                    )
-                    prefetched = self._prefetch_primary_tool(cat, user_q)
-                    cached_flag = None
-                    if prefetched:
-                        cached_flag = prefetched.get("result", {}).get("cached")
-                    timings["tool_execution_ms"] = log_stage(
-                        "tool_prefetch",
-                        prefetch_start,
-                        success=bool(prefetched),
-                        cached=cached_flag,
-                    )
-                    if prefetched:
-                        forced_tool_result = prefetched
-                        enable_tools = False
-                        payload = prefetched.get("result", {}) or {}
-                        recs = payload.get("recommendations") or []
-                        if recs:
-                            # Enforce product-type filter if applicable
-                            req_type = self._infer_product_type(user_q)
-                            if req_type:
-                                recs = self._filter_by_product_type(recs, req_type)
-                                payload["recommendations"] = recs
-                                forced_tool_result["result"] = payload
-                            top_recommendations = recs
-                            allow_direct_answer = True
-
-        system = get_professional_system_prompt(cat, allow_direct_answer=allow_direct_answer)
-
-        prompt = build_professional_answer_prompt(
-            st.rolling_summary,
-            last_k,
-            user_q,
-            product_contexts=top_recommendations if top_recommendations else None,
-        )
-        logger.debug(
-            "req_id=%s stage=prompt_build category=%s prompt_len=%d system_len=%d",
-            request_id,
-            cat,
-            len(prompt),
-            len(system),
-        )
-
-        max_tokens = 1024
-
-        effective_enable_tools = enable_tools and openai_client is not None
-        response_model = MODEL_MAIN if effective_enable_tools else MODEL_SMALL
+        
+        # Build user prompt with conversation history
+        prompt_parts = []
+        if st.rolling_summary:
+            prompt_parts.append(f"[CONVERSATION SUMMARY]\n{st.rolling_summary}\n")
+        if last_k:
+            prompt_parts.append(f"[RECENT CONVERSATION]\n{last_k}\n")
+        prompt_parts.append(f"[CUSTOMER QUESTION]\n{user_q}")
+        prompt = "\n".join(prompt_parts)
+        
+        # Store user query in memory
+        self.memory.append_user(recent_category or "general", user_q, None)
+        
+        # Call LLM with tools - LLM decides everything
         llm_start = time.perf_counter()
-        tool_results: List[Dict[str, Any]] = []
-        total_latency: float = 0.0
-        first_latency: float = 0.0
-        answer = ""
-
-        if openai_client is None:
-            offline_tool_result = forced_tool_result
-            if offline_tool_result is None and not top_recommendations:
-                tool = tool_registry.get_tool("product_knowledge_base_retriever")
-                if tool:
-                    params: Dict[str, Any] = {"query": user_q}
-                    if cat:
-                        params["category_hint"] = cat
-                    exec_result = tool_executor.execute_tool(tool, params)
-                    if isinstance(exec_result, dict):
-                        payload = exec_result.get("result")
-                    else:
-                        payload = None
-                    if isinstance(exec_result, dict) and exec_result.get("success") and isinstance(payload, dict):
-                        offline_tool_result = {
-                            "tool_name": tool.name,
-                            "result": payload,
-                            "success": payload.get("success", True),
-                        }
-                        recs = payload.get("recommendations")
-                        if isinstance(recs, list) and recs:
-                            top_recommendations = recs
-            if offline_tool_result:
-                tool_results.append(offline_tool_result)
-                result_payload = offline_tool_result.get("result", {}) or {}
-                recs = result_payload.get("recommendations")
-                if isinstance(recs, list) and recs and not top_recommendations:
-                    top_recommendations = recs
-
-            answer = self._build_offline_answer(cat, user_q, top_recommendations, metrics)
-            emit(answer)
-            llm_used_identifier = "offline-fallback"
-        else:
-            if forced_tool_result is None:
-                answer, tool_results, total_latency, first_latency = llm_generate_with_tools(
-                    response_model,
-                    system,
-                    prompt,
-                    max_tokens=max_tokens,
-                    is_main_llm=effective_enable_tools,
-                    category=cat,
-                    stream_callback=emit,
-                    enable_tools=effective_enable_tools,
-                    conversation_turns=st.turns,
-                    request_id=request_id,
-                )
-            else:
-                answer, tool_results, total_latency, first_latency = llm_generate_with_tools(
-                    response_model,
-                    system,
-                    prompt,
-                    max_tokens=max_tokens,
-                    is_main_llm=effective_enable_tools,
-                    category=cat,
-                    stream_callback=emit,
-                    enable_tools=effective_enable_tools,
-                    forced_tool_result=forced_tool_result,
-                    conversation_turns=st.turns,
-                    request_id=request_id,
-                )
-            llm_used_identifier = response_model
-
-        logger.debug(
-            "req_id=%s stage=main_llm_call category=%s tools=%d",
-            request_id,
-            cat,
-            len(tool_results),
+        answer, tool_results, total_latency, first_latency = llm_generate_with_tools(
+            MODEL_MAIN,
+            system,
+            prompt,
+            max_tokens=1024,
+            is_main_llm=True,
+            category=recent_category or "general",
+            stream_callback=emit,
+            enable_tools=True,
+            conversation_turns=st.turns,
+            request_id=request_id,
         )
-
-        canvas_payload: Optional[Dict[str, Any]] = None
-        knowledge_results: List[Dict[str, Any]] = []
-        if effective_enable_tools and tool_results:
-            logger.debug("req_id=%s processing %d tool_results", request_id, len(tool_results))
-            for entry in tool_results:
-                if not isinstance(entry, dict):
-                    continue
-                tool_name = entry.get("tool_name")
-                if "result" in entry:
-                    knowledge_results.append(entry)
-                    logger.debug("req_id=%s found knowledge result from tool=%s", request_id, tool_name)
-                elif tool_name == "canvas_payload":
-                    # Extract canvas_payload from the tool call arguments
-                    payload_args = entry.get("arguments")
-                    if isinstance(payload_args, dict):
-                        canvas_payload = payload_args
-                        logger.info("req_id=%s canvas_payload extracted from LLM tool call: component=%s", 
-                                   request_id, payload_args.get("component"))
-                    elif isinstance(entry.get("result"), dict):
-                        canvas_payload = entry["result"]
-                        logger.info("req_id=%s canvas_payload extracted from tool result", request_id)
-
-        if knowledge_results:
-            tool_output = knowledge_results[0].get("result", {}) or {}
-            recommendations = tool_output.get("recommendations")
-            if isinstance(recommendations, list) and tool_output.get("success") and not tool_output.get("from_cache"):
-                self.memory.store_tool_context(
-                    cat,
-                    user_q,
-                    q_emb.tolist(),
-                    recommendations,
-                    max_entries=3,
-                )
-                logger.debug(
-                    "req_id=%s stage=store_tool_context category=%s products=%d",
-                    request_id,
-                    cat,
-                    len(recommendations),
-                )
-
-        if top_recommendations:
-            top_recommendations = self._rank_products_by_name_similarity(user_q, top_recommendations, metrics)
-            normalized_cat = self._category_for_memory(cat)
-            if normalized_cat and normalized_cat != "general" and top_recommendations:
-                self.memory.set_last_product(
-                    normalized_cat,
-                    top_recommendations[0],
-                    confidence=0.75,
-                    source="prefetch_result",
-                )
-            self.memory.store_tool_context(
-                normalized_cat or cat,
-                user_q,
-                q_emb.tolist(),
-                top_recommendations,
-                max_entries=3,
-            )
-
-        self.memory.append_assistant(cat, answer)
-        direct_product_served = metrics.get("direct_product_served", False)
-        if not (direct_product or direct_product_served or likely_followup_query):
-            self.cache.write(cat, q_emb, user_q, answer)
-        logger.debug("req_id=%s stage=tool_results count=%d", request_id, len(tool_results))
+        
         total_latency = total_latency if total_latency is not None else 0.0
         first_latency = first_latency if first_latency is not None else 0.0
         timings["main_llm_first_token_ms"] = first_latency * 1000
         timings["main_llm_ms"] = max(total_latency - first_latency, 0.0) * 1000
         timings["first_token_overall_ms"] = ((llm_start - t_start) + first_latency) * 1000
         timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
-
+        
         log_stage(
             "llm_call",
             llm_start,
-            model=llm_used_identifier,
-            enable_tools=effective_enable_tools,
+            model=MODEL_MAIN,
+            enable_tools=True,
             tool_count=len(tool_results),
             first_token_ms=round(first_latency * 1000, 1),
             generation_ms=round(timings["main_llm_ms"], 1),
-            prompt_chars=len(prompt),
         )
-        log_stage(
-            "final_response",
-            t_start,
-            category=cat,
-            intent=intent,
-            tool_count=len(tool_results),
-        )
-        primary_tool_payload: Dict[str, Any] = {}
-        if tool_results:
-            primary_tool_payload = tool_results[0].get("result", {}) or {}
-
+        
+        # Process tool results
         recommendations: List[Dict[str, Any]] = []
-        if direct_product:
-            direct_info = metrics.get("direct_product_info")
-            if isinstance(direct_info, dict):
-                recommendations = [direct_info]
-        if not recommendations and primary_tool_payload:
-            nested_result = primary_tool_payload.get("result", {}) or {}
-            recs = nested_result.get("recommendations") or primary_tool_payload.get("recommendations")
-            if isinstance(recs, list):
-                recommendations = recs
-        if not recommendations:
-            recommendations = top_recommendations or []
-        canvas_start = time.perf_counter()
-        normalized_cat = self._category_for_memory(cat)
-        pref_count = len(self.memory.get_preferences(normalized_cat)) if normalized_cat else 0
-        enforce_rich_canvas = bool(
-            (metrics.get("clarification_completed") or pref_count > 0 or metrics.get("context_inherited"))
-            and not direct_product
-        )
-        if direct_product:
-            minimum_cards = 1
-        elif wants_alternative:
-            # User asking for more/similar products - show at least 7 so canvas agent can pick 5+
-            minimum_cards = 7
-        elif enforce_rich_canvas:
-            minimum_cards = 5
-        else:
-            minimum_cards = 3
-        if minimum_cards > len(recommendations) and not direct_product:
-            recommendations = self._ensure_recommendation_coverage(
-                recommendations,
-                user_q,
-                cat,
-                minimum_cards,
-            )
-        # IMPORTANT: Preserve original recommendations BEFORE any ranking/filtering for canvas agent
-        # Canvas agent needs the same recommendations the LLM used for spoken response
-        recommendations_for_canvas = recommendations[:] if recommendations else []
+        inferred_category: Optional[str] = recent_category or "general"
         
-        # Process recommendations for memory and ranking
-        if recommendations:
-            ranked_recommendations = (
-                self._rank_products_by_name_similarity(user_q, recommendations, metrics)
-                if not direct_product
-                else recommendations
-            )
-            recommendations = ranked_recommendations
-            if not direct_product:
-                recommendations = self._reprioritize_by_focus(recommendations, cat)
-                if wants_alternative and "requested_alternative" not in metrics:
-                    metrics["requested_alternative"] = True
-                cat_key = normalized_cat or self._category_for_memory(cat)
-                if wants_alternative:
-                    recommendations = self._deprioritize_recent_products(recommendations, cat_key)
-                    if recommendations:
-                        offset = self.memory.get_recommendation_offset(cat_key) % len(recommendations)
-                        if offset <= 0:
-                            offset = 1 % len(recommendations)
-                        if offset > 0:
-                            recommendations = recommendations[offset:] + recommendations[:offset]
-                        next_offset = (offset + 1) % len(recommendations)
-                        self.memory.set_recommendation_offset(cat_key, next_offset)
-                else:
-                    self.memory.set_recommendation_offset(cat_key, 1 if recommendations else 0)
-            if normalized_cat and normalized_cat != "general" and recommendations:
-                self.memory.set_last_product(
-                    normalized_cat,
-                    recommendations[0],
-                    confidence=0.8,
-                    source="final_recommendation",
-                )
+        for tool_result in tool_results:
+            if not isinstance(tool_result, dict):
+                continue
+            
+            tool_name = tool_result.get("tool_name")
+            
+            # Handle product knowledge base results
+            if tool_name == "product_knowledge_base_retriever":
+                result_payload = tool_result.get("result", {}) or {}
+                recs = result_payload.get("recommendations", [])
+                if isinstance(recs, list) and recs:
+                    recommendations.extend(recs)
+                    # Infer category from first product if available
+                    if recs and not inferred_category:
+                        inferred_category = recs[0].get("category", "general")
         
-        # Generate canvas spec using separate canvas agent for better latency
-        # Pass the ORIGINAL recommendations (before ranking) and spoken response to ensure sync
+        # Generate canvas spec using canvas agent (always, separate from LLM)
+        t_canvas = time.perf_counter()
         canvas_spec: Optional[Dict[str, Any]] = None
-        if canvas_payload:
-            # If LLM provided canvas_payload (rare), use it
-            canvas_spec = canvas_payload
-            metrics["canvas_payload_from_llm"] = True
-            logger.info("req_id=%s canvas_spec source=llm_tool_call component=%s", 
-                       request_id, canvas_payload.get("component"))
-            if isinstance(canvas_spec, dict):
-                canvas_spec.pop("speak", None)
-        elif recommendations_for_canvas:
-            # If spoken answer indicates no results, return Options to keep in sync
-            if self._is_no_results_answer(answer):
-                canvas_spec = {
-                    "component": "Options",
-                    "props": {"category": cat or metrics.get("recent_category") or "general"},
-                }
-                logger.info("req_id=%s canvas_spec source=no_results_sync component=Options", request_id)
-            else:
-                # Use separate canvas agent with SAME recommendations LLM saw
-                canvas_recommendations = recommendations_for_canvas[:minimum_cards]
-            canvas_input = {
-                    "recommendations": canvas_recommendations,
-                "category": cat,
-                "intent": intent,
-            }
-            canvas_spec = generate_canvas_spec(
-                store_json=self.store_json,
-                user_journey=self.memory.conversation_history,
-                history=self.memory.conversation_history,
-                visible_products=[],
-                rag_output=canvas_input,
-                user_query=user_q,
-                    spoken_response=answer,  # CRITICAL: Pass spoken response to match products
-            )
-            logger.info("req_id=%s canvas_spec source=canvas_agent component=%s", 
-                           request_id, canvas_spec.get("component") if canvas_spec else None)
-            if isinstance(canvas_spec, dict):
-                canvas_spec.pop("speak", None)
         
-        # Apply minimal post-processing
-        if canvas_spec and isinstance(canvas_spec, dict):
-            canvas_recommendations = recommendations_for_canvas[:minimum_cards] if recommendations_for_canvas else []
-            
-            if enforce_rich_canvas:
-                canvas_spec = self._enforce_display_canvas(canvas_spec, canvas_recommendations, normalized_cat or cat)
-            
-            # Only override to Product component if it's a direct product request 
-            # AND user is NOT asking for alternatives/more products
-            if direct_product and canvas_recommendations and not wants_alternative:
-                primary = canvas_recommendations[0]
-                sku_value = primary.get("sku") or primary.get("SKU") or primary.get("product_id") or primary.get("id")
-                if sku_value:
-                    canvas_spec = {
-                        "component": "Product",
-                        "props": {
-                            "products": [
-                                {"sku": str(sku_value)}
-                            ]
-                        },
-                    }
-                    logger.debug("req_id=%s Overriding canvas to Product (direct_product)", request_id)
-            elif wants_alternative:
-                # User wants alternatives - ensure Display component with multiple products
-                logger.debug("req_id=%s User wants alternatives - preserving Display component", request_id)
-            
-            canvas_spec = self._augment_canvas_spec(canvas_spec, canvas_recommendations)
-        canvas_component = canvas_spec.get("component") if isinstance(canvas_spec, dict) else None
-        log_stage("canvas_spec", canvas_start, canvas_payload=canvas_spec)
+        # Prepare canvas input with all context
+        canvas_input = {
+            "recommendations": recommendations,  # All recommendations from tool
+            "category": inferred_category,
+            "intent": "RAG",
+        }
+        
+        canvas_spec = generate_canvas_spec(
+            store_json=self.store_json,
+            user_journey=self.memory.conversation_history,
+            history=self.memory.conversation_history,
+            visible_products=[],
+            rag_output=canvas_input,
+            user_query=user_q,
+            spoken_response=answer,
+        )
+        
+        if isinstance(canvas_spec, dict):
+            canvas_spec.pop("speak", None)
+            logger.info("req_id=%s canvas_spec generated: component=%s props=%s", 
+                       request_id, canvas_spec.get("component"), canvas_spec.get("props"))
+            # Debug: Print full canvas_spec
+            import json as json_lib
+            logger.info("req_id=%s full_canvas_spec: %s", request_id, json_lib.dumps(canvas_spec, indent=2))
+        else:
+            logger.warning("req_id=%s canvas_spec is None or not a dict: %s", request_id, type(canvas_spec))
+        
+        timings["canvas_agent_ms"] = log_stage("canvas_agent", t_canvas)
+        
+        # Store assistant response in memory
+        self.memory.append_assistant(inferred_category, answer)
+        
+        # Store tool context for future reuse
+        if recommendations:
+            t0 = time.perf_counter()
+            q_emb = embed_text(user_q)
+            if q_emb is not None:
+                q_emb = np.array(q_emb, dtype=np.float32)
+                self.memory.store_tool_context(
+                    inferred_category,
+                    user_q,
+                    q_emb.tolist(),
+                    recommendations,
+                    max_entries=3,
+                )
+            timings["embed_ms"] = log_stage("embedding", t0)
+        
+        # Build final result
         final_result = {
-            "category": cat,
-            "intent": intent,
+            "category": inferred_category,
+            "intent": "RAG",  # LLM handles intent internally
             "cached": False,
             "answer": answer,
             "spoken_response": answer,
-            "recommendations": recommendations,
+            "recommendations": recommendations[:10],  # Limit to top 10
             "timings_ms": timings,
-            "context_inherited": context_inherited,
-            "recent_category": recent_category,
-            "nlp_metrics": metrics,
-            "tools_used": [result["tool_name"] for result in tool_results if result.get("success")],
+            "context_inherited": False,
+            "recent_category": inferred_category,
+            "nlp_metrics": {"method": "llm_first"},
+            "tools_used": [r.get("tool_name") for r in tool_results if isinstance(r, dict)],
             "tool_results": tool_results,
             "answer_stream": answer_tokens or [answer],
             "canvas_spec": canvas_spec,
         }
-
+        
         performance_profiler.record_query(user_q, final_result, model_config.get_provider(), model_config.get_main_model())
-
+        
+        log_stage("final_response", t_start, category=inferred_category, tool_count=len(tool_results))
+        
         return final_result
 
 

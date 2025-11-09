@@ -67,9 +67,19 @@ PAGE COMPONENT RULES
 - Add "highlighted": [{{"sku": "...", "position": "..."}}] for each recommendation with a placement. If a placement is unknown, still include {{"sku": "..."}}.
 
 2) "Options"
-- Use when gathering more preferences (finish, concern, shade, etc.).
-- Props MUST include "category" (haircare/skincare/makeup/fragrance).
-- If products are available, include "skus": ["..."] so the UI can show them.
+- 🚨 ONLY use when RETRIEVED PRODUCT CONTEXT is EMPTY and assistant is asking clarifying questions.
+- If RETRIEVED PRODUCT CONTEXT has products, use "Display" or "Product" instead (even if voice response contains questions).
+- Props MUST include "questions" array with ALL questions from VOICE RESPONSE SUMMARY.
+- The assistant typically asks 3 clarifying questions, parse them ALL from the spoken response.
+- Extract ALL question texts from the assistant's spoken response (look for question marks).
+- Generate 3-5 relevant options for each question based on context:
+  * Hair type questions → Dry, Oily, Normal, Combination
+  * Skin type questions → Dry, Oily, Combination, Sensitive, Normal
+  * Concern questions → Damage, Volume, Hydration, Repair, Brightening, etc.
+  * Budget questions → Under $20, $20-$50, $50-$100, Over $100
+- If the assistant's question already mentions options (e.g., "dry, oily, or normal"), extract those exact options.
+- Return component "Options" with "questions" prop containing array of question objects.
+- Each question object has "title" (the question text) and "options" (array of option objects with "title" field).
 
 3) "Product"
 - Use when focusing on 1-2 hero items.
@@ -81,23 +91,54 @@ PAGE COMPONENT RULES
 
 5) Never return "Home" or "Map" in this flow.
 
-PROMOTION & HIGHLIGHTING
-- Use the latest USER plus ASSISTANT message and the RAG recommendations.
-- If the user requests a comparison, return "Comparison" with two SKUs.
-- If they drill into a specific product, return "Product" with that SKU.
-- Otherwise, return "Display" with the appropriate section and highlighted SKUs.
-- Read USER QUERY and VOICE RESPONSE SUMMARY to understand what the user asked for.
-- If user query contains "more", "similar", "alternative", "other", "show me more" → Show AT LEAST 5 products.
-- Match product names/brands from VOICE RESPONSE to products in RETRIEVED PRODUCT CONTEXT.
-- Use SKUs in the SAME ORDER as RETRIEVED PRODUCT CONTEXT (first product = most relevant).
-- If uncertain, use "Display" with first 5 products from RETRIEVED PRODUCT CONTEXT.
+DECISION FLOW (Follow this order):
+
+1. CHECK RETRIEVED PRODUCT CONTEXT FIRST:
+   - If RETRIEVED PRODUCT CONTEXT is NOT EMPTY (has products) → Use "Display" or "Product" component
+   - If RETRIEVED PRODUCT CONTEXT is EMPTY → Use "Options" component (if assistant is asking questions)
+
+2. PROMOTION & HIGHLIGHTING (when products available):
+   - If the user requests a comparison, return "Comparison" with two SKUs.
+   - If they drill into a specific product, return "Product" with that SKU.
+   - Otherwise, return "Display" with the appropriate section and highlighted SKUs.
+   - If user query contains "more", "similar", "alternative", "other", "show me more" → Show AT LEAST 5 products.
+   - Match product names/brands from VOICE RESPONSE to products in RETRIEVED PRODUCT CONTEXT.
+   - Use SKUs in the SAME ORDER as RETRIEVED PRODUCT CONTEXT (first product = most relevant).
+
+3. IGNORE trailing questions in VOICE RESPONSE when products are available:
+   - If assistant says "Product X is great. Do you prefer Y?" and products are in RETRIEVED PRODUCT CONTEXT → Show "Display" with products
+   - Simple engagement questions like "Want to see more?" should NOT trigger Options component
 
 OUTPUT REQUIREMENTS
 - Always respond with JSON: {{"component": "...", "props": {{...}}}}.
-- "props" must never be empty. Include section_id, highlighted SKUs, or products.
+- "props" must never be empty.
+- For "Options" component: MUST include "questions" array with question from assistant's response and relevant options.
+- For "Display" component: Include section_id and highlighted SKUs.
+- For "Product" component: Include products array with SKUs.
 - SKUs MUST come ONLY from RETRIEVED PRODUCT CONTEXT. Use STORE_JSON only to attach placement {{"position": "..."}} when known and the correct section_id.
 - When user asked for "more/similar/alternatives", include AT LEAST 5 SKUs in highlighted.
-- Example: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}, {{"sku": "2266765"}}, {{"sku": "1234567"}}, {{"sku": "3456789"}}, {{"sku": "4567890"}}]}}}}
+
+EXAMPLES:
+
+1) Clarification questions (NO products in RETRIEVED PRODUCT CONTEXT):
+   RETRIEVED PRODUCT CONTEXT: []
+   Assistant: "What's your hair type - dry, oily, or normal? What's your main concern - damage, volume, or hydration? Any budget preference?"
+   Return: {{"component": "Options", "props": {{"questions": [
+     {{"title": "What's your hair type - dry, oily, or normal?", "options": [{{"title": "Dry"}}, {{"title": "Oily"}}, {{"title": "Normal"}}]}},
+     {{"title": "What's your main concern - damage, volume, or hydration?", "options": [{{"title": "Damage"}}, {{"title": "Volume"}}, {{"title": "Hydration"}}]}},
+     {{"title": "Any budget preference?", "options": [{{"title": "Under $20"}}, {{"title": "$20-$50"}}, {{"title": "$50+"}}]}}
+   ]}}}}
+
+2) Product recommendations (products in RETRIEVED PRODUCT CONTEXT):
+   RETRIEVED PRODUCT CONTEXT: [{{"sku": "2442200", ...}}, {{"sku": "2266765", ...}}]
+   Assistant: "The Repair Shampoo is great. Want to see more?"
+   Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}, {{"sku": "2266765"}}]}}}}
+
+3) ❌ WRONG - Products available but showing Options:
+   RETRIEVED PRODUCT CONTEXT: [{{"sku": "2442200", ...}}]
+   Assistant: "The Repair Shampoo is great. Do you prefer sulfate-free?"
+   ❌ WRONG Return: {{"component": "Options", "props": ...}}
+   ✅ CORRECT Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}]}}}}
 """
     return prompt
 
