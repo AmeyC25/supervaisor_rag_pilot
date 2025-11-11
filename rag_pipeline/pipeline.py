@@ -3430,11 +3430,17 @@ class EnhancedPipeline:
         
         if isinstance(canvas_spec, dict):
             canvas_spec.pop("speak", None)
-            logger.info("req_id=%s canvas_spec generated: component=%s props=%s", 
-                       request_id, canvas_spec.get("component"), canvas_spec.get("props"))
-            # Debug: Print full canvas_spec
-            import json as json_lib
-            logger.info("req_id=%s full_canvas_spec: %s", request_id, json_lib.dumps(canvas_spec, indent=2))
+            
+            # Check if component is "None" - treat as no canvas
+            if canvas_spec.get("component") == "None":
+                logger.info("req_id=%s canvas_spec component is None (vague query or no products), not displaying canvas", request_id)
+                canvas_spec = None
+            else:
+                logger.info("req_id=%s canvas_spec generated: component=%s props=%s", 
+                           request_id, canvas_spec.get("component"), canvas_spec.get("props"))
+                # Debug: Print full canvas_spec
+                import json as json_lib
+                logger.info("req_id=%s full_canvas_spec: %s", request_id, json_lib.dumps(canvas_spec, indent=2))
         else:
             logger.warning("req_id=%s canvas_spec is None or not a dict: %s", request_id, type(canvas_spec))
         
