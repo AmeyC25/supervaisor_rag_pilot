@@ -14,6 +14,11 @@ MODEL_SUMMARY = MODEL_SMALL
 
 USE_UNIFIED_CONTROLLER = os.getenv("USE_UNIFIED_CONTROLLER", "false").lower() == "true"
 
+# Feature flag: Enable/disable clarification questions for category-based preferences
+# Set to "true" to enable 3 clarification questions per category
+# Set to "false" to disable and search directly without clarification
+ENABLE_CLARIFICATION_QUESTIONS = os.getenv("ENABLE_CLARIFICATION_QUESTIONS", "false").lower() == "true"
+
 MAX_PROMPT_TOKENS = 4096
 SUMMARIZE_THRESHOLD_TOKENS = 1024
 RAW_TURNS_KEPT = 5
@@ -21,7 +26,8 @@ RAW_TURNS_KEPT = 5
 CACHE_COSINE_THRESHOLD = 0.85
 CACHE_TTL_SECONDS = 14 * 24 * 3600
 
-TOPK_RETRIEVE = 5
+# Product retrieval: Set to 15 to ensure canvas can display 10+ products
+TOPK_RETRIEVE = 15
 TOPK_PASSAGES = 3
 
 # Pipeline logging level (default suppresses debug chatter during normal runs)
@@ -70,6 +76,7 @@ __all__ = [
     "TOPK_PASSAGES",
     "PIPELINE_LOG_LEVEL",
     "USE_UNIFIED_CONTROLLER",
+    "ENABLE_CLARIFICATION_QUESTIONS",
     "ModelConfig",
     "model_config",
 ]

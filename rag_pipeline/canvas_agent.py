@@ -101,7 +101,14 @@ DECISION FLOW (Follow this order):
    - If the user requests a comparison, return "Comparison" with two SKUs.
    - If they drill into a specific product, return "Product" with that SKU.
    - Otherwise, return "Display" with the appropriate section and highlighted SKUs.
-   - If user query contains "more", "similar", "alternative", "other", "show me more" → Show AT LEAST 5 products.
+   
+   DISPLAY RULES (how many products to show):
+   - 🚨 GENERIC queries (e.g., "I need shampoo", "show me lipstick", "looking for moisturizer") → Show AT LEAST 10 products
+   - User asks for "more", "similar", "alternative", "other", "show me more" → Show AT LEAST 10 products
+   - User asks for specific features (e.g., "matte red lipstick under $20") → Show 3-5 products
+   - User asks to compare → Show 2 products in Comparison component
+   - User asks about one specific product → Show 1-2 products in Product component
+   
    - Match product names/brands from VOICE RESPONSE to products in RETRIEVED PRODUCT CONTEXT.
    - Use SKUs in the SAME ORDER as RETRIEVED PRODUCT CONTEXT (first product = most relevant).
 
@@ -116,7 +123,12 @@ OUTPUT REQUIREMENTS
 - For "Display" component: Include section_id and highlighted SKUs.
 - For "Product" component: Include products array with SKUs.
 - SKUs MUST come ONLY from RETRIEVED PRODUCT CONTEXT. Use STORE_JSON only to attach placement {{"position": "..."}} when known and the correct section_id.
-- When user asked for "more/similar/alternatives", include AT LEAST 5 SKUs in highlighted.
+
+PRODUCT COUNT RULES:
+- 🚨 GENERIC user queries ("I need shampoo", "show me lipstick", "looking for moisturizer") → Include AT LEAST 10 SKUs in highlighted
+- User asks for "more/similar/alternatives" → Include AT LEAST 10 SKUs in highlighted
+- Specific queries with filters → Include 3-5 SKUs
+- If RETRIEVED PRODUCT CONTEXT has fewer products, use all available products
 
 EXAMPLES:
 
@@ -129,12 +141,19 @@ EXAMPLES:
      {{"title": "Any budget preference?", "options": [{{"title": "Under $20"}}, {{"title": "$20-$50"}}, {{"title": "$50+"}}]}}
    ]}}}}
 
-2) Product recommendations (products in RETRIEVED PRODUCT CONTEXT):
-   RETRIEVED PRODUCT CONTEXT: [{{"sku": "2442200", ...}}, {{"sku": "2266765", ...}}]
+2) Product recommendations - GENERIC query (show at least 10):
+   USER QUERY: "I need shampoo" (generic query)
+   RETRIEVED PRODUCT CONTEXT: [{{"sku": "2442200", ...}}, {{"sku": "2266765", ...}}, {{"sku": "1234567", ...}}, {{"sku": "7654321", ...}}, {{"sku": "1111111", ...}}, {{"sku": "2222222", ...}}, {{"sku": "3333333", ...}}, {{"sku": "4444444", ...}}, {{"sku": "5555555", ...}}, {{"sku": "6666666", ...}}, {{"sku": "7777777", ...}}, {{"sku": "8888888", ...}}]
    Assistant: "The Repair Shampoo is great. Want to see more?"
-   Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}, {{"sku": "2266765"}}]}}}}
+   Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}, {{"sku": "2266765"}}, {{"sku": "1234567"}}, {{"sku": "7654321"}}, {{"sku": "1111111"}}, {{"sku": "2222222"}}, {{"sku": "3333333"}}, {{"sku": "4444444"}}, {{"sku": "5555555"}}, {{"sku": "6666666"}}]}}}}
+   Note: Shows 10 products for generic query
 
-3) ❌ WRONG - Products available but showing Options:
+3) Product recommendations - "more/similar" query (show at least 10):
+   USER QUERY: "show me more options"
+   RETRIEVED PRODUCT CONTEXT: [15 products available]
+   Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [... 10+ SKUs ...]}}}}
+
+4) ❌ WRONG - Products available but showing Options:
    RETRIEVED PRODUCT CONTEXT: [{{"sku": "2442200", ...}}]
    Assistant: "The Repair Shampoo is great. Do you prefer sulfate-free?"
    ❌ WRONG Return: {{"component": "Options", "props": ...}}

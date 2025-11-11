@@ -26,6 +26,7 @@ from .config import (
     TOPK_RETRIEVE,
     PIPELINE_LOG_LEVEL,
     USE_UNIFIED_CONTROLLER,
+    ENABLE_CLARIFICATION_QUESTIONS,
     model_config,
 )
 from .index import Doc, EnhancedVectorIndex
@@ -3338,7 +3339,8 @@ class EnhancedPipeline:
         # Build comprehensive system prompt for LLM-first approach
         system = get_llm_first_system_prompt(
             conversation_summary=st.rolling_summary,
-            recent_category=recent_category
+            recent_category=recent_category,
+            enable_clarification=ENABLE_CLARIFICATION_QUESTIONS
         )
         
         # Build user prompt with conversation history
