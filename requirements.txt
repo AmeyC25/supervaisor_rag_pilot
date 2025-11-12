@@ -17,3 +17,5 @@ RealtimeSTT
 hf_transfer
 kokoro
 elevenlabs
+nemo_toolkit[asr]>=1.23.0
+torchcodec

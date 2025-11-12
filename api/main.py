@@ -56,6 +56,11 @@ import traceback
 ##
 import wave
 
+# ===== NEW: Parakeet / NeMo imports =====
+import torch
+import torchaudio
+import nemo.collections.asr as nemo_asr
+
 ##
 logger = logging.getLogger("voice-server")
 state = AppState()
@@ -63,20 +68,83 @@ state = AppState()
 # ===== NEW: ElevenLabs client =====
 ELEVEN_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
 if not ELEVEN_API_KEY:
-    logger.warning("ELEVENLABS_API_KEY not set; STT will fail.")
-eleven = ElevenLabs(api_key=ELEVEN_API_KEY)
+    logger.warning("ELEVENLABS_API_KEY not set; STT will fail if 'elevenlabs' is selected.")
+eleven = ElevenLabs(api_key=ELEVEN_API_KEY) if ELEVEN_API_KEY else None
+
+# ===== NEW: Parakeet config =====
+DEFAULT_STT = os.getenv("DEFAULT_STT", "parakeet").lower()  # default backend
+logger.info(f"Default STT: {DEFAULT_STT}")
+PARAKEET_MODEL_NAME = os.getenv("PARAKEET_MODEL_NAME", "nvidia/parakeet-tdt-0.6b-v2")
+logger.info(f"Will Use Parakeet model(if needed): {PARAKEET_MODEL_NAME}")
+
+# ===== NEW: Parakeet STT wrapper =====
+class ParakeetSTT:
+    """
+    Lazy-loading wrapper around NeMo Parakeet TDT model.
+    """
+    def __init__(self, model_name: str):
+        self.model_name = model_name
+        self.model = None
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self._lock = asyncio.Lock()
+
+    async def ensure_loaded(self):
+        if self.model is not None:
+            return
+        async with self._lock:
+            if self.model is not None:
+                return
+            logger.info(f"Loading Parakeet STT: {self.model_name} on {self.device} …")
+            mdl = nemo_asr.models.ASRModel.from_pretrained(self.model_name)
+            mdl.eval()
+            if self.device == "cuda":
+                mdl = mdl.to(self.device).to(torch.bfloat16)
+            self.model = mdl
+            logger.info("✅ Parakeet STT loaded")
+
+    async def transcribe_wav(self, wav_bytes: bytes) -> str:
+        if not wav_bytes:
+            return ""
+        # Decode WAV -> torch.tensor (mono, 16k)
+        with io.BytesIO(wav_bytes) as bio:
+            audio, sr = torchaudio.load(bio)  # [C,S], float32 in [-1,1]
+        if audio.dim() == 2:
+            audio = torch.mean(audio, dim=0)  # mono
+        if sr != 16000:
+            audio = torchaudio.functional.resample(audio, orig_freq=sr, new_freq=16000)
+        audio = audio.to(self.device)
+        with torch.no_grad():
+            out = self.model.transcribe([audio], timestamps=False)
+        if isinstance(out, list) and out:
+            if hasattr(out[0], "text"):
+                return (out[0].text or "").strip()
+            if isinstance(out[0], str):
+                return out[0].strip()
+        return ""
+
+
+# Global Parakeet instance (lazy)
+PARAKEET = ParakeetSTT(PARAKEET_MODEL_NAME)
+
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     # NEW: Load RAG index
     state.shared_index = build_shared_index()
-    
+
     # Load store JSON for CanvasAgent
     state.store_json = load_store_json()
-    
+
     # Session store will now create sessions with BOTH pipelines
     state.session_store = SessionStore(shared_pipeline_factory=pipeline_factory)
-    
+
+    # Optionally preload Parakeet if default
+    try:
+        if DEFAULT_STT.startswith("parakeet"):
+            await PARAKEET.ensure_loaded()
+    except Exception:
+        logger.exception("Parakeet preload failed; will lazy-load on first use.")
+
     asyncio.get_running_loop().call_later(0.1, kokoro_readiness_check)
 
     yield
@@ -85,6 +153,7 @@ async def lifespan(app: FastAPI):
     state.shared_index = None
     state.store_json = None
     state.session_store = None
+
 
 # ------------------------------------------------------------------
 # App + logging
@@ -146,12 +215,12 @@ def decode_and_resample(audio_data: bytes, original_sample_rate: int, target_sam
         logger.error(f"Resampling error: {e}")
         return b''
 
-# ===== NEW: ElevenLabs STT helper =====
+# ===== ElevenLabs STT helper =====
 async def eleven_transcribe_wav(wav_bytes: bytes, *, tag_audio_events: bool = True, timeout: float = 30.0) -> str:
     """
     Send a single WAV utterance to ElevenLabs STT and return plain text.
     """
-    if not wav_bytes:
+    if not wav_bytes or not eleven:
         return ""
     loop = asyncio.get_running_loop()
 
@@ -183,11 +252,11 @@ def build_shared_index() -> EnhancedVectorIndex:
     """Loads and builds the RAG vector index."""
     logger.info("Starting to build shared RAG index...")
     index = EnhancedVectorIndex(MODEL_EMBED)
-    
+
     # Find product.json relative to this file
     root_dir = os.path.dirname(os.path.abspath(__file__))
     product_json_path = os.path.join(root_dir, "..", "product.json")
-    
+
     if not os.path.exists(product_json_path):
         logger.error(f"product.json not found at {product_json_path} for RAG")
         logger.info("Using built-in demo dataset for RAG.")
@@ -198,7 +267,7 @@ def build_shared_index() -> EnhancedVectorIndex:
 
     if not product_docs:
         raise RuntimeError("No product documents found for RAG index.")
-        
+
     index.add_product_docs(product_docs)
     index.build()
     logger.info(f"Shared RAG index built with {len(product_docs)} documents.")
@@ -209,7 +278,7 @@ def load_store_json() -> StoreJSON:
     """Loads the product.json data."""
     root_dir = os.path.dirname(os.path.abspath(__file__))
     product_json_path = os.path.join(root_dir, "..", "product.json")
-    
+
     store_data: StoreJSON = {}
     if os.path.exists(product_json_path):
         logger.info(f"Loading StoreJSON from {product_json_path}")
@@ -223,7 +292,7 @@ def load_store_json() -> StoreJSON:
     else:
         logger.error(f"product.json not found at {product_json_path}")
         raise FileNotFoundError(f"product.json not found at {product_json_path}")
-        
+
     return store_data
 
 # NEW: Define a type for the combined pipeline object
@@ -236,7 +305,7 @@ def pipeline_factory() -> SessionPipelines:
     """Factory to create new RAG and CanvasAgent pipelines for a session."""
     assert state.store_json is not None, "Store JSON not initialized"
     assert state.shared_index is not None, "Shared RAG index not initialized"
-    
+
     rag_cache = SemanticCache()
     rag_memory = Memory()
     rag_pipeline = EnhancedPipeline(state.shared_index, rag_cache, rag_memory)
@@ -248,6 +317,7 @@ def pipeline_factory() -> SessionPipelines:
 # ------------------------------------------------------------------
 @app.get("/healthz", response_model=HealthResponse)
 async def healthz():
+    # include backend availability
     return HealthResponse()
 
 @app.post("/sessions", response_model=SessionResponse)
@@ -279,7 +349,7 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
     session = await state.session_store.get(x_session_id)  # type: ignore[arg-type]
     if not session:
         raise HTTPException(status_code=401, detail="Invalid session")
-    
+
     try:
         rag_pipeline: EnhancedPipeline = session.pipeline["rag_pipeline"]
 
@@ -290,7 +360,7 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
         )
         speak_text = (rag_result.get("answer", "")).strip()
         canvas_spec_pipeline = (rag_result.get("canvas_spec", ""))
-        
+
         combined_response = {
             "canvas_spec": canvas_spec_pipeline,
             "speak_text": speak_text,
@@ -311,7 +381,7 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
 @app.websocket("/ws/voice")
 async def websocket_endpoint(websocket: WebSocket):
     """
-    Unified voice+chat socket.
+    Unified voice+chat socket with switchable STT (parakeet|elevenlabs).
 
     Client can:
       1) Send BINARY audio frames
@@ -320,6 +390,7 @@ async def websocket_endpoint(websocket: WebSocket):
          - {"type":"text_query","text":"..."}        -> runs a normal turn with the given text
          - {"type":"context","text":"..."}           -> logs to memory only, sends NOTHING back
          - {"type":"cancel_tts"}                     -> barge-in: cancels current TTS/audio stream (if any)
+         - {"type":"stt_select","stt_to_use":"parakeet|elevenlabs"} -> switch STT backend live
 
     Outbound (normal turns only): "text_delta" (stream), "canvas_update", "text_chunk", "assistant_transcript", "turn_end".
     """
@@ -340,6 +411,22 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=1008)
         return
 
+    # ---- STT backend selection (query/header, default parakeet) ----
+    stt_to_use = (
+        websocket.query_params.get("stt_to_use")
+        or websocket.headers.get("X-STT-To-Use")
+        or DEFAULT_STT
+    ).strip().lower()
+    if stt_to_use not in ("parakeet", "elevenlabs"):
+        stt_to_use = "parakeet"
+
+    # Try to preload Parakeet if chosen
+    if stt_to_use == "parakeet":
+        try:
+            await PARAKEET.ensure_loaded()
+        except Exception:
+            logger.exception("Parakeet ensure_loaded failed; continuing…")
+
     # ---- Per-connection state ----
     messages = [{"role": "system", "content": "CanvasAgent session"}]
     ws_send_lock = asyncio.Lock()
@@ -349,7 +436,7 @@ async def websocket_endpoint(websocket: WebSocket):
     stop_event = asyncio.Event()
     tts_active = asyncio.Event()
 
-    # Interruption generation token + lock + current turn task <<<
+    # Interruption generation token + lock + current turn task
     generation = 0
     gen_lock = asyncio.Lock()
     current_turn_task: asyncio.Task | None = None
@@ -602,14 +689,24 @@ async def websocket_endpoint(websocket: WebSocket):
                     with contextlib.suppress(Exception):
                         await utterance_audio_q.put(b"")
 
-                # STT (ElevenLabs) -> enqueue transcript
+                # ======= SWITCHABLE STT HERE =======
                 try:
-                    transcript_text = await eleven_transcribe_wav(wav_bytes) if wav_bytes else ""
-                    if transcript_text:
-                        await q_put_or_drop(transcripts_q, transcript_text, "transcripts", logger)
-                        await q_put_or_drop(events_q, {"type": "fullSentence", "data": transcript_text}, "events", logger)
+                    if wav_bytes:
+                        if stt_to_use == "parakeet":
+                            try:
+                                await PARAKEET.ensure_loaded()
+                            except Exception:
+                                logger.exception("Parakeet ensure_loaded failed")
+                            transcript_text = await PARAKEET.transcribe_wav(wav_bytes)
+                        else:
+                            transcript_text = await eleven_transcribe_wav(wav_bytes)
+
+                        if transcript_text:
+                            await q_put_or_drop(transcripts_q, transcript_text, "transcripts", logger)
+                            await q_put_or_drop(events_q, {"type": "fullSentence", "data": transcript_text}, "events", logger)
                 except Exception:
-                    logger.exception("elevenlabs_stt.failed")
+                    logger.exception("switchable_stt.failed")
+                # ====================================
 
                 await send_json_safe(websocket, {"type": "recording_stop"}, ws_send_lock, logger)
                 continue
@@ -675,6 +772,9 @@ async def websocket_endpoint(websocket: WebSocket):
         llm_task = asyncio.create_task(llm_worker_main())
         event_task = asyncio.create_task(event_sender())
 
+        # Initial notify of chosen STT
+        await send_json_safe(websocket, {"type": "stt_selected", "value": stt_to_use}, ws_send_lock, logger)
+
         while not stop_event.is_set():
             try:
                 message = await websocket.receive()
@@ -725,6 +825,18 @@ async def websocket_endpoint(websocket: WebSocket):
                     if pkt_type == "cancel_tts":
                         await bump_generation("client_cancel")
                         continue
+
+                    # ===== NEW: live STT switch from frontend =====
+                    if pkt_type == "stt_select":
+                        desired = (payload.get("stt_to_use") or "").strip().lower()
+                        if desired in ("parakeet", "elevenlabs"):
+                            stt_to_use = desired
+                            if desired == "parakeet":
+                                with contextlib.suppress(Exception):
+                                    await PARAKEET.ensure_loaded()
+                            await send_json_safe(websocket, {"type": "stt_selected", "value": stt_to_use}, ws_send_lock, logger)
+                        continue
+                    # ==============================================
 
                     continue  # unknown text pkt
 
