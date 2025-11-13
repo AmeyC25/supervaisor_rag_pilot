@@ -8,16 +8,28 @@ import os
 # ---- Config: models & thresholds ----
 MODEL_EMBED = "text-embedding-3-small"
 MODEL_SMALL = "gpt-4o-mini"
-MODEL_MAIN = "gpt-4o"
+MODEL_MAIN = "gpt-4o-audio-preview"
 MODEL_AUDIO = "gpt-4o-audio-preview"
 MODEL_SUMMARY = MODEL_SMALL
 
+# Fast classifier model for two-tier optimization
+# Options: "llama3.1:8b" (local, fastest) or "gpt-4o-mini" (cloud, fallback)
+MODEL_FAST_CLASSIFIER = os.getenv("MODEL_FAST_CLASSIFIER", "qwen2.5:1.5b-instruct")
+
 USE_UNIFIED_CONTROLLER = os.getenv("USE_UNIFIED_CONTROLLER", "false").lower() == "true"
+
+# New simple architecture flag (manager's suggestion)
+USE_SIMPLE_PARALLEL = os.getenv("USE_SIMPLE_PARALLEL", "true").lower() == "true"
 
 # Feature flag: Enable/disable clarification questions for category-based preferences
 # Set to "true" to enable 3 clarification questions per category
 # Set to "false" to disable and search directly without clarification
 ENABLE_CLARIFICATION_QUESTIONS = os.getenv("ENABLE_CLARIFICATION_QUESTIONS", "false").lower() == "true"
+
+# Feature flag: Enable two-tier model approach for latency optimization
+# Set to "true" to use small model first for classification, then main model only if tools needed
+# Set to "false" to use single-tier approach (main model handles everything)
+USE_TWO_TIER_MODEL = os.getenv("USE_TWO_TIER_MODEL", "true").lower() == "true"
 
 MAX_PROMPT_TOKENS = 4096
 SUMMARIZE_THRESHOLD_TOKENS = 1024
@@ -67,6 +79,7 @@ __all__ = [
     "MODEL_MAIN",
     "MODEL_SUMMARY",
     "MODEL_AUDIO",
+    "MODEL_FAST_CLASSIFIER",
     "MAX_PROMPT_TOKENS",
     "SUMMARIZE_THRESHOLD_TOKENS",
     "RAW_TURNS_KEPT",
@@ -76,7 +89,9 @@ __all__ = [
     "TOPK_PASSAGES",
     "PIPELINE_LOG_LEVEL",
     "USE_UNIFIED_CONTROLLER",
+    "USE_SIMPLE_PARALLEL",
     "ENABLE_CLARIFICATION_QUESTIONS",
+    "USE_TWO_TIER_MODEL",
     "ModelConfig",
     "model_config",
 ]

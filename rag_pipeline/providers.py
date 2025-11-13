@@ -7,6 +7,7 @@ import certifi
 from openai import OpenAI
 
 openai_client = None
+ollama_client = None
 
 try:
     # Get the path to the certifi certificate bundle
@@ -39,5 +40,25 @@ except Exception as exc:  # pragma: no cover - defensive logging
     print(f"❌ OpenAI initialization error: {exc}")
     print("Note: You can still run the script, but you'll need to set OPENAI_API_KEY")
 
+# Initialize Ollama client (for local models like Llama 3.1 8B)
+try:
+    ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    ollama_client = OpenAI(
+        base_url=f"{ollama_base_url}/v1",
+        api_key="ollama"  # Ollama doesn't need a real API key
+    )
+    # Test if Ollama is available
+    try:
+        ollama_client.models.list()
+        print(f"✅ Ollama client initialized at {ollama_base_url}")
+    except Exception:
+        print(f"⚠️  Ollama not available at {ollama_base_url}")
+        print("   Install Ollama from https://ollama.ai and run: ollama serve")
+        print("   Then pull the model: ollama pull llama3.1:8b")
+        ollama_client = None
+except Exception as exc:
+    print(f"⚠️  Ollama initialization warning: {exc}")
+    ollama_client = None
 
-__all__ = ["openai_client"]
+
+__all__ = ["openai_client", "ollama_client"]

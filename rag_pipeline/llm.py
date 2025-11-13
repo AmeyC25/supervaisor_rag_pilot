@@ -7,8 +7,8 @@ import logging
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .config import MODEL_SMALL, MODEL_AUDIO, model_config
-from .providers import openai_client
+from .config import MODEL_SMALL, MODEL_AUDIO, MODEL_FAST_CLASSIFIER, model_config
+from .providers import openai_client, ollama_client
 from .tools import tool_executor, tool_registry
 
 logger = logging.getLogger(__name__)
@@ -204,13 +204,15 @@ def llm_generate_with_tools(
                 logger.debug("Audio streaming skipped: OpenAI client unavailable.")
                 return "", None, []
 
-            logger.info("req_id=%s starting audio+bimodal stream model=%s", request_id, MODEL_AUDIO)
+            # Use fast text-only model for speed (no audio generation)
+            from .config import MODEL_MAIN
+            logger.info("req_id=%s starting fast text-only stream model=%s", request_id, MODEL_MAIN)
 
             stream = openai_client.chat.completions.create(
-                model=MODEL_AUDIO,
+                model=MODEL_MAIN,  # Use gpt-4o instead of gpt-4o-audio-preview
                 messages=messages,
-                modalities=["text", "audio"],
-                audio={"voice": "alloy", "format": "pcm16"},
+                # modalities=["text", "audio"],  # DISABLED for speed
+                # audio={"voice": "alloy", "format": "pcm16"},  # DISABLED for speed
                 max_tokens=max_tokens,
                 temperature=0.3,
                 top_p=0.9,
@@ -228,10 +230,10 @@ def llm_generate_with_tools(
                     continue
 
                 content_block = getattr(delta, "content", None)
-                audio_obj = getattr(delta, "audio", None)
+                # audio_obj = getattr(delta, "audio", None)  # DISABLED for speed
                 tool_calls_delta = getattr(delta, "tool_calls", None)
 
-                if first_token_latency is None and (content_block or audio_obj):
+                if first_token_latency is None and content_block:
                     first_token_latency = time.perf_counter() - t0
 
                 # 1) Text content (may be list of chunks)
@@ -248,25 +250,25 @@ def llm_generate_with_tools(
                         if active_callback:
                             active_callback(content_block)
 
-                # 2) Audio dict (SDK 2.6.1 shape is a dict)
-                if isinstance(audio_obj, dict):
-                    tr = audio_obj.get("transcript")
-                    if tr:
-                        final_text_parts.append(tr)
-                        if active_callback:
-                            active_callback(tr)
-                    data_b64 = audio_obj.get("data")
-                    if data_b64 and active_callback:
-                        active_callback({"audio": data_b64})
-                elif audio_obj is not None:
-                    tr = getattr(audio_obj, "transcript", None)
-                    if tr:
-                        final_text_parts.append(tr)
-                        if active_callback:
-                            active_callback(tr)
-                    data_b64 = getattr(audio_obj, "data", None)
-                    if data_b64 and active_callback:
-                        active_callback({"audio": data_b64})
+                # 2) Audio dict - DISABLED for speed (text-only mode)
+                # if isinstance(audio_obj, dict):
+                #     tr = audio_obj.get("transcript")
+                #     if tr:
+                #         final_text_parts.append(tr)
+                #         if active_callback:
+                #             active_callback(tr)
+                #     data_b64 = audio_obj.get("data")
+                #     if data_b64 and active_callback:
+                #         active_callback({"audio": data_b64})
+                # elif audio_obj is not None:
+                #     tr = getattr(audio_obj, "transcript", None)
+                #     if tr:
+                #         final_text_parts.append(tr)
+                #         if active_callback:
+                #             active_callback(tr)
+                #     data_b64 = getattr(audio_obj, "data", None)
+                #     if data_b64 and active_callback:
+                #         active_callback({"audio": data_b64})
 
                 # 3) Tool calls (arguments stream in chunks)
                 if tool_calls_delta:
@@ -572,10 +574,11 @@ def llm_generate_with_tools(
                 first_token_latency = actual_first_token_time - t0
 
         total_elapsed = time.perf_counter() - t0
+        from .config import MODEL_MAIN
         logger.info(
-            "req_id=%s llm_call stage=audio_stream model=%s enable_tools=%s tool_results=%d first_token_ms=%.1f total_ms=%.1f payload_bytes=%d content_chars=%d",
+            "req_id=%s llm_call stage=text_stream model=%s enable_tools=%s tool_results=%d first_token_ms=%.1f total_ms=%.1f payload_bytes=%d content_chars=%d",
             request_id,
-            MODEL_AUDIO,
+            MODEL_MAIN,
             enable_tools,
             len(tool_results),
             (first_token_latency or 0.0) * 1000,
@@ -639,4 +642,161 @@ def summarize_text(text: str, budget_tokens: int = 120, *, request_id: Optional[
     return summary, elapsed
 
 
-__all__ = ["llm_generate_with_tools", "llm_generate", "summarize_text"]
+def fast_classify(
+    user_query: str,
+    conversation_summary: str = "",
+    recent_category: Optional[str] = None,
+    request_id: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], float]:
+    """
+    Fast classification using local model (Llama 3.1 8B) or cloud fallback (gpt-4o-mini).
+    Returns: (classification_dict, elapsed_time_seconds)
+    
+    Classification dict contains:
+    - category: haircare|skincare|makeup|fragrance|tools|general
+    - intent: product_inquiry|chitchat|follow_up
+    - needs_tools: bool (whether to invoke tool calling)
+    - search_query: extracted search terms (if needs_tools=true)
+    - confidence: 0.0-1.0
+    - model_used: which model was used for classification
+    """
+    system = """Classify into JSON:
+{"category":"haircare|skincare|makeup|fragrance|general","intent":"product_inquiry|chitchat","needs_tools":true|false,"search_query":"","confidence":0.9}
+
+Rules:
+- needs_tools=true if mentions: products, shampoo, conditioner, serum, cream, lotion, makeup, fragrance, compare, show me, recommend, best, looking for
+- needs_tools=false ONLY for: hi, hello, thanks, bye, how are you
+- Extract product terms to search_query"""
+
+    prompt = f"{user_query}"
+
+    t0 = time.perf_counter()
+    
+    # Determine which model to use (Ollama local model preferred, OpenAI fallback)
+    is_local_model = (MODEL_FAST_CLASSIFIER.startswith("llama") or 
+                     MODEL_FAST_CLASSIFIER.startswith("qwen") or 
+                     MODEL_FAST_CLASSIFIER.startswith("phi") or 
+                     MODEL_FAST_CLASSIFIER.startswith("mistral") or 
+                     ":" in MODEL_FAST_CLASSIFIER)
+    use_ollama = is_local_model and ollama_client is not None
+    
+    # Try Ollama first (local, fastest)
+    if use_ollama:
+        try:
+            logger.info(f"req_id={request_id} fast_classify using Ollama model: {MODEL_FAST_CLASSIFIER}")
+            response = ollama_client.chat.completions.create(
+                model=MODEL_FAST_CLASSIFIER,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt}
+                ],
+                max_tokens=80,
+                temperature=0.0,
+            )
+            
+            elapsed = time.perf_counter() - t0
+            answer = response.choices[0].message.content.strip()
+            
+            # Parse JSON response
+            import re
+            json_match = re.search(r'\{[^}]+\}', answer, re.DOTALL)
+            if json_match:
+                result = json.loads(json_match.group())
+                result["model_used"] = MODEL_FAST_CLASSIFIER
+                logger.info(f"req_id={request_id} fast_classify Ollama success: {elapsed*1000:.1f}ms")
+                return result, elapsed
+            
+            # Fallback if JSON parsing fails - use heuristics
+            logger.warning(f"req_id={request_id} Ollama JSON parse failed, using heuristic")
+            product_keywords = ["shampoo", "conditioner", "serum", "cream", "lotion", "oil", "mask", "treatment", 
+                               "moisturizer", "cleanser", "toner", "makeup", "lipstick", "foundation", "mascara",
+                               "perfume", "fragrance", "compare", "product", "recommend", "best", "show me"]
+            needs_tools = any(kw in user_query.lower() for kw in product_keywords)
+            return {
+                "category": recent_category or ("haircare" if "hair" in user_query.lower() or "shampoo" in user_query.lower() else "general"),
+                "intent": "product_inquiry" if needs_tools else "chitchat",
+                "needs_tools": needs_tools,
+                "search_query": user_query if needs_tools else "",
+                "confidence": 0.7,
+                "model_used": f"{MODEL_FAST_CLASSIFIER}_heuristic"
+            }, elapsed
+            
+        except Exception as e:
+            logger.warning(f"req_id={request_id} Ollama classification failed: {e}, using heuristic")
+            product_keywords = ["shampoo", "conditioner", "serum", "cream", "lotion", "oil", "mask", "treatment", 
+                               "moisturizer", "cleanser", "toner", "makeup", "lipstick", "foundation", "mascara",
+                               "perfume", "fragrance", "compare", "product", "recommend", "best", "show me"]
+            needs_tools = any(kw in user_query.lower() for kw in product_keywords)
+            return {
+                "category": recent_category or ("haircare" if "hair" in user_query.lower() or "shampoo" in user_query.lower() else "general"),
+                "intent": "product_inquiry" if needs_tools else "chitchat",
+                "needs_tools": needs_tools,
+                "search_query": user_query if needs_tools else "",
+                "confidence": 0.7,
+                "model_used": "ollama_failed_heuristic"
+            }, 0.0
+    
+    # Fallback to OpenAI (gpt-4o-mini)
+    if openai_client is None:
+        # Complete offline fallback
+        logger.warning(f"req_id={request_id} No OpenAI or Ollama client available, using heuristic fallback")
+        product_keywords = ["shampoo", "conditioner", "serum", "cream", "lotion", "oil", "mask", "treatment", 
+                           "moisturizer", "cleanser", "toner", "makeup", "lipstick", "foundation", "mascara",
+                           "perfume", "fragrance", "compare", "product", "recommend", "best", "show me"]
+        needs_tools = any(kw in user_query.lower() for kw in product_keywords)
+        return {
+            "category": recent_category or ("haircare" if "hair" in user_query.lower() or "shampoo" in user_query.lower() else "general"),
+            "intent": "product_inquiry" if needs_tools else "chitchat",
+            "needs_tools": needs_tools,
+            "search_query": user_query if needs_tools else "",
+            "confidence": 0.7,
+            "model_used": "offline_heuristic"
+        }, 0.0
+    
+    try:
+        logger.info(f"req_id={request_id} fast_classify using OpenAI fallback: gpt-4o-mini")
+        response = openai_client.chat.completions.create(
+            model=MODEL_SMALL,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt}
+            ],
+            max_tokens=100,
+            temperature=0.0,
+        )
+        
+        elapsed = time.perf_counter() - t0
+        answer = response.choices[0].message.content.strip()
+        
+        # Parse JSON response
+        import re
+        json_match = re.search(r'\{[^}]+\}', answer, re.DOTALL)
+        if json_match:
+            result = json.loads(json_match.group())
+            result["model_used"] = MODEL_SMALL
+            logger.info(f"req_id={request_id} fast_classify OpenAI success: {elapsed*1000:.1f}ms")
+            return result, elapsed
+        
+        # Fallback if JSON parsing fails
+        return {
+            "category": recent_category or "general",
+            "intent": "product_inquiry",
+            "needs_tools": True,
+            "search_query": "",
+            "confidence": 0.5,
+            "model_used": MODEL_SMALL
+        }, elapsed
+        
+    except Exception as e:
+        logger.warning(f"req_id={request_id} Fast classification completely failed: {e}")
+        return {
+            "category": recent_category or "general",
+            "intent": "product_inquiry",
+            "needs_tools": True,
+            "search_query": "",
+            "confidence": 0.5,
+            "model_used": "error_fallback"
+        }, time.perf_counter() - t0
+
+
+__all__ = ["llm_generate_with_tools", "llm_generate", "summarize_text", "fast_classify"]

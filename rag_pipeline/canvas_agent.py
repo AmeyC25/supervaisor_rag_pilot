@@ -210,8 +210,9 @@ def generate_canvas_spec(
     ]
 
     try:
+        # Use gpt-4o instead of gpt-4o-audio-preview for canvas (faster, no audio needed)
         response = openai_client.chat.completions.create(
-            model=MODEL_MAIN,
+            model="gpt-4o",  # Use regular gpt-4o for canvas generation
             messages=messages,
             # CHANGED: Increased max_tokens to prevent truncation
             max_tokens=1536,
