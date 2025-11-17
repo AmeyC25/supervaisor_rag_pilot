@@ -15,7 +15,7 @@ from rag_pipeline import EnhancedPipeline
 from rag_pipeline.cache import SemanticCache
 from rag_pipeline.memory import Memory
 from rag_pipeline.index import EnhancedVectorIndex
-from rag_pipeline.config import MODEL_EMBED, MODEL_MAIN, MODEL_SMALL, USE_TWO_TIER_MODEL, MODEL_FAST_CLASSIFIER
+from rag_pipeline.config import MODEL_EMBED, MODEL_MAIN, MODEL_SMALL
 from enhanced_knowledge_base import ProductDoc, create_comprehensive_knowledge_base
 from rag_pipeline.knowledge import load_product_docs_from_json
 import os
@@ -659,12 +659,7 @@ def main():
         st.markdown(f"**Main Model:** {MODEL_MAIN}")
         st.markdown(f"**Small Model:** {MODEL_SMALL}")
         st.markdown(f"**Embeddings:** {MODEL_EMBED}")
-        st.markdown(f"**Two-Tier Mode:** {'✅ Enabled' if USE_TWO_TIER_MODEL else '❌ Disabled'}")
-        if USE_TWO_TIER_MODEL:
-            is_local = MODEL_FAST_CLASSIFIER.startswith("llama") or ":" in MODEL_FAST_CLASSIFIER
-            model_emoji = "🚀" if is_local else "⚡"
-            model_type = "(local)" if is_local else "(cloud)"
-            st.markdown(f"  {model_emoji} *Classifier: {MODEL_FAST_CLASSIFIER} {model_type}*")
+        st.markdown(f"**Architecture:** Simple Parallel (Direct RAG + LLM)")
         st.markdown(f"**Knowledge Base:** {st.session_state.doc_count} documents")
         st.markdown(f"**Source:** {st.session_state.kb_source}")
         

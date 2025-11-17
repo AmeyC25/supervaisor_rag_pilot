@@ -25,14 +25,10 @@ from .config import (
     TOPK_PASSAGES,
     TOPK_RETRIEVE,
     PIPELINE_LOG_LEVEL,
-    USE_UNIFIED_CONTROLLER,
-    ENABLE_CLARIFICATION_QUESTIONS,
-    USE_TWO_TIER_MODEL,
-    model_config,
 )
 from .index import Doc, EnhancedVectorIndex
 from .knowledge import load_product_docs_from_json
-from .llm import llm_generate, llm_generate_with_tools, summarize_text, fast_classify
+# LLM functions - direct OpenAI calls are used in handle_simple_parallel
 from .local_embeddings import embed_text
 from .memory import CachedToolContext, Memory
 from .performance import performance_profiler
@@ -43,7 +39,7 @@ from .tools import tool_executor, tool_registry
 from .utils import token_count, cosine
 from .recommendation_system import ProductRecommendationSystem
 from .canvas_agent import generate_canvas_spec
-from .unified_classifier import UnifiedClassifier
+# Unified classifier no longer used in simple parallel architecture
 
 
 CONTEXT_REUSE_SIM_THRESHOLD = 0.78
@@ -324,7 +320,6 @@ class EnhancedPipeline:
         self.option_embedding_cache: Dict[str, np.ndarray] = {}
         self.preference_matchers = self._prepare_preference_matchers()
         self.placement_index = self._build_placement_index()
-        self.unified_classifier: Optional[UnifiedClassifier] = UnifiedClassifier() if USE_UNIFIED_CONTROLLER else None
 
     def _normalize_category_key(self, value: Optional[str]) -> Optional[str]:
         if not value:
@@ -3262,34 +3257,22 @@ class EnhancedPipeline:
         clarification_context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
-        Intelligent pipeline handler with two-tier model optimization.
+        Main pipeline handler using Simple Parallel Architecture.
         
-        If USE_TWO_TIER_MODEL is enabled:
-        - Uses small model (gpt-4o-mini) first for fast classification
-        - Only invokes main model (gpt-4o) if tools are needed
-        - For chitchat/simple queries, responds directly with small model (fast path)
-        
-        Otherwise, uses single-tier approach with main model handling everything.
+        Flow:
+        1. Direct RAG tool execution (no pre-classification)
+        2. Single LLM call with product context
+        3. Canvas generation in parallel
         
         Args:
             user_q: User query text
             stream_callback: Optional callback for streaming responses
-            clarification_context: Context from previous clarification round (for backward compatibility)
+            clarification_context: Unused (kept for backward compatibility)
                 
         Returns:
-            Dict with spoken_response, recommendations, canvas_spec, etc.
+            Dict with answer, recommendations, canvas_spec, timings, etc.
         """
-        # Check if simple parallel architecture is enabled (manager's suggestion)
-        from .config import USE_SIMPLE_PARALLEL
-        if USE_SIMPLE_PARALLEL:
-            return self.handle_simple_parallel(user_q, stream_callback, clarification_context)
-        
-        if not USE_TWO_TIER_MODEL:
-            # Single-tier: Use main model for everything
-            return self.handle_llm_first(user_q, stream_callback, clarification_context)
-        
-        # Two-tier optimization approach
-        return self.handle_two_tier(user_q, stream_callback, clarification_context)
+        return self.handle_simple_parallel(user_q, stream_callback, clarification_context)
     
     def handle_simple_parallel(
         self,
@@ -4029,7 +4012,7 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             "canvas_spec": canvas_spec,
         }
         
-        performance_profiler.record_query(user_q, final_result, model_config.get_provider(), model_config.get_main_model())
+        performance_profiler.record_query(user_q, final_result, "openai", MODEL_MAIN)
         
         log_stage("final_response", t_start, category=inferred_category, tool_count=len(tool_results))
         
@@ -4066,8 +4049,7 @@ def demo():
     print("\n" + "=" * 80)
     print("🚀 Enhanced RAG Chat - AI Sales Assistant")
     print("=" * 80)
-    config_info = model_config.get_info()
-    print(f"🤖 Main LLM: {config_info['current_model']} ({config_info['provider'].upper()})")
+    print(f"🤖 Main LLM: {MODEL_MAIN} (OpenAI)")
     print(f"🔍 Embeddings: {MODEL_EMBED} (OpenAI)")
     print(f"⚡ Small Tasks: {MODEL_SMALL} (OpenAI)")
     print(f"📚 Knowledge Base: {len(product_docs)} documents from {kb_source}")
@@ -4113,8 +4095,7 @@ def demo():
             print("Examples:\n - Recommend a running shoe for daily training\n - Compare Nike Pegasus 40 vs Adidas Boston 12\n - Do you have a serum for oily skin?\n - Check inventory for size 10")
             continue
         if cmd == "stats":
-            info = model_config.get_info()
-            print(f"🤖 Main LLM: {info['current_model']} ({info['provider']})")
+            print(f"🤖 Main LLM: {MODEL_MAIN} (openai)")
             print(f"🔍 KB documents: {len(product_docs)}")
             continue
         if cmd.startswith("switch openai"):
@@ -4124,7 +4105,7 @@ def demo():
             print("Model switching is disabled in this version.")
             continue
         if cmd == "model info":
-            print(model_config.get_info())
+            print({"provider": "openai", "current_model": MODEL_MAIN})
             continue
         if cmd == "tools":
             available = tool_registry.get_all_tools()
@@ -4166,8 +4147,8 @@ def demo():
         total_queries += 1
 
         timings = out.get("timings_ms", {})
-        provider = model_config.get_provider()
-        model_name = model_config.get_main_model()
+        provider = "openai"
+        model_name = MODEL_MAIN
 
         print("=" * 80)
         print(f"🔍 Processing: {user_input}")

@@ -384,210 +384,240 @@ def llm_generate_with_tools(
 
         payload_bytes, content_chars = _message_stats(running_messages)
 
-        if openai_client is None:
-            # Offline fallback – reuse previous behaviour
-            tool_results = preloaded_tool_results[:]
-            offline_tool_result = forced_tool_result
-            if offline_tool_result is None and enable_tools:
+        def _offline_response(reason: str) -> Tuple[str, List[dict], float, float]:
+            logger.warning("req_id=%s falling back to offline response: %s", request_id, reason)
+            tool_results_local: List[dict] = preloaded_tool_results[:]
+            if enable_tools:
                 tool = tool_registry.get_tool("product_knowledge_base_retriever")
                 if tool:
                     params: Dict[str, Any] = {"query": prompt}
-                    exec_result = tool_executor.execute_tool(tool, params)
+                    try:
+                        exec_result = tool_executor.execute_tool(tool, params)
+                    except Exception as tool_exc:  # pragma: no cover - safety
+                        logger.warning("req_id=%s fallback tool execution failed: %s", request_id, tool_exc)
+                        exec_result = None
                     if isinstance(exec_result, dict) and exec_result.get("success"):
                         payload = exec_result.get("result", {}) or {}
-                        tool_results.append({"tool_name": tool.name, "result": payload})
+                        tool_results_local.append({"tool_name": tool.name, "result": payload, "success": True})
 
-            answer = ""
-            if tool_results:
-                payload = tool_results[0].get("result", {}) or {}
-                recommendations = payload.get("recommendations") if isinstance(payload, dict) else None
-                if recommendations:
-                    answer = (recommendations[0].get("title") or "").strip()
-            if not answer:
-                answer = "I'm having trouble fetching products right now."
+            answer_text = ""
+            fallback_recs: Optional[List[Dict[str, Any]]] = None
+            for entry in tool_results_local:
+                payload = entry.get("result", {}) or {}
+                recs = payload.get("recommendations")
+                if isinstance(recs, list) and recs:
+                    fallback_recs = recs
+                    break
+
+            if fallback_recs:
+                snippets: List[str] = []
+                for product in fallback_recs[:3]:
+                    if not isinstance(product, dict):
+                        continue
+                    title = (product.get("title") or product.get("name") or "").strip()
+                    brand = (product.get("brand") or "").strip()
+                    price = product.get("price")
+                    blurb = f"{brand} {title}".strip() or title or brand or "Option"
+                    if price not in (None, ""):
+                        blurb = f"{blurb} (${price})"
+                    snippets.append(blurb)
+                if snippets:
+                    answer_text = (
+                        "I'm seeing unusually high demand, but here are some matches: "
+                        + "; ".join(snippets)
+                    )
+
+            if not answer_text:
+                answer_text = "I'm temporarily at capacity. Please try again shortly."
+
             if stream_callback:
-                stream_callback(answer)
-            return answer, tool_results, time.perf_counter() - t0, first_token_latency or 0.0
+                stream_callback(answer_text)
 
-        # Don't force any specific tool - let LLM decide based on needs
-        # Canvas spec is generated separately by canvas_agent for better latency
-        tool_choice_param = None
-
-        # OPTIMIZATION: Use text-only gpt-4o for first call (tool detection only)
-        # Use FULL system prompt to preserve clarification logic
-        first_call_messages = running_messages.copy()
-        
-        # Buffer the output to avoid double-streaming if there are tool calls
-        buffered_outputs = []
-        
-        def buffering_callback(token):
-            """Buffer outputs from first call - only send if no tool calls"""
-            buffered_outputs.append(token)
-        
-        # First call: Fast text-only (no audio) for tool detection
-        full_text, ft_latency, streamed_calls = _stream_text_only(
-            first_call_messages,
-            max_tokens=max_tokens,
-            tools=tools_schema,
-            tool_choice=tool_choice_param,
-            override_callback=buffering_callback,  # Buffer first, decide later
-        )
-        if ft_latency is not None:
-            first_token_latency = ft_latency
-
-        tool_results = preloaded_tool_results[:]
-        
-        # If LLM made tool calls, execute them and call LLM again
-        if streamed_calls:
-            logger.info("req_id=%s tool_calls=%d executing_tools discarding_buffered_output=%d", 
-                       request_id, len(streamed_calls), len(buffered_outputs))
-            # Discard buffered outputs - second LLM call will generate the real response
+            elapsed = time.perf_counter() - t0
+            return answer_text, tool_results_local, elapsed, first_token_latency or elapsed
+    
+        if openai_client is None:
+            return _offline_response("openai_client_unavailable")
+    
+            # Don't force any specific tool - let LLM decide based on needs
+            # Canvas spec is generated separately by canvas_agent for better latency
+            tool_choice_param = None
+    
+            # OPTIMIZATION: Use text-only gpt-4o for first call (tool detection only)
+            # Use FULL system prompt to preserve clarification logic
+            first_call_messages = running_messages.copy()
             
-            # Collect tool call IDs and execute each tool
-            assistant_tool_calls = []
-            newly_executed_tools = []  # Track newly executed tools separately
+            # Buffer the output to avoid double-streaming if there are tool calls
+            buffered_outputs = []
             
-            for call in streamed_calls:
-                tool_name = call.get("name")
-                tool_args = call.get("arguments", {})
-                tool_call_id = call.get("id", f"call-{len(assistant_tool_calls)}")
-                
-                if not tool_name:
-                    continue
-                
-                # Build OpenAI format tool call
-                assistant_tool_calls.append({
-                    "id": tool_call_id,
-                    "type": "function",
-                    "function": {
-                        "name": tool_name,
-                        "arguments": json.dumps(tool_args) if isinstance(tool_args, dict) else tool_args
-                    }
-                })
-                
-                # Execute the tool
-                tool_obj = tool_registry.get_tool(tool_name)
-                if tool_obj:
-                    exec_result = tool_executor.execute_tool(tool_obj, tool_args)
-                    tool_output = exec_result.get("result", {}) if exec_result.get("success") else {"error": "Tool execution failed"}
-                    
-                    # Save tool result metadata
-                    tool_result_entry = {
-                        "tool_name": tool_name,
-                        "arguments": tool_args,
-                        "tool_call_id": tool_call_id,
-                        "result": tool_output,
-                        "success": exec_result.get("success", False)
-                    }
-                    tool_results.append(tool_result_entry)
-                    newly_executed_tools.append(tool_result_entry)
-                    
-                    logger.debug("req_id=%s tool_executed=%s success=%s", request_id, tool_name, exec_result.get("success"))
-                else:
-                    logger.warning("req_id=%s tool_not_found=%s", request_id, tool_name)
+            def buffering_callback(token):
+                """Buffer outputs from first call - only send if no tool calls"""
+                buffered_outputs.append(token)
             
-            # Build proper message sequence: assistant with tool_calls, then tool results
-            if assistant_tool_calls:
-                # Add assistant message with tool calls
-                running_messages.append({
-                    "role": "assistant",
-                    "content": full_text or None,
-                    "tool_calls": assistant_tool_calls
-                })
+            # First call: Fast text-only (no audio) for tool detection
+            full_text, ft_latency, streamed_calls = _stream_text_only(
+                first_call_messages,
+                max_tokens=max_tokens,
+                tools=tools_schema,
+                tool_choice=tool_choice_param,
+                override_callback=buffering_callback,  # Buffer first, decide later
+            )
+            if ft_latency is not None:
+                first_token_latency = ft_latency
+    
+            tool_results = preloaded_tool_results[:]
+            
+            # If LLM made tool calls, execute them and call LLM again
+            if streamed_calls:
+                logger.info("req_id=%s tool_calls=%d executing_tools discarding_buffered_output=%d", 
+                           request_id, len(streamed_calls), len(buffered_outputs))
+                # Discard buffered outputs - second LLM call will generate the real response
                 
-                # Add tool result messages (only newly executed tools)
-                # OPTIMIZATION: Extract only essential fields to reduce context size
-                for tool_result in newly_executed_tools:
-                    result_data = tool_result.get("result", {})
+                # Collect tool call IDs and execute each tool
+                assistant_tool_calls = []
+                newly_executed_tools = []  # Track newly executed tools separately
+                
+                for call in streamed_calls:
+                    tool_name = call.get("name")
+                    tool_args = call.get("arguments", {})
+                    tool_call_id = call.get("id", f"call-{len(assistant_tool_calls)}")
                     
-                    # Minimize product data - keep only essentials for LLM
-                    if isinstance(result_data, dict) and "recommendations" in result_data:
-                        minimized_recs = []
-                        for product in result_data.get("recommendations", [])[:5]:  # Limit to 5 products
-                            if isinstance(product, dict):
-                                minimized_recs.append({
-                                    "sku": product.get("sku"),
-                                    "title": product.get("title"),
-                                    "brand": product.get("brand"),
-                                    "price": product.get("price"),
-                                    "rating": product.get("rating"),
-                                    # Extract first feature or key benefit only
-                                    "key_benefit": product.get("features", [""])[0] if product.get("features") else ""
-                                })
-                        result_data = {"recommendations": minimized_recs}
+                    if not tool_name:
+                        continue
                     
-                    running_messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_result["tool_call_id"],
-                        "name": tool_result["tool_name"],
-                        "content": json.dumps(result_data)
+                    # Build OpenAI format tool call
+                    assistant_tool_calls.append({
+                        "id": tool_call_id,
+                        "type": "function",
+                        "function": {
+                            "name": tool_name,
+                            "arguments": json.dumps(tool_args) if isinstance(tool_args, dict) else tool_args
+                        }
                     })
+                    
+                    # Execute the tool
+                    tool_obj = tool_registry.get_tool(tool_name)
+                    if tool_obj:
+                        exec_result = tool_executor.execute_tool(tool_obj, tool_args)
+                        tool_output = exec_result.get("result", {}) if exec_result.get("success") else {"error": "Tool execution failed"}
+                        
+                        # Save tool result metadata
+                        tool_result_entry = {
+                            "tool_name": tool_name,
+                            "arguments": tool_args,
+                            "tool_call_id": tool_call_id,
+                            "result": tool_output,
+                            "success": exec_result.get("success", False)
+                        }
+                        tool_results.append(tool_result_entry)
+                        newly_executed_tools.append(tool_result_entry)
+                        
+                        logger.debug("req_id=%s tool_executed=%s success=%s", request_id, tool_name, exec_result.get("success"))
+                    else:
+                        logger.warning("req_id=%s tool_not_found=%s", request_id, tool_name)
                 
-                # Second LLM call with tool results - this generates the actual streamed response
-                # OPTIMIZATION: Use minimal system prompt for second call
-                original_chars = sum(len(str(m.get("content", ""))) for m in running_messages)
-                logger.info("req_id=%s calling_llm_with_tool_results", request_id)
-                second_call_start_time = time.perf_counter()
-                
-                # Replace first message (system) with minimal prompt for faster processing
-                minimal_system = (
-                    "You are Sam, a beauty voice assistant. Use the product results to recommend items. "
-                    "Keep responses to ONE short sentence (max 20 words) + yes/no question (max 6 words). "
-                    "Be conversational and helpful."
-                )
-                optimized_messages = [{"role": "system", "content": minimal_system}] + running_messages[1:]
-                optimized_chars = sum(len(str(m.get("content", ""))) for m in optimized_messages)
-                logger.info("req_id=%s context_optimization: original=%d optimized=%d saved=%d%%", 
-                           request_id, original_chars, optimized_chars, 
-                           int((1 - optimized_chars/original_chars) * 100) if original_chars > 0 else 0)
-                
-                full_text, second_ft_latency, _ = _stream_bimodal_from_audio_model(
-                    optimized_messages,
+                # Build proper message sequence: assistant with tool_calls, then tool results
+                if assistant_tool_calls:
+                    # Add assistant message with tool calls
+                    running_messages.append({
+                        "role": "assistant",
+                        "content": full_text or None,
+                        "tool_calls": assistant_tool_calls
+                    })
+                    
+                    # Add tool result messages (only newly executed tools)
+                    # OPTIMIZATION: Extract only essential fields to reduce context size
+                    for tool_result in newly_executed_tools:
+                        result_data = tool_result.get("result", {})
+                        
+                        # Minimize product data - keep only essentials for LLM
+                        if isinstance(result_data, dict) and "recommendations" in result_data:
+                            minimized_recs = []
+                            for product in result_data.get("recommendations", [])[:5]:  # Limit to 5 products
+                                if isinstance(product, dict):
+                                    minimized_recs.append({
+                                        "sku": product.get("sku"),
+                                        "title": product.get("title"),
+                                        "brand": product.get("brand"),
+                                        "price": product.get("price"),
+                                        "rating": product.get("rating"),
+                                        # Extract first feature or key benefit only
+                                        "key_benefit": product.get("features", [""])[0] if product.get("features") else ""
+                                    })
+                            result_data = {"recommendations": minimized_recs}
+                        
+                        running_messages.append({
+                            "role": "tool",
+                            "tool_call_id": tool_result["tool_call_id"],
+                            "name": tool_result["tool_name"],
+                            "content": json.dumps(result_data)
+                        })
+                    
+                    # Second LLM call with tool results - this generates the actual streamed response
+                    # OPTIMIZATION: Use minimal system prompt for second call
+                    original_chars = sum(len(str(m.get("content", ""))) for m in running_messages)
+                    logger.info("req_id=%s calling_llm_with_tool_results", request_id)
+                    second_call_start_time = time.perf_counter()
+                    
+                    # Replace first message (system) with minimal prompt for faster processing
+                    minimal_system = (
+                        "You are Sam, a beauty voice assistant. Use the product results to recommend items. "
+                        "Keep responses to ONE short sentence (max 20 words) + yes/no question (max 6 words). "
+                        "Be conversational and helpful."
+                    )
+                    optimized_messages = [{"role": "system", "content": minimal_system}] + running_messages[1:]
+                    optimized_chars = sum(len(str(m.get("content", ""))) for m in optimized_messages)
+                    logger.info("req_id=%s context_optimization: original=%d optimized=%d saved=%d%%", 
+                               request_id, original_chars, optimized_chars, 
+                               int((1 - optimized_chars/original_chars) * 100) if original_chars > 0 else 0)
+                    
+                    full_text, second_ft_latency, _ = _stream_bimodal_from_audio_model(
+                        optimized_messages,
+                        max_tokens=max_tokens,
+                        tools=None,  # Don't allow more tool calls in the second round
+                        tool_choice=None,
+                    )
+                    # User saw first token at: (time to start second call) + (second call's first token time)
+                    if second_ft_latency is not None:
+                        first_token_latency = (second_call_start_time - t0) + second_ft_latency
+                        logger.info(
+                            "req_id=%s first_token_timing: first_call+tools=%.1fms second_call_ft=%.1fms total=%.1fms",
+                            request_id,
+                            (second_call_start_time - t0) * 1000,
+                            second_ft_latency * 1000,
+                            first_token_latency * 1000
+                        )
+                    logger.info("req_id=%s final_response_generated", request_id)
+            else:
+                # No tool calls - first call was text-only, need to generate audio response now
+                logger.info("req_id=%s no_tool_calls generating_audio_response", request_id)
+                # Make audio call with full context for proper response generation
+                full_text, audio_ft_latency, _ = _stream_bimodal_from_audio_model(
+                    running_messages,  # Use original messages with full system prompt
                     max_tokens=max_tokens,
-                    tools=None,  # Don't allow more tool calls in the second round
+                    tools=None,
                     tool_choice=None,
                 )
-                # User saw first token at: (time to start second call) + (second call's first token time)
-                if second_ft_latency is not None:
-                    first_token_latency = (second_call_start_time - t0) + second_ft_latency
-                    logger.info(
-                        "req_id=%s first_token_timing: first_call+tools=%.1fms second_call_ft=%.1fms total=%.1fms",
-                        request_id,
-                        (second_call_start_time - t0) * 1000,
-                        second_ft_latency * 1000,
-                        first_token_latency * 1000
-                    )
-                logger.info("req_id=%s final_response_generated", request_id)
-        else:
-            # No tool calls - first call was text-only, need to generate audio response now
-            logger.info("req_id=%s no_tool_calls generating_audio_response", request_id)
-            # Make audio call with full context for proper response generation
-            full_text, audio_ft_latency, _ = _stream_bimodal_from_audio_model(
-                running_messages,  # Use original messages with full system prompt
-                max_tokens=max_tokens,
-                tools=None,
-                tool_choice=None,
+                if audio_ft_latency is not None:
+                    # For no-tool case, first token is from audio call
+                    actual_first_token_time = time.perf_counter() - audio_ft_latency
+                    first_token_latency = actual_first_token_time - t0
+    
+            total_elapsed = time.perf_counter() - t0
+            from .config import MODEL_MAIN
+            logger.info(
+                "req_id=%s llm_call stage=text_stream model=%s enable_tools=%s tool_results=%d first_token_ms=%.1f total_ms=%.1f payload_bytes=%d content_chars=%d",
+                request_id,
+                MODEL_MAIN,
+                enable_tools,
+                len(tool_results),
+                (first_token_latency or 0.0) * 1000,
+                total_elapsed * 1000,
+                payload_bytes,
+                content_chars,
             )
-            if audio_ft_latency is not None:
-                # For no-tool case, first token is from audio call
-                actual_first_token_time = time.perf_counter() - audio_ft_latency
-                first_token_latency = actual_first_token_time - t0
-
-        total_elapsed = time.perf_counter() - t0
-        from .config import MODEL_MAIN
-        logger.info(
-            "req_id=%s llm_call stage=text_stream model=%s enable_tools=%s tool_results=%d first_token_ms=%.1f total_ms=%.1f payload_bytes=%d content_chars=%d",
-            request_id,
-            MODEL_MAIN,
-            enable_tools,
-            len(tool_results),
-            (first_token_latency or 0.0) * 1000,
-            total_elapsed * 1000,
-            payload_bytes,
-            content_chars,
-        )
-        return full_text, tool_results, total_elapsed, first_token_latency or total_elapsed
-
+            return full_text, tool_results, total_elapsed, first_token_latency or total_elapsed
+    
     except Exception as exc:
         logger.exception("❌ OpenAI API Error (%s): %s", actual_model, exc)
         return (
