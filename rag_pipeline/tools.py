@@ -10,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from telemetry.event_logger import event_logger
+
 from .recommendation_system import ProductRecommendationSystem
 
 
@@ -105,11 +107,28 @@ class ToolExecutor:
             return False
         return True
 
-    def execute_tool(self, tool: Tool, params: dict, use_cache: bool = True) -> dict:
+    def execute_tool(
+        self,
+        tool: Tool,
+        params: Optional[dict] = None,
+        use_cache: bool = True,
+        extra_context: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
+    ) -> dict:
         """Execute a tool with caching and error handling."""
-        cache_key = self._cache_key(tool.name, params)
+        call_params: Dict[str, Any] = dict(params or {})
+        if extra_context:
+            call_params.update(extra_context)
+
+        cache_key = self._cache_key(tool.name, call_params)
 
         if use_cache and self._is_cached(cache_key):
+            event_logger.log_tool_event(
+                session_id,
+                tool.name,
+                "cached_success",
+                {"params": call_params, "result": self.cache[cache_key]},
+            )
             return {
                 "success": True,
                 "result": self.cache[cache_key],
@@ -118,18 +137,37 @@ class ToolExecutor:
             }
 
         try:
-            if not tool.validate_params(params):
+            if not tool.validate_params(call_params):
+                event_logger.log_tool_event(
+                    session_id,
+                    tool.name,
+                    "validation_failed",
+                    {"params": call_params},
+                )
                 return {
                     "success": False,
                     "error": f"Invalid parameters for tool {tool.name}",
                     "tool_name": tool.name,
                 }
 
-            result = tool.execute(**params)
+            event_logger.log_tool_event(
+                session_id,
+                tool.name,
+                "start",
+                {"params": call_params},
+            )
+            result = tool.execute(**call_params)
 
             if use_cache:
                 self.cache[cache_key] = result
                 self.cache_ttl[cache_key] = time.time()
+
+            event_logger.log_tool_event(
+                session_id,
+                tool.name,
+                "success",
+                {"params": call_params, "result": result},
+            )
 
             return {
                 "success": True,
@@ -139,13 +177,24 @@ class ToolExecutor:
             }
 
         except Exception as exc:  # pragma: no cover - defensive logging
+            event_logger.log_tool_event(
+                session_id,
+                tool.name,
+                "error",
+                {"params": call_params, "error": str(exc)},
+            )
             return {
                 "success": False,
                 "error": str(exc),
                 "tool_name": tool.name,
             }
 
-    def execute_multiple_tools(self, tool_calls: List[dict], registry: ToolRegistry) -> List[dict]:
+    def execute_multiple_tools(
+        self,
+        tool_calls: List[dict],
+        registry: ToolRegistry,
+        session_id: Optional[str] = None,
+    ) -> List[dict]:
         """Execute multiple tools in parallel."""
         results = []
         futures = []
@@ -155,7 +204,7 @@ class ToolExecutor:
             tool = registry.get_tool(tool_name)
 
             if tool:
-                future = self.executor.submit(self.execute_tool, tool, params)
+                future = self.executor.submit(self.execute_tool, tool, params, True, None, session_id)
                 futures.append(future)
             else:
                 results.append({

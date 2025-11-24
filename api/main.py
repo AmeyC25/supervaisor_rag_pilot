@@ -2,6 +2,7 @@ from __future__ import annotations
 import os
 import io
 import re
+import csv
 
 import time
 import uuid
@@ -12,6 +13,7 @@ import functools  # For running sync code in executor
 import threading
 import contextlib
 from typing import Optional, List, Dict, Any, TypedDict
+from datetime import datetime
 import numpy as np
 from huggingface_hub import login
 import logging
@@ -26,7 +28,7 @@ from RealtimeSTT import AudioToTextRecorder  # still used for VAD/segmentation o
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, StreamingResponse, PlainTextResponse, FileResponse
 from starlette.websockets import WebSocketState
 
 from dotenv import load_dotenv
@@ -40,6 +42,7 @@ from enhanced_knowledge_base import create_comprehensive_knowledge_base
 from rag_pipeline.pipeline import EnhancedPipeline
 from rag_pipeline.cache import SemanticCache
 from rag_pipeline.memory import Memory
+from telemetry.event_logger import event_logger
 
 from .schemas import ChatRequest, SessionResponse, HealthResponse, AppState, StoreJSON
 from .session_manager import SessionStore
@@ -64,6 +67,13 @@ import nemo.collections.asr as nemo_asr
 ##
 logger = logging.getLogger("voice-server")
 state = AppState()
+
+_PRESERVE_LOGS_ON_START = os.getenv("PRESERVE_LOGS_ON_START", "false").lower() in {"1", "true", "yes"}
+if not _PRESERVE_LOGS_ON_START:
+    cleared = event_logger.clear_logs()
+    logger.info("Cleared %d telemetry log entries on startup", cleared)
+else:
+    logger.info("Preserving telemetry logs on startup (PRESERVE_LOGS_ON_START=true)")
 
 # ===== NEW: ElevenLabs client =====
 ELEVEN_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
@@ -324,6 +334,7 @@ async def healthz():
 async def create_session():
     assert state.session_store is not None
     session_id = await state.session_store.create()
+    event_logger.log_session_start(session_id, {"endpoint": "rest"})
     return SessionResponse(session_id=session_id)
 
 @app.delete("/sessions/{session_id}")
@@ -332,6 +343,7 @@ async def delete_session(session_id: str):
     deleted = await state.session_store.delete(session_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Session not found")
+    event_logger.log_session_end(session_id, {"endpoint": "rest", "deleted": deleted})
     return JSONResponse({"deleted": True})
 
 def _require_session(session_id: Optional[str]):
@@ -350,13 +362,19 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
     if not session:
         raise HTTPException(status_code=401, detail="Invalid session")
 
+    event_logger.log_transcription(
+        x_session_id,
+        req.query,
+        {"input_type": "rest_chat"},
+    )
+
     try:
         rag_pipeline: EnhancedPipeline = session.pipeline["rag_pipeline"]
 
         # 1. Get RAG response (speech)
         loop = asyncio.get_running_loop()
         rag_result = await loop.run_in_executor(
-            None, functools.partial(rag_pipeline.handle, req.query)
+            None, functools.partial(rag_pipeline.handle, req.query, session_id=x_session_id)
         )
         speak_text = (rag_result.get("answer", "")).strip()
         canvas_spec_pipeline = (rag_result.get("canvas_spec", ""))
@@ -371,10 +389,154 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
                 "tools_used": rag_result.get("tools_used"),
             }
         }
+        event_logger.log_event(
+            x_session_id,
+            "api_response",
+            "chat_response",
+            payload={
+                "input_query": req.query,
+                "answer": speak_text,
+                "metadata": combined_response["rag_metadata"],
+            },
+        )
         return JSONResponse(combined_response)
     except Exception as exc:
         logger.exception("Chat endpoint error")
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+def _serialize_payload_for_export(payload: Any) -> str:
+    if payload is None:
+        return ""
+    if isinstance(payload, (dict, list)):
+        try:
+            return json.dumps(payload, ensure_ascii=False)
+        except TypeError:
+            return str(payload)
+    return str(payload)
+
+
+@app.get("/logs")
+async def list_logs(
+    session_id: Optional[str] = None,
+    event_type: Optional[str] = None,
+    stage: Optional[str] = None,
+    limit: int = 200,
+    offset: int = 0,
+    clear: bool = False,
+):
+    """
+    Inspect structured telemetry logs or clear them entirely by passing clear=true.
+    """
+    if clear:
+        deleted = event_logger.clear_logs()
+        return {"cleared": deleted}
+    safe_limit = max(1, min(limit, 1000))
+    safe_offset = max(0, offset)
+    logs = event_logger.get_logs(
+        limit=safe_limit,
+        offset=safe_offset,
+        session_id=session_id,
+        event_type=event_type,
+        stage=stage,
+    )
+    return {
+        "logs": logs,
+        "limit": safe_limit,
+        "offset": safe_offset,
+    }
+
+
+@app.get("/logs/download")
+async def download_logs(
+    format: str = "db",
+    session_id: Optional[str] = None,
+    event_type: Optional[str] = None,
+    stage: Optional[str] = None,
+    limit: int = 10000,
+    offset: int = 0,
+):
+    """
+    Download the telemetry logs as a SQLite DB (default), CSV, or Excel (XLSX) file.
+    """
+    fmt = (format or "db").lower()
+    if fmt == "db":
+        db_path = event_logger.db_file_path()
+        if not os.path.exists(db_path):
+            raise HTTPException(status_code=404, detail="Log database not initialized")
+        filename = os.path.basename(db_path)
+        return FileResponse(db_path, media_type="application/x-sqlite3", filename=filename)
+
+    safe_limit = max(1, min(limit, 50000))
+    safe_offset = max(0, offset)
+    logs = event_logger.get_logs(
+        limit=safe_limit,
+        offset=safe_offset,
+        session_id=session_id,
+        event_type=event_type,
+        stage=stage,
+        ascending=True,
+    )
+    headers = ["id", "timestamp", "session_id", "event_type", "stage", "detail", "payload"]
+    timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+
+    if fmt == "csv":
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow(headers)
+        for log_entry in logs:
+            writer.writerow(
+                [
+                    log_entry.get("id"),
+                    log_entry.get("timestamp"),
+                    log_entry.get("session_id"),
+                    log_entry.get("event_type"),
+                    log_entry.get("stage"),
+                    log_entry.get("detail"),
+                    _serialize_payload_for_export(log_entry.get("payload")),
+                ]
+            )
+        data = io.BytesIO(output.getvalue().encode("utf-8"))
+        data.seek(0)
+        filename = f"interaction_logs_{timestamp}.csv"
+        return StreamingResponse(
+            data,
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename=\"{filename}\"'},
+        )
+
+    if fmt in {"xlsx", "excel"}:
+        try:
+            from openpyxl import Workbook  # type: ignore
+        except ImportError as exc:  # pragma: no cover - dependency guard
+            raise HTTPException(status_code=500, detail="Excel export requires openpyxl") from exc
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Logs"
+        sheet.append(headers)
+        for log_entry in logs:
+            sheet.append(
+                [
+                    log_entry.get("id"),
+                    log_entry.get("timestamp"),
+                    log_entry.get("session_id"),
+                    log_entry.get("event_type"),
+                    log_entry.get("stage"),
+                    log_entry.get("detail"),
+                    _serialize_payload_for_export(log_entry.get("payload")),
+                ]
+            )
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        buffer.seek(0)
+        filename = f"interaction_logs_{timestamp}.xlsx"
+        return StreamingResponse(
+            buffer,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename=\"{filename}\"'},
+        )
+
+    raise HTTPException(status_code=400, detail="Unsupported format. Use db, csv, or xlsx.")
 
 
 # ===================== UPDATED WEBSOCKET ENDPOINT =====================
@@ -426,6 +588,13 @@ async def websocket_endpoint(websocket: WebSocket):
             await PARAKEET.ensure_loaded()
         except Exception:
             logger.exception("Parakeet ensure_loaded failed; continuing…")
+
+    event_logger.log_event(
+        session_id,
+        "api_request",
+        "voice_ws_connect",
+        payload={"stt_backend": stt_to_use},
+    )
 
     # ---- Per-connection state ----
     messages = [{"role": "system", "content": "CanvasAgent session"}]
@@ -570,7 +739,7 @@ async def websocket_endpoint(websocket: WebSocket):
             try:
                 # Kick RAG work
                 await send_json_safe(websocket, {"type": "canvas_update", "data": {"component": "Loading", "props": {}}}, ws_send_lock, logger)
-                rag_result = await loop.run_in_executor(None, functools.partial(rag_pipeline.handle, user_text, _stream_cb))
+                rag_result = await loop.run_in_executor(None, functools.partial(rag_pipeline.handle, user_text, _stream_cb, session_id=session_id))
 
                 if is_stale():
                     return
@@ -702,6 +871,14 @@ async def websocket_endpoint(websocket: WebSocket):
                             transcript_text = await eleven_transcribe_wav(wav_bytes)
 
                         if transcript_text:
+                            event_logger.log_transcription(
+                                session_id,
+                                transcript_text,
+                                {
+                                    "input_type": "voice",
+                                    "stt_backend": stt_to_use,
+                                },
+                            )
                             await q_put_or_drop(transcripts_q, transcript_text, "transcripts", logger)
                             await q_put_or_drop(events_q, {"type": "fullSentence", "data": transcript_text}, "events", logger)
                 except Exception:
@@ -802,6 +979,11 @@ async def websocket_endpoint(websocket: WebSocket):
                         text = (payload.get("text") or "").strip()
                         if text:
                             # barge-in for text as well
+                            event_logger.log_transcription(
+                                session_id,
+                                text,
+                                {"input_type": "websocket_text"},
+                            )
                             await bump_generation("text_query")
                             with contextlib.suppress(asyncio.QueueFull):
                                 transcripts_q.put_nowait(text)
@@ -879,6 +1061,12 @@ async def websocket_endpoint(websocket: WebSocket):
                         logger.warning(f"pcm_buffer.append_failed: {e}")
 
     finally:
+        event_logger.log_event(
+            session_id,
+            "api_request",
+            "voice_ws_disconnect",
+            payload={"stt_backend": stt_to_use},
+        )
         stop_event.set()
         cancel_tts_event.set()
         for q in (transcripts_q, events_q):

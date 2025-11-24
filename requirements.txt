@@ -19,3 +19,9 @@ kokoro
 elevenlabs
 nemo_toolkit[asr]>=1.23.0
 torchcodec
+qdrant-client
+ollama
+fastembed
+aiosqlite
+uvicorn[standard]
+openpyxl

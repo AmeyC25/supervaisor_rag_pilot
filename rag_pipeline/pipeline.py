@@ -307,6 +307,8 @@ class EnhancedPipeline:
         self.index = index
         self.cache = cache
         self.memory = memory
+        self.hybrid_session_id: Optional[str] = None
+        self._fallback_session_id = f"pipeline-{id(self)}"
         # Load store_json once
         try:
             with open(os.path.join(os.path.dirname(__file__), "..", "product.json"), "r", encoding="utf-8") as f:
@@ -320,6 +322,29 @@ class EnhancedPipeline:
         self.option_embedding_cache: Dict[str, np.ndarray] = {}
         self.preference_matchers = self._prepare_preference_matchers()
         self.placement_index = self._build_placement_index()
+
+    def set_hybrid_session(self, session_id: Optional[str]) -> None:
+        """Assign the API session id used by the Hybrid RAG adapter."""
+        self.hybrid_session_id = session_id
+
+    def _session_key(self, candidate: Optional[str]) -> str:
+        """Resolve the session identifier used for telemetry."""
+        if candidate:
+            return candidate
+        if self.hybrid_session_id:
+            return self.hybrid_session_id
+        return self._fallback_session_id
+
+    def _log_stage(
+        self,
+        session_id: Optional[str],
+        stage: str,
+        detail: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Record a structured pipeline stage event."""
+        sid = self._session_key(session_id)
+        event_logger.log_pipeline_stage(sid, stage, detail, payload)
 
     def _normalize_category_key(self, value: Optional[str]) -> Optional[str]:
         if not value:
@@ -3140,7 +3165,11 @@ class EnhancedPipeline:
             category,
         )
 
-        exec_result = tool_executor.execute_tool(tool, params)
+        exec_result = tool_executor.execute_tool(
+            tool,
+            params,
+            session_id=self._session_key(None),
+        )
         result_payload = exec_result.get("result")
         if not exec_result.get("success") or not isinstance(result_payload, dict):
             return None
@@ -3254,7 +3283,8 @@ class EnhancedPipeline:
         self, 
         user_q: str, 
         stream_callback: Optional[Callable[[str], None]] = None,
-        clarification_context: Optional[Dict[str, Any]] = None
+        clarification_context: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Main pipeline handler using Simple Parallel Architecture.
@@ -3272,13 +3302,14 @@ class EnhancedPipeline:
         Returns:
             Dict with answer, recommendations, canvas_spec, timings, etc.
         """
-        return self.handle_simple_parallel(user_q, stream_callback, clarification_context)
+        return self.handle_simple_parallel(user_q, stream_callback, clarification_context, session_id=session_id)
     
     def handle_simple_parallel(
         self,
         user_q: str,
         stream_callback: Optional[Callable[[str], None]] = None,
-        clarification_context: Optional[Dict[str, Any]] = None
+        clarification_context: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         SIMPLE PARALLEL ARCHITECTURE (Manager's suggestion - fast and clean)
@@ -3293,12 +3324,25 @@ class EnhancedPipeline:
         timings: Dict[str, float] = {}
         t_start = time.perf_counter()
         request_id = f"req-{int(t_start * 1000)}"
+        session_key = self._session_key(session_id)
         
         logger.info("req_id=%s event=simple_parallel_start query=%r", request_id, user_q)
+        self._log_stage(
+            session_key,
+            "pipeline_entry",
+            "simple_parallel_start",
+            {"request_id": request_id, "query": user_q},
+        )
         
         # Quick heuristic: Skip tool for obvious chitchat
         chitchat_keywords = ["hi", "hello", "hey", "thanks", "thank you", "bye", "goodbye"]
         is_chitchat = user_q.lower().strip() in chitchat_keywords
+        self._log_stage(
+            session_key,
+            "intent_router",
+            "chitchat_detection",
+            {"request_id": request_id, "is_chitchat": is_chitchat},
+        )
         
         # Step 1: Direct tool execution (skip if chitchat)
         tool_exec_start = time.perf_counter()
@@ -3308,7 +3352,11 @@ class EnhancedPipeline:
         if tool and not is_chitchat:
             logger.info("req_id=%s executing product search directly", request_id)
             params = {"query": user_q}
-            exec_result = tool_executor.execute_tool(tool, params)
+            exec_result = tool_executor.execute_tool(
+                tool,
+                params,
+                session_id=session_key,
+            )
             
             if exec_result.get("success"):
                 payload = exec_result.get("result", {}) or {}
@@ -3316,8 +3364,31 @@ class EnhancedPipeline:
                 if isinstance(recs, list):
                     recommendations = recs
                     logger.info("req_id=%s found %d products", request_id, len(recommendations))
+            self._log_stage(
+                session_key,
+                "tool_execution",
+                tool.name,
+                {
+                    "request_id": request_id,
+                    "success": exec_result.get("success"),
+                    "recommendation_count": len(recommendations),
+                },
+            )
         elif is_chitchat:
             logger.info("req_id=%s skipping tool for chitchat", request_id)
+            self._log_stage(
+                session_key,
+                "tool_execution",
+                "skipped_for_chitchat",
+                {"request_id": request_id},
+            )
+        else:
+            self._log_stage(
+                session_key,
+                "tool_execution",
+                "tool_unavailable",
+                {"request_id": request_id},
+            )
         
         timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
         
@@ -3432,6 +3503,17 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
         timings["llm_first_token_ms"] = first_latency * 1000
         timings["llm_total_ms"] = total_latency * 1000
         timings["first_token_overall_ms"] = ((llm_start - t_start) + first_latency) * 1000
+        self._log_stage(
+            session_key,
+            "llm_response",
+            "main_llm",
+            {
+                "request_id": request_id,
+                "answer": answer,
+                "first_token_ms": timings["llm_first_token_ms"],
+                "total_ms": timings["llm_total_ms"],
+            },
+        )
         
         # Step 3: Generate canvas (as per original version)
         canvas_spec = None
@@ -3457,6 +3539,19 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             # Log canvas spec for frontend debugging
             import json
             logger.info("req_id=%s canvas_spec generated: %s", request_id, json.dumps(canvas_spec, indent=2) if canvas_spec else "None")
+            self._log_stage(
+                session_key,
+                "canvas_generation",
+                "generate_canvas_spec",
+                {"request_id": request_id, "canvas_spec": canvas_spec},
+            )
+        else:
+            self._log_stage(
+                session_key,
+                "canvas_generation",
+                "skipped_no_recommendations",
+                {"request_id": request_id},
+            )
         
         # Calculate e2e
         timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
@@ -3482,6 +3577,22 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             "canvas_spec": canvas_spec,
             "architecture": "simple_parallel",
         }
+        self._log_stage(
+            session_key,
+            "category_classifier",
+            "simple_parallel",
+            {
+                "request_id": request_id,
+                "category": result["category"],
+                "intent": result["intent"],
+            },
+        )
+        self._log_stage(
+            session_key,
+            "pipeline_complete",
+            "simple_parallel_complete",
+            {"request_id": request_id, "timings_ms": timings},
+        )
         
         logger.info(
             "req_id=%s simple_parallel_complete: e2e_ms=%.1f first_token_ms=%.1f",
@@ -3494,7 +3605,8 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
         self,
         user_q: str,
         stream_callback: Optional[Callable[[str], None]] = None,
-        clarification_context: Optional[Dict[str, Any]] = None
+        clarification_context: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Two-tier model approach for latency optimization.
@@ -3508,8 +3620,15 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
         timings: Dict[str, float] = {}
         t_start = time.perf_counter()
         request_id = f"req-{int(t_start * 1000)}"
+        session_key = self._session_key(session_id)
         
         logger.info("req_id=%s event=request_start_two_tier query=%r", request_id, user_q)
+        self._log_stage(
+            session_key,
+            "pipeline_entry",
+            "two_tier_start",
+            {"request_id": request_id, "query": user_q},
+        )
         
         # Get context for classification
         recent_category = self.memory.get_last_user_category()
@@ -3528,7 +3647,7 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
         if not classification:
             # Fallback to full LLM if classification fails
             logger.warning("req_id=%s fast_classify failed, falling back to handle_llm_first", request_id)
-            return self.handle_llm_first(user_q, stream_callback, clarification_context)
+            return self.handle_llm_first(user_q, stream_callback, clarification_context, session_id=session_id)
         
         category = classification.get("category", "general")
         intent = classification.get("intent", "product_inquiry")
@@ -3541,10 +3660,33 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             "req_id=%s fast_classify result: category=%s intent=%s needs_tools=%s confidence=%.2f time_ms=%.1f model=%s search_query=%r",
             request_id, category, intent, needs_tools, confidence, timings["fast_classify_ms"], model_used, search_query
         )
+        self._log_stage(
+            session_key,
+            "category_classifier",
+            "fast_classify",
+            {
+                "request_id": request_id,
+                "category": category,
+                "intent": intent,
+                "needs_tools": needs_tools,
+                "confidence": confidence,
+                "model": model_used,
+            },
+        )
         
         # If tools are needed, use OPTIMIZED path: direct tool execution + single LLM call
         if needs_tools:
             logger.info("req_id=%s tools_needed=True, using OPTIMIZED direct tool execution path", request_id)
+            self._log_stage(
+                session_key,
+                "pipeline_branch",
+                "optimized_tool_path",
+                {
+                    "request_id": request_id,
+                    "search_query": search_query or user_q,
+                    "confidence": confidence,
+                },
+            )
             
             # Execute tool directly using Llama's extracted search query (or fallback to user_q)
             tool_exec_start = time.perf_counter()
@@ -3558,7 +3700,11 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
                            request_id, query_to_use, search_query)
                 
                 params = {"query": query_to_use}
-                exec_result = tool_executor.execute_tool(tool, params)
+                exec_result = tool_executor.execute_tool(
+                    tool,
+                    params,
+                    session_id=session_key,
+                )
                 
                 if exec_result.get("success"):
                     payload = exec_result.get("result", {}) or {}
@@ -3620,6 +3766,7 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
                 stream_callback=emit,
                 conversation_turns=st.turns,
                 request_id=request_id,
+                session_id=session_key,
             )
             
             total_latency = total_latency if total_latency is not None else 0.0
@@ -3627,6 +3774,17 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             timings["main_llm_first_token_ms"] = first_latency * 1000
             timings["main_llm_ms"] = max(total_latency - first_latency, 0.0) * 1000
             timings["first_token_overall_ms"] = ((llm_start - t_start) + first_latency) * 1000
+            self._log_stage(
+                session_key,
+                "llm_response",
+                "two_tier_optimized_main",
+                {
+                    "request_id": request_id,
+                    "answer": answer,
+                    "first_token_ms": timings["main_llm_first_token_ms"],
+                    "total_ms": timings["main_llm_ms"],
+                },
+            )
             
             logger.info(
                 "req_id=%s optimized_path: fast_classify=%.1fms tool_exec=%.1fms llm_first_token=%.1fms total_first_token=%.1fms",
@@ -3658,6 +3816,12 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
                 if canvas_spec.get("component") == "None":
                     canvas_spec = None
             timings["canvas_agent_ms"] = (time.perf_counter() - t_canvas) * 1000
+            self._log_stage(
+                session_key,
+                "canvas_generation",
+                "two_tier_optimized",
+                {"request_id": request_id, "canvas_spec": canvas_spec},
+            )
             
             # Store assistant response
             self.memory.append_assistant(category, answer)
@@ -3703,6 +3867,12 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
                 "two_tier_path": "optimized_direct_tool",
                 "classification": classification,
             }
+            self._log_stage(
+                session_key,
+                "pipeline_complete",
+                "two_tier_optimized",
+                {"request_id": request_id, "timings_ms": timings},
+            )
             
             performance_profiler.record_query(user_q, final_result, "openai", MODEL_MAIN)
             
@@ -3715,6 +3885,16 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
         
         # Fast path: No tools needed, respond directly with small model
         logger.info("req_id=%s tools_needed=False, using fast path with small model (gpt-4o-mini)", request_id)
+        self._log_stage(
+            session_key,
+            "pipeline_branch",
+            "fast_small_model",
+            {
+                "request_id": request_id,
+                "intent": intent,
+                "confidence": confidence,
+            },
+        )
         
         answer_tokens: List[str] = []
         
@@ -3746,6 +3926,7 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             stream_callback=emit,
             conversation_turns=st.turns,
             request_id=request_id,
+            session_id=session_key,
         )
         
         total_latency = total_latency if total_latency is not None else 0.0
@@ -3753,12 +3934,29 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
         timings["small_llm_first_token_ms"] = first_latency * 1000
         timings["small_llm_ms"] = max(total_latency - first_latency, 0.0) * 1000
         timings["first_token_overall_ms"] = ((llm_start - t_start) + first_latency) * 1000
+        self._log_stage(
+            session_key,
+            "llm_response",
+            "two_tier_fast_small",
+            {
+                "request_id": request_id,
+                "answer": answer,
+                "first_token_ms": timings["small_llm_first_token_ms"],
+                "total_ms": timings["small_llm_ms"],
+            },
+        )
         
         # Store assistant response in memory
         self.memory.append_assistant(category, answer)
         
         # Calculate e2e_ms at the very end after ALL processing is done
         timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
+        self._log_stage(
+            session_key,
+            "canvas_generation",
+            "skipped_fast_path",
+            {"request_id": request_id},
+        )
         
         logger.info(
             "req_id=%s small_model_response: first_token_ms=%.1f generation_ms=%.1f total_ms=%.1f",
@@ -3791,6 +3989,12 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             "two_tier_path": "fast_path",
             "classification": classification,
         }
+        self._log_stage(
+            session_key,
+            "pipeline_complete",
+            "two_tier_fast_path",
+            {"request_id": request_id, "timings_ms": timings},
+        )
         
         performance_profiler.record_query(user_q, final_result, "openai", MODEL_SMALL)
         
@@ -3823,6 +4027,7 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
         t_start = time.perf_counter()
         answer_tokens: List[str] = []
         request_id = f"req-{int(t_start * 1000)}"
+        session_key = self._session_key(session_id)
 
         def log_stage(stage: str, start_time: float, **extra: Any) -> float:
             duration_ms = (time.perf_counter() - start_time) * 1000
@@ -3837,6 +4042,12 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             return duration_ms
 
         logger.info("req_id=%s event=request_start_llm_first query=%r", request_id, user_q)
+        self._log_stage(
+            session_key,
+            "pipeline_entry",
+            "llm_first_start",
+            {"request_id": request_id, "query": user_q},
+        )
 
         def emit(token: str) -> None:
             if not token:
@@ -3896,6 +4107,7 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             enable_tools=True,
             conversation_turns=st.turns,
             request_id=request_id,
+            session_id=session_key,
         )
         
         total_latency = total_latency if total_latency is not None else 0.0
@@ -3912,6 +4124,18 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             tool_count=len(tool_results),
             first_token_ms=round(first_latency * 1000, 1),
             generation_ms=round(timings["main_llm_ms"], 1),
+        )
+        self._log_stage(
+            session_key,
+            "llm_response",
+            "llm_first",
+            {
+                "request_id": request_id,
+                "answer": answer,
+                "first_token_ms": timings["main_llm_first_token_ms"],
+                "total_ms": timings["main_llm_ms"],
+                "tool_count": len(tool_results),
+            },
         )
         
         # Process tool results
@@ -3931,8 +4155,19 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
                 if isinstance(recs, list) and recs:
                     recommendations.extend(recs)
                     # Infer category from first product if available
-                    if recs and not inferred_category:
-                        inferred_category = recs[0].get("category", "general")
+                if recs and not inferred_category:
+                    inferred_category = recs[0].get("category", "general")
+        
+        self._log_stage(
+            session_key,
+            "category_classifier",
+            "llm_first_inference",
+            {
+                "request_id": request_id,
+                "inferred_category": inferred_category,
+                "recommendation_count": len(recommendations),
+            },
+        )
         
         # Generate canvas spec using canvas agent (always, separate from LLM)
         t_canvas = time.perf_counter()
@@ -3972,6 +4207,12 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             logger.warning("req_id=%s canvas_spec is None or not a dict: %s", request_id, type(canvas_spec))
         
         timings["canvas_agent_ms"] = log_stage("canvas_agent", t_canvas)
+        self._log_stage(
+            session_key,
+            "canvas_generation",
+            "llm_first",
+            {"request_id": request_id, "canvas_spec": canvas_spec},
+        )
         
         # Store assistant response in memory
         self.memory.append_assistant(inferred_category, answer)
@@ -4011,6 +4252,12 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             "answer_stream": answer_tokens or [answer],
             "canvas_spec": canvas_spec,
         }
+        self._log_stage(
+            session_key,
+            "pipeline_complete",
+            "llm_first_complete",
+            {"request_id": request_id, "timings_ms": timings},
+        )
         
         performance_profiler.record_query(user_q, final_result, "openai", MODEL_MAIN)
         
