@@ -722,6 +722,7 @@ async def websocket_endpoint(websocket: WebSocket):
     def recorder_worker(loop_):
         nonlocal recorder
         try:
+            
             rec = AudioToTextRecorder(
                 model="base.en",
                 device="cpu",
@@ -731,11 +732,11 @@ async def websocket_endpoint(websocket: WebSocket):
                 use_main_model_for_realtime=False,
                 realtime_processing_pause=0.15,
                 init_realtime_after_seconds=0.2,
-                silero_sensitivity=0.4,
+                silero_sensitivity=0.05,
                 webrtc_sensitivity=3,
-                post_speech_silence_duration=0.6,
+                post_speech_silence_duration=0.4,
                 min_length_of_recording=0.8,
-                min_gap_between_recordings=0.0,
+                min_gap_between_recordings=0.3,
                 silero_deactivity_detection=True,
                 early_transcription_on_silence=0.25,
                 use_microphone=False,
