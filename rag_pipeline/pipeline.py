@@ -39,6 +39,7 @@ from .tools import tool_executor, tool_registry
 from .utils import token_count, cosine
 from .recommendation_system import ProductRecommendationSystem
 from .canvas_agent import generate_canvas_spec
+from telemetry.event_logger import event_logger
 # Unified classifier no longer used in simple parallel architecture
 
 
