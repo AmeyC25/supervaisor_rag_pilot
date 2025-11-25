@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple, Set, Sequence
@@ -14,17 +15,22 @@ import numpy as np
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 from enhanced_knowledge_base import ProductDoc, create_comprehensive_knowledge_base
-
+from .llm import llm_generate_with_tools, llm_generate
 from .cache import SemanticCache
 from .config import (
     MODEL_EMBED,
     MODEL_MAIN,
+    MODEL_AUDIO,
+    MODEL_TOOL,
     MODEL_SMALL,
     RAW_TURNS_KEPT,
     SUMMARIZE_THRESHOLD_TOKENS,
     TOPK_PASSAGES,
     TOPK_RETRIEVE,
     PIPELINE_LOG_LEVEL,
+    MODEL_QWEN_ROUTER,
+    QWEN_CHITCHAT_TIMEOUT,
+    QWEN_ROUTER_TIMEOUT,
 )
 from .index import Doc, EnhancedVectorIndex
 from .knowledge import load_product_docs_from_json
@@ -33,7 +39,7 @@ from .local_embeddings import embed_text
 from .memory import CachedToolContext, Memory
 from .performance import performance_profiler
 from .prompts import build_professional_answer_prompt, get_professional_system_prompt, get_llm_first_system_prompt
-from .providers import openai_client
+from .providers import openai_client, run_ollama_chat
 from .semantic import classify_category_nlp, classify_intent
 from .tools import tool_executor, tool_registry
 from .utils import token_count, cosine
@@ -310,6 +316,7 @@ class EnhancedPipeline:
         self.memory = memory
         self.hybrid_session_id: Optional[str] = None
         self._fallback_session_id = f"pipeline-{id(self)}"
+        self.recent_rag_results: deque = deque(maxlen=4)
         # Load store_json once
         try:
             with open(os.path.join(os.path.dirname(__file__), "..", "product.json"), "r", encoding="utf-8") as f:
@@ -3280,6 +3287,140 @@ class EnhancedPipeline:
                 return ctx
         return None
 
+    def _route_chitchat_or_tool_params(
+        self,
+        user_q: str,
+        rag_history: List[Dict[str, Any]],
+        request_id: str,
+    ) -> Tuple[bool, Dict[str, Any], float, str]:
+        """
+        Single-call router: detect chit-chat or return tool parameters.
+        Returns (is_chitchat, tool_params, elapsed_ms, raw_label).
+        """
+        start = time.perf_counter()
+        cleaned = (user_q or "").strip()
+        if not cleaned:
+            return False, {"query": []}, 0.0, "empty"
+
+        history_snippet = ""
+        if rag_history:
+            try:
+                history_snippet = json.dumps(rag_history[-2:], ensure_ascii=False)
+            except Exception:
+                history_snippet = ""
+
+        system = (
+            "You route a beauty shopping assistant. "
+            "If the message is pure chit-chat/greeting/smalltalk and does NOT need product help, respond EXACTLY with the single word 'Chitchat'. "
+            "Otherwise respond ONLY with JSON containing the parameters for the `product_knowledge_base_retriever` tool. "
+            "JSON keys: `query` (string or array of strings for each product/item to search) and optional `category_hint` "
+            "(general|haircare|makeup|skincare|fragrance). "
+            "Re-use recent items from RAG_HISTORY when the user says 'this', 'it', or similar. No extra text."
+        )
+        user_content = f"QUESTION: {cleaned}"
+        if history_snippet:
+            user_content += f"\nRAG_HISTORY: {history_snippet}"
+
+        raw = run_ollama_chat(
+            MODEL_QWEN_ROUTER,
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_content},
+            ],
+            temperature=0.0,
+            num_predict=160,
+            timeout=max(QWEN_ROUTER_TIMEOUT, QWEN_CHITCHAT_TIMEOUT),
+        )
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        if not raw:
+            return False, {"query": [cleaned]}, elapsed_ms, "empty_response"
+
+        normalized = raw.strip()
+        if normalized.lower().startswith("chitchat"):
+            return True, {}, elapsed_ms, normalized
+
+        parsed: Dict[str, Any] = {}
+        try:
+            parsed = json.loads(normalized)
+        except Exception:
+            parsed = {}
+
+        if isinstance(parsed, dict):
+            params: Dict[str, Any] = {}
+            query_val = parsed.get("query") or parsed.get("queries") or parsed.get("search_query")
+            category_hint = parsed.get("category_hint") or parsed.get("category")
+
+            queries: List[str] = []
+            if isinstance(query_val, str):
+                queries = [query_val]
+            elif isinstance(query_val, (list, tuple)):
+                queries = [str(q).strip() for q in query_val if str(q).strip()]
+
+            if not queries:
+                queries = [cleaned]
+
+            params["query"] = queries
+            if category_hint:
+                params["category_hint"] = str(category_hint).strip()
+
+            return False, params, elapsed_ms, normalized
+
+        return False, {"query": [cleaned]}, elapsed_ms, normalized
+
+    def _record_rag_snapshot(
+        self,
+        queries: List[str],
+        recommendations: List[Dict[str, Any]],
+        category_hint: Optional[str],
+    ) -> None:
+        if not recommendations:
+            return
+        payload = {
+            "queries": queries,
+            "category": self._category_for_memory(category_hint) or "general",
+            "recommendations": recommendations,
+            "timestamp": time.time(),
+        }
+        self.recent_rag_results.append(payload)
+
+    def _rag_history_for_prompt(self) -> List[Dict[str, Any]]:
+        history: List[Dict[str, Any]] = []
+        for entry in list(self.recent_rag_results):
+            recs = []
+            for prod in entry.get("recommendations", [])[:3]:
+                if not isinstance(prod, dict):
+                    continue
+                recs.append({
+                    "sku": prod.get("sku"),
+                    "title": prod.get("title") or prod.get("name"),
+                    "brand": prod.get("brand"),
+                    "rating": prod.get("rating"),
+                    "price": prod.get("price"),
+                })
+            history.append({
+                "queries": entry.get("queries", []),
+                "category": entry.get("category"),
+                "top_matches": recs,
+            })
+        return history
+
+    def _recent_recommendations_fallback(self, limit: int = 10) -> List[Dict[str, Any]]:
+        deduped: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for entry in reversed(self.recent_rag_results):
+            for prod in entry.get("recommendations", []):
+                if not isinstance(prod, dict):
+                    continue
+                sku = str(prod.get("sku") or prod.get("id") or prod.get("product_id") or "").strip().lower()
+                key = sku or f"{str(prod.get('brand') or '').lower()}::{str(prod.get('title') or prod.get('name') or '').lower()}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                deduped.append(prod)
+                if len(deduped) >= limit:
+                    return deduped
+        return deduped
+
     def handle(
         self, 
         user_q: str, 
@@ -3313,20 +3454,18 @@ class EnhancedPipeline:
         session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        SIMPLE PARALLEL ARCHITECTURE (Manager's suggestion - fast and clean)
-        
+        SIMPLE PARALLEL ARCHITECTURE (Qwen-driven routing, no LLM tool calls)
+
         Flow:
-        1. Directly call RAG tool (no pre-classification)
-        2. Generate response with results
-        3. Category classification happens after (optional, for cost saving)
-        
-        No complex flow, just: Query → RAG → LLM → Response
+        1. Single Qwen (Ollama) call routes chit-chat vs tool params for product_knowledge_base_retriever
+        2. If tools needed, execute single RAG tool call
+        3. Final response via MODEL_AUDIO (OpenAI) using retrieved products; canvas uses latest RAG + history
         """
         timings: Dict[str, float] = {}
         t_start = time.perf_counter()
         request_id = f"req-{int(t_start * 1000)}"
         session_key = self._session_key(session_id)
-        
+
         logger.info("req_id=%s event=simple_parallel_start query=%r", request_id, user_q)
         self._log_stage(
             session_key,
@@ -3334,66 +3473,182 @@ class EnhancedPipeline:
             "simple_parallel_start",
             {"request_id": request_id, "query": user_q},
         )
-        
-        # Quick heuristic: Skip tool for obvious chitchat
-        chitchat_keywords = ["hi", "hello", "hey", "thanks", "thank you", "bye", "goodbye"]
-        is_chitchat = user_q.lower().strip() in chitchat_keywords
+
+        base_category = self.memory.get_last_user_category() or "general"
+        self.memory.append_user(base_category, user_q, None)
+        rag_history_context = self._rag_history_for_prompt()
+
+        # Combined routing: chit-chat OR tool parameters
+        is_chitchat, tool_params, router_ms, router_label = self._route_chitchat_or_tool_params(
+            user_q, rag_history_context, request_id
+        )
+        timings["router_ms"] = router_ms
+        print("Router (chat/tool) took ", router_ms, "ms ->", router_label)
+        logger.info(
+            "req_id=%s event=combined_router is_chitchat=%r router_label=%r",
+            request_id,
+            is_chitchat,
+            router_label,
+        )
         self._log_stage(
             session_key,
             "intent_router",
-            "chitchat_detection",
-            {"request_id": request_id, "is_chitchat": is_chitchat},
+            "combined_router",
+            {
+                "request_id": request_id,
+                "is_chitchat": is_chitchat,
+                "router_label": router_label,
+                "tool_params": tool_params,
+            },
         )
-        
-        # Step 1: Direct tool execution (skip if chitchat)
+        if is_chitchat:
+            system = (
+                "You are 'Sam', an in-store beauty voice assistant. Stay warm and concise (1-2 short sentences), keep chit-chat brief, and gently steer back to beauty shopping. "
+                "If appropriate, politely ask if they'd like help finding a product or recommendation. Remain professional and avoid broad small talk."
+            )
+            answer_tokens: List[str] = []
+
+            def emit(evt: Any) -> None:
+                if isinstance(evt, str):
+                    answer_tokens.append(evt)
+                if stream_callback:
+                    stream_callback(evt)
+
+            llm_start = time.perf_counter()
+            answer, total_latency, first_latency = llm_generate(
+                MODEL_AUDIO,
+                system,
+                user_q,
+                max_tokens=120,
+                is_main_llm=False,
+                stream_callback=emit,
+                request_id=request_id,
+            )
+            timings["llm_first_token_ms"] = (first_latency or 0.0) * 1000
+            timings["llm_total_ms"] = (total_latency or 0.0) * 1000
+            timings["first_token_overall_ms"] = ((llm_start - t_start) + (first_latency or 0.0)) * 1000
+            timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
+
+            self.memory.append_assistant(base_category, answer)
+            self._log_stage(
+                session_key,
+                "llm_response",
+                "chitchat_reply",
+                {
+                    "request_id": request_id,
+                    "answer": answer,
+                    "first_token_ms": timings["llm_first_token_ms"],
+                    "total_ms": timings["llm_total_ms"],
+                },
+            )
+            self._log_stage(
+                session_key,
+                "pipeline_complete",
+                "simple_parallel_chitchat",
+                {"request_id": request_id, "timings_ms": timings},
+            )
+            return {
+                "category": base_category,
+                "intent": "chitchat",
+                "cached": False,
+                "answer": answer,
+                "spoken_response": answer,
+                "recommendations": [],
+                "timings_ms": timings,
+                "context_inherited": False,
+                "recent_category": base_category,
+                "nlp_metrics": {"method": "simple_parallel_chitchat", "router_label": router_label},
+                "tools_used": [],
+                "tool_results": [],
+                "answer_stream": answer_tokens or [answer],
+                "canvas_spec": None,
+                "architecture": "simple_parallel",
+            }
+
+        # Step 1: derive tool payload from router output
+        raw_query_val = tool_params.get("query") if isinstance(tool_params, dict) else None
+        category_hint = None
+        if isinstance(tool_params, dict):
+            category_hint = tool_params.get("category_hint")
+            if raw_query_val is None:
+                raw_query_val = tool_params.get("queries")
+
+        queries_for_tool: List[str] = []
+        if isinstance(raw_query_val, str) and raw_query_val.strip():
+            queries_for_tool = [raw_query_val.strip()]
+        elif isinstance(raw_query_val, (list, tuple)):
+            queries_for_tool = [str(q).strip() for q in raw_query_val if str(q).strip()]
+
+        if not queries_for_tool:
+            queries_for_tool = [user_q]
+        category_hint_norm = self._normalize_category_key(category_hint) if category_hint else None
+        tool_payload: Dict[str, Any] = {"query": queries_for_tool}
+        if category_hint_norm:
+            tool_payload["category_hint"] = category_hint_norm
+
+        # Step 2: Single RAG tool call (accepts list or string)
         tool_exec_start = time.perf_counter()
+        recommendations: List[Dict[str, Any]] = []
+        per_query_results: List[Dict[str, Any]] = []
+        queries_used: List[str] = list(queries_for_tool)
+
         tool = tool_registry.get_tool("product_knowledge_base_retriever")
-        recommendations = []
-        
-        if tool and not is_chitchat:
-            logger.info("req_id=%s executing product search directly", request_id)
-            params = {"query": user_q}
+        if tool:
             exec_result = tool_executor.execute_tool(
                 tool,
-                params,
+                tool_payload,
                 session_id=session_key,
             )
-            
             if exec_result.get("success"):
                 payload = exec_result.get("result", {}) or {}
                 recs = payload.get("recommendations", [])
                 if isinstance(recs, list):
-                    recommendations = recs
-                    logger.info("req_id=%s found %d products", request_id, len(recommendations))
-            self._log_stage(
-                session_key,
-                "tool_execution",
-                tool.name,
-                {
-                    "request_id": request_id,
-                    "success": exec_result.get("success"),
-                    "recommendation_count": len(recommendations),
-                },
-            )
-        elif is_chitchat:
-            logger.info("req_id=%s skipping tool for chitchat", request_id)
-            self._log_stage(
-                session_key,
-                "tool_execution",
-                "skipped_for_chitchat",
-                {"request_id": request_id},
-            )
-        else:
-            self._log_stage(
-                session_key,
-                "tool_execution",
-                "tool_unavailable",
-                {"request_id": request_id},
-            )
-        
+                    recommendations.extend(recs)
+                per_query_results.extend(payload.get("per_query_results") or [])
         timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
-        
-        # Step 2: Build ultra-minimal prompt and generate response
+
+        if not recommendations:
+            recommendations = self._recent_recommendations_fallback(limit=10)
+
+        # Deduplicate recommendations
+        if recommendations:
+            seen_keys: set[str] = set()
+            deduped_recs: List[Dict[str, Any]] = []
+            for prod in recommendations:
+                if not isinstance(prod, dict):
+                    continue
+                sku = str(prod.get("sku") or prod.get("id") or prod.get("product_id") or "").strip().lower()
+                key = sku or f"{str(prod.get('brand') or '').lower()}::{str(prod.get('title') or prod.get('name') or '').lower()}"
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                deduped_recs.append(prod)
+            recommendations = deduped_recs
+
+        category = self._category_for_memory(category_hint_norm) if category_hint_norm else base_category
+        if recommendations:
+            inferred = recommendations[0].get("category")
+            if inferred:
+                category = self._category_for_memory(inferred) or base_category
+
+        # Persist tool context + rag history
+        if recommendations:
+            self._record_rag_snapshot(queries_used or [user_q], recommendations, category)
+            try:
+                q_emb = embed_text(user_q)
+                if q_emb is not None:
+                    q_emb = np.array(q_emb, dtype=np.float32)
+                    self.memory.store_tool_context(
+                        category,
+                        user_q,
+                        q_emb.tolist(),
+                        recommendations,
+                        max_entries=4,
+                    )
+            except Exception as exc:
+                logger.debug("req_id=%s store_tool_context_failed error=%s", request_id, exc)
+
+        # Step 3: Final answer (no tool calls inside LLM)
         product_context = ""
         if recommendations:
             product_list = []
@@ -3402,112 +3657,44 @@ class EnhancedPipeline:
                     f"{i}. {prod.get('brand', '')} {prod.get('title', '')} ${prod.get('price', 'N/A')}"
                 )
             product_context = "\n".join(product_list)
-        
-        # SHORT response system prompt (no follow-up questions)
-        system = f"""Beauty assistant. Found {len(recommendations)} products. 
 
-Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask any follow-up questions."""
+        system = (
+            f"Beauty assistant. You have {len(recommendations)} products from search. "
+            "Respond naturally in at most 2 concise sentences. No follow-up questions. Act as if you conversing with a human. "
+            "If asked about ratings or reviews, let the user know those details are on their screen and highlight the top item's rating if available. "
+            "Do not claim ratings/reviews are missing if products are shown."
+        )
         prompt = f"{user_q}\n\nProducts:\n{product_context}" if product_context else user_q
-        
-        # Single LLM call
+
         llm_start = time.perf_counter()
         answer_tokens: List[str] = []
-        
-        def emit(token: str) -> None:
-            if not token:
-                return
-            answer_tokens.append(token)
+
+        def emit(evt: Any) -> None:
+            if isinstance(evt, str):
+                answer_tokens.append(evt)
             if stream_callback:
-                stream_callback(token)
-        
-        # DIRECT OpenAI call - bypass all overhead
-        from .providers import openai_client
-        import time as time_module
-        
-        try:
-            stream = openai_client.chat.completions.create(
-                model=MODEL_MAIN,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt}
-                ],
-                modalities=["text", "audio"],  # Enable audio output
-                audio={"voice": "alloy", "format": "pcm16"},  # Audio configuration
-                max_tokens=200,  # Increased for audio generation (was 100, too low)
-                temperature=0.3,
-                stream=True,
-            )
-            
-            answer_parts = []
-            first_token_time = None
-            
-            for chunk in stream:
-                if not chunk.choices:
-                    continue
-                    
-                choice = chunk.choices[0]
-                delta = getattr(choice, "delta", None)
-                if not delta:
-                    continue
-                
-                # Handle text content
-                content_block = getattr(delta, "content", None)
-                if content_block:
-                    token = content_block
-                    if first_token_time is None:
-                        first_token_time = time_module.perf_counter()
-                    answer_parts.append(token)
-                    if stream_callback:
-                        stream_callback(token)
-                
-                # Handle audio output (with transcript extraction for text)
-                audio_obj = getattr(delta, "audio", None)
-                if audio_obj:
-                    # Extract transcript from audio for text response
-                    if isinstance(audio_obj, dict):
-                        transcript = audio_obj.get("transcript")
-                        if transcript:
-                            if first_token_time is None:
-                                first_token_time = time_module.perf_counter()
-                            answer_parts.append(transcript)
-                            if stream_callback:
-                                stream_callback(transcript)
-                        # Stream audio data
-                        data_b64 = audio_obj.get("data")
-                        if data_b64 and stream_callback:
-                            stream_callback({"audio": data_b64})
-                    else:
-                        transcript = getattr(audio_obj, "transcript", None)
-                        if transcript:
-                            if first_token_time is None:
-                                first_token_time = time_module.perf_counter()
-                            answer_parts.append(transcript)
-                            if stream_callback:
-                                stream_callback(transcript)
-                        # Stream audio data
-                        data_b64 = getattr(audio_obj, "data", None)
-                        if data_b64 and stream_callback:
-                            stream_callback({"audio": data_b64})
-            
-            answer = "".join(answer_parts)
-            llm_end = time_module.perf_counter()
-            
-            first_latency = (first_token_time - llm_start) if first_token_time else 0.0
-            total_latency = llm_end - llm_start
-            
-        except Exception as e:
-            logger.error(f"req_id={request_id} Direct LLM call failed: {e}")
-            answer = "I'm having trouble right now. Please try again."
-            first_latency = 0.0
-            total_latency = time_module.perf_counter() - llm_start
-        
-        timings["llm_first_token_ms"] = first_latency * 1000
-        timings["llm_total_ms"] = total_latency * 1000
-        timings["first_token_overall_ms"] = ((llm_start - t_start) + first_latency) * 1000
+                stream_callback(evt)
+
+        answer, total_latency, first_latency = llm_generate(
+            MODEL_AUDIO,
+            system,
+            prompt,
+            max_tokens=400,
+            is_main_llm=True,
+            stream_callback=emit,
+            conversation_turns=None,
+            request_id=request_id,
+        )
+        timings["llm_first_token_ms"] = (first_latency or 0.0) * 1000
+        timings["llm_total_ms"] = (total_latency or 0.0) * 1000
+        timings["first_token_overall_ms"] = ((llm_start - t_start) + (first_latency or 0.0)) * 1000
+
+        self.memory.append_assistant(category, answer)
+
         self._log_stage(
             session_key,
             "llm_response",
-            "main_llm",
+            "main_llm_no_tools",
             {
                 "request_id": request_id,
                 "answer": answer,
@@ -3515,63 +3702,57 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
                 "total_ms": timings["llm_total_ms"],
             },
         )
-        
-        # Step 3: Generate canvas (as per original version)
+
+        # Step 4: Canvas generation with current + recent RAG context
         canvas_spec = None
-        if recommendations:
-            canvas_start = time.perf_counter()
-            from .canvas_agent import generate_canvas_spec
+        canvas_start = time.perf_counter()
+        try:
             canvas_input = {
                 "recommendations": recommendations,
-                "category": "general",
+                "category": category,
                 "intent": "product_inquiry",
+                "per_query_results": per_query_results,
             }
             canvas_spec = generate_canvas_spec(
                 store_json=self.store_json,
-                user_journey=[],
-                history=[],
+                user_journey=self.memory.conversation_history,
+                history=self.memory.conversation_history,
                 visible_products=[],
                 rag_output=canvas_input,
                 user_query=user_q,
                 spoken_response=answer,
+                rag_history=self._rag_history_for_prompt(),
             )
             timings["canvas_ms"] = (time.perf_counter() - canvas_start) * 1000
-            
-            # Log canvas spec for frontend debugging
-            import json
-            logger.info("req_id=%s canvas_spec generated: %s", request_id, json.dumps(canvas_spec, indent=2) if canvas_spec else "None")
             self._log_stage(
                 session_key,
                 "canvas_generation",
                 "generate_canvas_spec",
                 {"request_id": request_id, "canvas_spec": canvas_spec},
             )
-        else:
+        except Exception as exc:
+            timings["canvas_ms"] = (time.perf_counter() - canvas_start) * 1000
+            logger.warning("req_id=%s canvas_generation_failed error=%s", request_id, exc)
             self._log_stage(
                 session_key,
                 "canvas_generation",
-                "skipped_no_recommendations",
-                {"request_id": request_id},
+                "canvas_failed",
+                {"request_id": request_id, "error": str(exc)},
             )
-        
-        # Calculate e2e
+
         timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
-        
-        # Build result
+
         result = {
-            "category": "general",
-            "intent": "product_inquiry" if recommendations else "chitchat",
+            "category": category,
+            "intent": "product_inquiry",
             "cached": False,
             "answer": answer,
             "spoken_response": answer,
             "recommendations": recommendations[:10],
             "timings_ms": timings,
             "context_inherited": False,
-            "recent_category": "general",
-            "nlp_metrics": {
-                "method": "simple_parallel",
-                "confidence": 1.0,
-            },
+            "recent_category": category,
+            "nlp_metrics": {"method": "simple_parallel_llm_tools", "router_label": router_label},
             "tools_used": ["product_knowledge_base_retriever"] if recommendations else [],
             "tool_results": [],
             "answer_stream": answer_tokens or [answer],
@@ -3594,677 +3775,16 @@ Reply in ONE short sentence (15-20 words max) about the top product. Do NOT ask 
             "simple_parallel_complete",
             {"request_id": request_id, "timings_ms": timings},
         )
-        
+
         logger.info(
-            "req_id=%s simple_parallel_complete: e2e_ms=%.1f first_token_ms=%.1f",
-            request_id, timings["e2e_ms"], timings["first_token_overall_ms"]
-        )
-        
-        return result
-    
-    def handle_two_tier(
-        self,
-        user_q: str,
-        stream_callback: Optional[Callable[[str], None]] = None,
-        clarification_context: Optional[Dict[str, Any]] = None,
-        session_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """
-        Two-tier model approach for latency optimization.
-        
-        1. Fast classification with gpt-4o-mini to determine category, intent, and tool need
-        2. If tools not needed (chitchat), respond directly with gpt-4o-mini (fast path)
-        3. If tools needed, use full LLM-first flow with gpt-4o (tool calling path)
-        
-        This reduces latency for simple queries that don't require product search.
-        """
-        timings: Dict[str, float] = {}
-        t_start = time.perf_counter()
-        request_id = f"req-{int(t_start * 1000)}"
-        session_key = self._session_key(session_id)
-        
-        logger.info("req_id=%s event=request_start_two_tier query=%r", request_id, user_q)
-        self._log_stage(
-            session_key,
-            "pipeline_entry",
-            "two_tier_start",
-            {"request_id": request_id, "query": user_q},
-        )
-        
-        # Get context for classification
-        recent_category = self.memory.get_last_user_category()
-        st = self.memory.get(recent_category or "general")
-        
-        # Fast classification with small model
-        classify_start = time.perf_counter()
-        classification, classify_elapsed = fast_classify(
-            user_q,
-            conversation_summary=st.rolling_summary or "",
-            recent_category=recent_category,
-            request_id=request_id
-        )
-        timings["fast_classify_ms"] = classify_elapsed * 1000
-        
-        if not classification:
-            # Fallback to full LLM if classification fails
-            logger.warning("req_id=%s fast_classify failed, falling back to handle_llm_first", request_id)
-            return self.handle_llm_first(user_q, stream_callback, clarification_context, session_id=session_id)
-        
-        category = classification.get("category", "general")
-        intent = classification.get("intent", "product_inquiry")
-        needs_tools = classification.get("needs_tools", True)
-        confidence = classification.get("confidence", 0.5)
-        
-        model_used = classification.get("model_used", "unknown")
-        search_query = classification.get("search_query", "")
-        logger.info(
-            "req_id=%s fast_classify result: category=%s intent=%s needs_tools=%s confidence=%.2f time_ms=%.1f model=%s search_query=%r",
-            request_id, category, intent, needs_tools, confidence, timings["fast_classify_ms"], model_used, search_query
-        )
-        self._log_stage(
-            session_key,
-            "category_classifier",
-            "fast_classify",
-            {
-                "request_id": request_id,
-                "category": category,
-                "intent": intent,
-                "needs_tools": needs_tools,
-                "confidence": confidence,
-                "model": model_used,
-            },
-        )
-        
-        # If tools are needed, use OPTIMIZED path: direct tool execution + single LLM call
-        if needs_tools:
-            logger.info("req_id=%s tools_needed=True, using OPTIMIZED direct tool execution path", request_id)
-            self._log_stage(
-                session_key,
-                "pipeline_branch",
-                "optimized_tool_path",
-                {
-                    "request_id": request_id,
-                    "search_query": search_query or user_q,
-                    "confidence": confidence,
-                },
-            )
-            
-            # Execute tool directly using Llama's extracted search query (or fallback to user_q)
-            tool_exec_start = time.perf_counter()
-            tool = tool_registry.get_tool("product_knowledge_base_retriever")
-            recommendations = []
-            
-            if tool:
-                # Use extracted search_query, or fallback to original user query
-                query_to_use = search_query.strip() if search_query else user_q
-                logger.info("req_id=%s executing tool with query=%r (extracted=%r)", 
-                           request_id, query_to_use, search_query)
-                
-                params = {"query": query_to_use}
-                exec_result = tool_executor.execute_tool(
-                    tool,
-                    params,
-                    session_id=session_key,
-                )
-                
-                if exec_result.get("success"):
-                    payload = exec_result.get("result", {}) or {}
-                    recs = payload.get("recommendations", [])
-                    if isinstance(recs, list):
-                        recommendations = recs
-                        logger.info("req_id=%s tool_executed directly: found %d products", request_id, len(recommendations))
-                    else:
-                        logger.warning("req_id=%s tool returned non-list recommendations: %s", request_id, type(recs))
-                else:
-                    logger.error("req_id=%s tool execution failed: %s", request_id, exec_result.get("error"))
-            else:
-                logger.error("req_id=%s tool not found: product_knowledge_base_retriever", request_id)
-            
-            timings["direct_tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
-            
-            # Build minimal context for single LLM call
-            recent_category_mem = self.memory.get_last_user_category()
-            st = self.memory.get(recent_category_mem or "general")
-            # SKIP conversation history for faster response
-            # last_k = self.memory.last_k_text(recent_category_mem or "general", RAW_TURNS_KEPT)
-            
-            # Store user query in memory
-            self.memory.append_user(category, user_q, None)
-            
-            # Build ultra-minimal product context (only top 3)
-            product_context = ""
-            if recommendations:
-                product_list = []
-                for i, prod in enumerate(recommendations[:3], 1):  # Reduced from 5 to 3
-                    product_list.append(
-                        f"{i}. {prod.get('brand', '')} {prod.get('title', '')} ${prod.get('price', 'N/A')}"
-                    )
-                product_context = "\n".join(product_list)
-            
-            # Concise system prompt
-            system = f"""Beauty assistant. Found {len(recommendations)} products. Respond naturally and completely. Keep it concise but don't cut off mid-sentence."""
-            
-            # Ultra-minimal prompt (no conversation history for speed)
-            prompt = f"{user_q}\n\nProducts:\n{product_context}" if product_context else user_q
-            
-            # Make single optimized call to gpt-4o-audio
-            llm_start = time.perf_counter()
-            answer_tokens: List[str] = []
-            
-            def emit(token: str) -> None:
-                if not token:
-                    return
-                answer_tokens.append(token)
-                if stream_callback:
-                    stream_callback(token)
-            
-            answer, total_latency, first_latency = llm_generate(
-                MODEL_MAIN,
-                system,
-                prompt,
-                max_tokens=300,  # Balanced for complete responses
-                is_main_llm=True,
-                stream_callback=emit,
-                conversation_turns=st.turns,
-                request_id=request_id,
-                session_id=session_key,
-            )
-            
-            total_latency = total_latency if total_latency is not None else 0.0
-            first_latency = first_latency if first_latency is not None else 0.0
-            timings["main_llm_first_token_ms"] = first_latency * 1000
-            timings["main_llm_ms"] = max(total_latency - first_latency, 0.0) * 1000
-            timings["first_token_overall_ms"] = ((llm_start - t_start) + first_latency) * 1000
-            self._log_stage(
-                session_key,
-                "llm_response",
-                "two_tier_optimized_main",
-                {
-                    "request_id": request_id,
-                    "answer": answer,
-                    "first_token_ms": timings["main_llm_first_token_ms"],
-                    "total_ms": timings["main_llm_ms"],
-                },
-            )
-            
-            logger.info(
-                "req_id=%s optimized_path: fast_classify=%.1fms tool_exec=%.1fms llm_first_token=%.1fms total_first_token=%.1fms",
-                request_id,
-                timings["fast_classify_ms"],
-                timings.get("direct_tool_exec_ms", 0),
-                timings["main_llm_first_token_ms"],
-                timings["first_token_overall_ms"]
-            )
-            
-            # Generate canvas spec
-            t_canvas = time.perf_counter()
-            canvas_input = {
-                "recommendations": recommendations,
-                "category": category,
-                "intent": intent,
-            }
-            canvas_spec = generate_canvas_spec(
-                store_json=self.store_json,
-                user_journey=self.memory.conversation_history,
-                history=self.memory.conversation_history,
-                visible_products=[],
-                rag_output=canvas_input,
-                user_query=user_q,
-                spoken_response=answer,
-            )
-            if isinstance(canvas_spec, dict):
-                canvas_spec.pop("speak", None)
-                if canvas_spec.get("component") == "None":
-                    canvas_spec = None
-            timings["canvas_agent_ms"] = (time.perf_counter() - t_canvas) * 1000
-            self._log_stage(
-                session_key,
-                "canvas_generation",
-                "two_tier_optimized",
-                {"request_id": request_id, "canvas_spec": canvas_spec},
-            )
-            
-            # Store assistant response
-            self.memory.append_assistant(category, answer)
-            
-            # Store tool context
-            if recommendations:
-                t0 = time.perf_counter()
-                q_emb = embed_text(user_q)
-                if q_emb is not None:
-                    q_emb = np.array(q_emb, dtype=np.float32)
-                    self.memory.store_tool_context(
-                        category,
-                        user_q,
-                        q_emb.tolist(),
-                        recommendations,
-                        max_entries=3,
-                    )
-                timings["embed_ms"] = (time.perf_counter() - t0) * 1000
-            
-            # Calculate final e2e timing
-            timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
-            
-            # Build result
-            final_result = {
-                "category": category,
-                "intent": intent,
-                "cached": False,
-                "answer": answer,
-                "spoken_response": answer,
-                "recommendations": recommendations[:10],
-                "timings_ms": timings,
-                "context_inherited": False,
-                "recent_category": category,
-                "nlp_metrics": {
-                    "method": "two_tier_optimized",
-                    "confidence": confidence,
-                    "classification": classification
-                },
-                "tools_used": ["product_knowledge_base_retriever"],
-                "tool_results": [],
-                "answer_stream": answer_tokens or [answer],
-                "canvas_spec": canvas_spec,
-                "two_tier_path": "optimized_direct_tool",
-                "classification": classification,
-            }
-            self._log_stage(
-                session_key,
-                "pipeline_complete",
-                "two_tier_optimized",
-                {"request_id": request_id, "timings_ms": timings},
-            )
-            
-            performance_profiler.record_query(user_q, final_result, "openai", MODEL_MAIN)
-            
-            logger.info(
-                "req_id=%s optimized_path_complete: e2e_ms=%.1f first_token_ms=%.1f (TARGET: <2000ms)",
-                request_id, timings["e2e_ms"], timings["first_token_overall_ms"]
-            )
-            
-            return final_result
-        
-        # Fast path: No tools needed, respond directly with small model
-        logger.info("req_id=%s tools_needed=False, using fast path with small model (gpt-4o-mini)", request_id)
-        self._log_stage(
-            session_key,
-            "pipeline_branch",
-            "fast_small_model",
-            {
-                "request_id": request_id,
-                "intent": intent,
-                "confidence": confidence,
-            },
-        )
-        
-        answer_tokens: List[str] = []
-        
-        def emit(token: str) -> None:
-            if not token:
-                return
-            answer_tokens.append(token)
-            if stream_callback:
-                stream_callback(token)
-        
-        # Build minimal prompt for chitchat (no history for speed)
-        # last_k = self.memory.last_k_text(category, RAW_TURNS_KEPT)
-        
-        system = f"""Friendly beauty store assistant. Respond naturally and completely."""
-        
-        prompt = user_q
-        
-        # Store user query in memory
-        self.memory.append_user(category, user_q, None)
-        
-        # Generate response with small model (no tools)
-        llm_start = time.perf_counter()
-        answer, total_latency, first_latency = llm_generate(
-            MODEL_SMALL,
-            system,
-            prompt,
-            max_tokens=200,  # Balanced for complete responses
-            is_main_llm=False,
-            stream_callback=emit,
-            conversation_turns=st.turns,
-            request_id=request_id,
-            session_id=session_key,
-        )
-        
-        total_latency = total_latency if total_latency is not None else 0.0
-        first_latency = first_latency if first_latency is not None else 0.0
-        timings["small_llm_first_token_ms"] = first_latency * 1000
-        timings["small_llm_ms"] = max(total_latency - first_latency, 0.0) * 1000
-        timings["first_token_overall_ms"] = ((llm_start - t_start) + first_latency) * 1000
-        self._log_stage(
-            session_key,
-            "llm_response",
-            "two_tier_fast_small",
-            {
-                "request_id": request_id,
-                "answer": answer,
-                "first_token_ms": timings["small_llm_first_token_ms"],
-                "total_ms": timings["small_llm_ms"],
-            },
-        )
-        
-        # Store assistant response in memory
-        self.memory.append_assistant(category, answer)
-        
-        # Calculate e2e_ms at the very end after ALL processing is done
-        timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
-        self._log_stage(
-            session_key,
-            "canvas_generation",
-            "skipped_fast_path",
-            {"request_id": request_id},
-        )
-        
-        logger.info(
-            "req_id=%s small_model_response: first_token_ms=%.1f generation_ms=%.1f total_ms=%.1f",
+            "req_id=%s simple_parallel_complete: e2e_ms=%.1f first_token_ms=%.1f tool_calls=%d",
             request_id,
-            timings["small_llm_first_token_ms"],
-            timings["small_llm_ms"],
-            timings["e2e_ms"]
-        )
-        
-        # Build final result (no recommendations, no canvas for chitchat)
-        final_result = {
-            "category": category,
-            "intent": intent,
-            "cached": False,
-            "answer": answer,
-            "spoken_response": answer,
-            "recommendations": [],
-            "timings_ms": timings,
-            "context_inherited": False,
-            "recent_category": category,
-            "nlp_metrics": {
-                "method": "two_tier_fast_path",
-                "confidence": confidence,
-                "classification": classification
-            },
-            "tools_used": [],
-            "tool_results": [],
-            "answer_stream": answer_tokens or [answer],
-            "canvas_spec": None,  # No canvas for chitchat
-            "two_tier_path": "fast_path",
-            "classification": classification,
-        }
-        self._log_stage(
-            session_key,
-            "pipeline_complete",
-            "two_tier_fast_path",
-            {"request_id": request_id, "timings_ms": timings},
-        )
-        
-        performance_profiler.record_query(user_q, final_result, "openai", MODEL_SMALL)
-        
-        logger.info(
-            "req_id=%s fast_path_complete: category=%s e2e_ms=%.1f",
-            request_id, category, timings["e2e_ms"]
-        )
-        
-        return final_result
-    
-    def handle_llm_first(
-        self, 
-        user_q: str, 
-        stream_callback: Optional[Callable[[str], None]] = None,
-        clarification_context: Optional[Dict[str, Any]] = None
-    ) -> Dict[str, Any]:
-        """
-        LLM-first pipeline: All decisions (category, intent, product search, clarification) 
-        are made by the main LLM, not hardcoded classifiers.
-        
-        Args:
-            user_q: User query text
-            stream_callback: Optional callback for streaming responses
-            clarification_context: Context from previous clarification round
-                
-        Returns:
-            Dict with spoken_response, recommendations, canvas_spec, etc.
-        """
-        timings: Dict[str, float] = {}
-        t_start = time.perf_counter()
-        answer_tokens: List[str] = []
-        request_id = f"req-{int(t_start * 1000)}"
-        session_key = self._session_key(session_id)
-
-        def log_stage(stage: str, start_time: float, **extra: Any) -> float:
-            duration_ms = (time.perf_counter() - start_time) * 1000
-            meta = " ".join(f"{k}={v}" for k, v in extra.items() if v is not None)
-            logger.info(
-                "req_id=%s stage=%s duration_ms=%.2f%s",
-                request_id,
-                stage,
-                duration_ms,
-                f" {meta}" if meta else "",
-            )
-            return duration_ms
-
-        logger.info("req_id=%s event=request_start_llm_first query=%r", request_id, user_q)
-        self._log_stage(
-            session_key,
-            "pipeline_entry",
-            "llm_first_start",
-            {"request_id": request_id, "query": user_q},
+            timings["e2e_ms"],
+            timings["first_token_overall_ms"],
+            len([]),
         )
 
-        def emit(token: str) -> None:
-            if not token:
-                return
-            answer_tokens.append(token)
-            if stream_callback:
-                stream_callback(token)
-
-        # Build conversation context for LLM
-        recent_category = self.memory.get_last_user_category()
-        st = self.memory.get(recent_category or "general")
-        
-        # Get conversation summary and recent turns
-        t0 = time.perf_counter()
-        last_k = self.memory.last_k_text(recent_category or "general", RAW_TURNS_KEPT)
-        full = self.memory.full_text(recent_category or "general")
-        full_tokens = token_count(full)
-        use_summary = full_tokens >= SUMMARIZE_THRESHOLD_TOKENS or (st.rolling_summary is not None)
-        
-        summary_time_ms = 0.0
-        if use_summary and not st.rolling_summary:
-            st.rolling_summary, dt = summarize_text(full, budget_tokens=120, request_id=f"{request_id}-summary")
-            summary_time_ms = dt * 1000
-        
-        timings["summarizer_ms"] = summary_time_ms
-        timings["context_build_ms"] = log_stage("context_build", t0, use_summary=use_summary)
-        
-        # Build comprehensive system prompt for LLM-first approach
-        system = get_llm_first_system_prompt(
-            conversation_summary=st.rolling_summary,
-            recent_category=recent_category,
-            enable_clarification=ENABLE_CLARIFICATION_QUESTIONS
-        )
-        
-        # Build user prompt with conversation history
-        prompt_parts = []
-        if st.rolling_summary:
-            prompt_parts.append(f"[CONVERSATION SUMMARY]\n{st.rolling_summary}\n")
-        if last_k:
-            prompt_parts.append(f"[RECENT CONVERSATION]\n{last_k}\n")
-        prompt_parts.append(f"[CUSTOMER QUESTION]\n{user_q}")
-        prompt = "\n".join(prompt_parts)
-        
-        # Store user query in memory
-        self.memory.append_user(recent_category or "general", user_q, None)
-        
-        # Call LLM with tools - LLM decides everything
-        llm_start = time.perf_counter()
-        answer, tool_results, total_latency, first_latency = llm_generate_with_tools(
-            MODEL_MAIN,
-            system,
-            prompt,
-            max_tokens=1024,
-            is_main_llm=True,
-            category=recent_category or "general",
-            stream_callback=emit,
-            enable_tools=True,
-            conversation_turns=st.turns,
-            request_id=request_id,
-            session_id=session_key,
-        )
-        
-        total_latency = total_latency if total_latency is not None else 0.0
-        first_latency = first_latency if first_latency is not None else 0.0
-        timings["main_llm_first_token_ms"] = first_latency * 1000
-        timings["main_llm_ms"] = max(total_latency - first_latency, 0.0) * 1000
-        timings["first_token_overall_ms"] = ((llm_start - t_start) + first_latency) * 1000
-        
-        log_stage(
-            "llm_call",
-            llm_start,
-            model=MODEL_MAIN,
-            enable_tools=True,
-            tool_count=len(tool_results),
-            first_token_ms=round(first_latency * 1000, 1),
-            generation_ms=round(timings["main_llm_ms"], 1),
-        )
-        self._log_stage(
-            session_key,
-            "llm_response",
-            "llm_first",
-            {
-                "request_id": request_id,
-                "answer": answer,
-                "first_token_ms": timings["main_llm_first_token_ms"],
-                "total_ms": timings["main_llm_ms"],
-                "tool_count": len(tool_results),
-            },
-        )
-        
-        # Process tool results
-        recommendations: List[Dict[str, Any]] = []
-        inferred_category: Optional[str] = recent_category or "general"
-        
-        for tool_result in tool_results:
-            if not isinstance(tool_result, dict):
-                continue
-            
-            tool_name = tool_result.get("tool_name")
-            
-            # Handle product knowledge base results
-            if tool_name == "product_knowledge_base_retriever":
-                result_payload = tool_result.get("result", {}) or {}
-                recs = result_payload.get("recommendations", [])
-                if isinstance(recs, list) and recs:
-                    recommendations.extend(recs)
-                    # Infer category from first product if available
-                if recs and not inferred_category:
-                    inferred_category = recs[0].get("category", "general")
-        
-        self._log_stage(
-            session_key,
-            "category_classifier",
-            "llm_first_inference",
-            {
-                "request_id": request_id,
-                "inferred_category": inferred_category,
-                "recommendation_count": len(recommendations),
-            },
-        )
-        
-        # Generate canvas spec using canvas agent (always, separate from LLM)
-        t_canvas = time.perf_counter()
-        canvas_spec: Optional[Dict[str, Any]] = None
-        
-        # Prepare canvas input with all context
-        canvas_input = {
-            "recommendations": recommendations,  # All recommendations from tool
-            "category": inferred_category,
-            "intent": "RAG",
-        }
-        
-        canvas_spec = generate_canvas_spec(
-            store_json=self.store_json,
-            user_journey=self.memory.conversation_history,
-            history=self.memory.conversation_history,
-            visible_products=[],
-            rag_output=canvas_input,
-            user_query=user_q,
-            spoken_response=answer,
-        )
-        
-        if isinstance(canvas_spec, dict):
-            canvas_spec.pop("speak", None)
-            
-            # Check if component is "None" - treat as no canvas
-            if canvas_spec.get("component") == "None":
-                logger.info("req_id=%s canvas_spec component is None (vague query or no products), not displaying canvas", request_id)
-                canvas_spec = None
-            else:
-                logger.info("req_id=%s canvas_spec generated: component=%s props=%s", 
-                           request_id, canvas_spec.get("component"), canvas_spec.get("props"))
-                # Debug: Print full canvas_spec
-                import json as json_lib
-                logger.info("req_id=%s full_canvas_spec: %s", request_id, json_lib.dumps(canvas_spec, indent=2))
-        else:
-            logger.warning("req_id=%s canvas_spec is None or not a dict: %s", request_id, type(canvas_spec))
-        
-        timings["canvas_agent_ms"] = log_stage("canvas_agent", t_canvas)
-        self._log_stage(
-            session_key,
-            "canvas_generation",
-            "llm_first",
-            {"request_id": request_id, "canvas_spec": canvas_spec},
-        )
-        
-        # Store assistant response in memory
-        self.memory.append_assistant(inferred_category, answer)
-        
-        # Store tool context for future reuse
-        if recommendations:
-            t0 = time.perf_counter()
-            q_emb = embed_text(user_q)
-            if q_emb is not None:
-                q_emb = np.array(q_emb, dtype=np.float32)
-                self.memory.store_tool_context(
-                    inferred_category,
-                    user_q,
-                    q_emb.tolist(),
-                    recommendations,
-                    max_entries=3,
-                )
-            timings["embed_ms"] = log_stage("embedding", t0)
-        
-        # Calculate e2e_ms at the very end after ALL processing is done
-        timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
-        
-        # Build final result
-        final_result = {
-            "category": inferred_category,
-            "intent": "RAG",  # LLM handles intent internally
-            "cached": False,
-            "answer": answer,
-            "spoken_response": answer,
-            "recommendations": recommendations[:10],  # Limit to top 10
-            "timings_ms": timings,
-            "context_inherited": False,
-            "recent_category": inferred_category,
-            "nlp_metrics": {"method": "llm_first"},
-            "tools_used": [r.get("tool_name") for r in tool_results if isinstance(r, dict)],
-            "tool_results": tool_results,
-            "answer_stream": answer_tokens or [answer],
-            "canvas_spec": canvas_spec,
-        }
-        self._log_stage(
-            session_key,
-            "pipeline_complete",
-            "llm_first_complete",
-            {"request_id": request_id, "timings_ms": timings},
-        )
-        
-        performance_profiler.record_query(user_q, final_result, "openai", MODEL_MAIN)
-        
-        log_stage("final_response", t_start, category=inferred_category, tool_count=len(tool_results))
-        
-        return final_result
+        return result
 
 
 def _load_knowledge_base() -> tuple[List[ProductDoc], str]:

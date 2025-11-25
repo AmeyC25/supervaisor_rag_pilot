@@ -8,9 +8,15 @@ import os
 # ---- Config: models & thresholds ----
 MODEL_EMBED = "text-embedding-3-small"
 MODEL_SMALL = "gpt-4o-mini"
-MODEL_MAIN = "gpt-4o-audio-preview"
-MODEL_AUDIO = "gpt-4o-audio-preview"
+MODEL_FAST_CLASSIFIER = "gpt-4o-mini"
+MODEL_TOOL = "gpt-4o"  # text-only/tool routing
+MODEL_AUDIO = "gpt-4o-audio-preview"  # final streaming model
+MODEL_MAIN = MODEL_AUDIO
 MODEL_SUMMARY = MODEL_SMALL
+MODEL_CHITCHAT_CLASSIFIER = os.getenv("MODEL_CHITCHAT_CLASSIFIER", "qwen2.5:3b-instruct")
+MODEL_QWEN_ROUTER = os.getenv("MODEL_QWEN_ROUTER", "qwen2.5:3b-instruct")
+QWEN_CHITCHAT_TIMEOUT = float(os.getenv("QWEN_CHITCHAT_TIMEOUT", "0.2"))
+QWEN_ROUTER_TIMEOUT = float(os.getenv("QWEN_ROUTER_TIMEOUT", "3"))
 
 # Memory and context management
 MAX_PROMPT_TOKENS = 4096
@@ -32,9 +38,14 @@ PIPELINE_LOG_LEVEL = getattr(logging, _PIPELINE_LOG_LEVEL_NAME, logging.INFO)
 __all__ = [
     "MODEL_EMBED",
     "MODEL_SMALL",
+    "MODEL_TOOL",
     "MODEL_MAIN",
     "MODEL_SUMMARY",
     "MODEL_AUDIO",
+    "MODEL_CHITCHAT_CLASSIFIER",
+    "MODEL_QWEN_ROUTER",
+    "QWEN_CHITCHAT_TIMEOUT",
+    "QWEN_ROUTER_TIMEOUT",
     "MAX_PROMPT_TOKENS",
     "SUMMARIZE_THRESHOLD_TOKENS",
     "RAW_TURNS_KEPT",

@@ -246,8 +246,15 @@ class ProductKnowledgeBaseRetriever(Tool):
                     "type": "object",
                     "properties": {
                         "query": {
-                            "type": "string",
-                            "description": "The user's query to search for in the knowledge base.",
+                            "description": "User search query. Accepts a string or an array of strings when multiple products are requested.",
+                            "oneOf": [
+                                {"type": "string"},
+                                {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "minItems": 1,
+                                },
+                            ],
                         },
                         "category_hint": {
                             "type": "string",
@@ -260,20 +267,59 @@ class ProductKnowledgeBaseRetriever(Tool):
             },
         }
 
-    def execute(self, query: str, category_hint: Optional[str] = None) -> dict:
+    def execute(self, query: Any, category_hint: Optional[str] = None) -> dict:
         rec_system: Optional[ProductRecommendationSystem] = self.dependencies.get("rec_system")
         if not rec_system:
             return {"success": False, "message": "Recommendation system not available."}
 
+        # Normalize to a list of queries to support multi-product requests
+        raw_queries: List[str] = []
+        if isinstance(query, str):
+            raw_queries = [query]
+        elif isinstance(query, (list, tuple)):
+            raw_queries = [str(q) for q in query if q is not None]
+        else:
+            raw_queries = [str(query)]
+
+        queries: List[str] = [q.strip() for q in raw_queries if q and str(q).strip()]
+        if not queries:
+            return {"success": False, "message": "Empty query provided."}
+
         top_k = self.dependencies.get("TOPK_RETRIEVE", 5)
-        result = rec_system.get_recommendations(query, top_k, True, category_hint)
-        recommendations = result.get("recommendations", [])
+        aggregated: List[Dict[str, Any]] = []
+        per_query_results: List[Dict[str, Any]] = []
+
+        for q in queries:
+            result = rec_system.get_recommendations(q, top_k, True, category_hint)
+            recs = result.get("recommendations", [])
+            per_query_results.append({
+                "query": q,
+                "recommendations": recs,
+                "raw_result": result,
+            })
+            aggregated.extend(recs if isinstance(recs, list) else [])
+
+        # Deduplicate combined recommendations by SKU/title
+        deduped: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in aggregated:
+            if not isinstance(item, dict):
+                continue
+            sku = str(item.get("sku") or item.get("id") or item.get("product_id") or "").strip().lower()
+            key = sku or f"{str(item.get('brand') or '').strip().lower()}::{str(item.get('title') or item.get('name') or '').strip().lower()}"
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            deduped.append(item)
+
+        success_flag = any(entry.get("recommendations") for entry in per_query_results)
         return {
-            "success": result.get("success", True),
-            "query": query,
+            "success": success_flag,
+            "query": queries[0],
+            "queries": queries,
             "category_hint": category_hint,
-            "recommendations": recommendations,
-            "raw_result": result,
+            "recommendations": deduped,
+            "per_query_results": per_query_results,
         }
 
 
