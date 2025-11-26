@@ -125,6 +125,27 @@ def kokoro_tts_wav_bytes(text: str, voice: str | None = None, lang_code: str | N
 def chunk_bytes(b: bytes, sz: int = 48_000) -> list[bytes]:
     return [b[i:i+sz] for i in range(0, len(b), sz)]
 
+def _wav_to_pcm(wav: bytes) -> tuple[bytes, int]:
+    """Extract raw PCM bytes and sample rate from WAV bytes."""
+    with wave.open(io.BytesIO(wav), "rb") as wf:
+        sample_rate = wf.getframerate()
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        if sampwidth != 2:
+            raise ValueError("Unsupported sample width")
+        frames = wf.readframes(wf.getnframes())
+    # Downmix simple stereo -> mono if needed by averaging channels
+    if channels == 2:
+        audio = np.frombuffer(frames, dtype="<i2").astype(np.float32)
+        audio = audio.reshape(-1, 2).mean(axis=1)
+        frames = _float32_to_pcm16le_bytes(audio)
+    return frames, sample_rate
+
+def chunk_wav_to_pcm_chunks(wav: bytes, sz: int = 48_000) -> list[bytes]:
+    """Strip WAV header and return PCM chunks to avoid header artifacts in streaming."""
+    pcm, _sr = _wav_to_pcm(wav)
+    return chunk_bytes(pcm, sz)
+
 # ---------- pseudo-streaming class ----------
 _SENTENCE_END_RE = re.compile(r'[.!?\u203c\u2047\u2048\u2049]+["\')\]]?\s*$')
 
@@ -232,7 +253,7 @@ class KokoroStreamer:
                     return
 
                 first_chunk = True
-                for part in chunk_bytes(wav, sz=self.chunk_bytes_sz):
+                for part in chunk_wav_to_pcm_chunks(wav, sz=self.chunk_bytes_sz):
                     if self._cancel:
                         break
 

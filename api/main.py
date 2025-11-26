@@ -50,7 +50,7 @@ from .session_manager import SessionStore
 from tts_stt.chunker import SentenceChunker
 # from tts_stt.stt import stt_function
 from tts_stt.transcript_fixing import fix_transcript, fix_transcript_audio
-from tts_stt.kokoro_tts import kokoro_tts_wav_bytes, chunk_bytes, KokoroStreamer
+from tts_stt.kokoro_tts import kokoro_tts_wav_bytes, chunk_wav_to_pcm_chunks, KokoroStreamer
 
 from .helpers import kokoro_readiness_check, pcm16le_to_wav_bytes
 
@@ -694,9 +694,9 @@ async def websocket_endpoint(websocket: WebSocket):
                         logger,
                     ),
                 ),
-                voice="af_kore",
+                voice="af_heart",
                 lang_code="a",
-                min_chars=200,
+                min_chars=250,
                 max_wait_ms=700,
                 chunk_bytes_sz=48_000,
                 label=f"turn.{turn_id}",
@@ -822,7 +822,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             functools.partial(kokoro_tts_wav_bytes, speak_text, voice="af_kore", lang_code="a")
                         )
                         if wav_bytes_kokoro and not is_stale():
-                            for part in chunk_bytes(wav_bytes_kokoro, sz=48_000):
+                            for part in chunk_wav_to_pcm_chunks(wav_bytes_kokoro, sz=48_000):
                                 if is_stale() or cancel_tts_event.is_set():
                                     break
                                 _mark_first_audio(time.perf_counter())
