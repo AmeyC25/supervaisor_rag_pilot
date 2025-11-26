@@ -316,7 +316,7 @@ class EnhancedPipeline:
         self.memory = memory
         self.hybrid_session_id: Optional[str] = None
         self._fallback_session_id = f"pipeline-{id(self)}"
-        self.recent_rag_results: deque = deque(maxlen=4)
+        self.recent_rag_results: deque = deque(maxlen=8)
         # Load store_json once
         try:
             with open(os.path.join(os.path.dirname(__file__), "..", "product.json"), "r", encoding="utf-8") as f:
@@ -3291,6 +3291,7 @@ class EnhancedPipeline:
         self,
         user_q: str,
         rag_history: List[Dict[str, Any]],
+        user_query_history: List[str],
         request_id: str,
     ) -> Tuple[bool, Dict[str, Any], float, str]:
         """
@@ -3305,20 +3306,30 @@ class EnhancedPipeline:
         history_snippet = ""
         if rag_history:
             try:
-                history_snippet = json.dumps(rag_history[-2:], ensure_ascii=False)
+                history_snippet = json.dumps(rag_history[-8:], ensure_ascii=False)
             except Exception:
                 history_snippet = ""
+
+        user_query_snippet = ""
+        if user_query_history:
+            try:
+                limit = max(len(self.recent_rag_results), 8)
+                user_query_snippet = json.dumps(user_query_history[-limit:], ensure_ascii=False)
+            except Exception:
+                user_query_snippet = ""
 
         system = (
             "You route a beauty shopping assistant. "
             "If the message is pure chit-chat/greeting/smalltalk and does NOT need product help, respond EXACTLY with the single word 'Chitchat'. "
             "Otherwise respond ONLY with JSON containing the parameters for the `product_knowledge_base_retriever` tool. "
-            "JSON keys: `query` (string or array of strings for each product/item to search) "
-            "Re-use recent items from RAG_HISTORY when the user says 'this', 'it', or similar. No extra text."
+            "JSON keys: `query` (string or array of strings for each product/item to search). "
+            "Use RECENT_USER_QUERIES and RAG_HISTORY to resolve pronouns or references like 'both', 'compare them', or 'the first one', and include multiple queries when appropriate. No extra text."
         )
         user_content = f"QUESTION: {cleaned}"
         if history_snippet:
             user_content += f"\nRAG_HISTORY: {history_snippet}"
+        if user_query_snippet:
+            user_content += f"\nRECENT_USER_QUERIES: {user_query_snippet}"
 
         raw = run_ollama_chat(
             MODEL_QWEN_ROUTER,
@@ -3427,6 +3438,20 @@ class EnhancedPipeline:
             })
         return history
 
+    def _recent_user_queries(self, limit: int = 8) -> List[str]:
+        """Return the most recent user queries (oldest -> newest) up to limit."""
+        queries: List[str] = []
+        for turn in reversed(self.memory.conversation_history):
+            if turn.get("role") != "user":
+                continue
+            text = (turn.get("text") or "").strip()
+            if not text:
+                continue
+            queries.append(text)
+            if len(queries) >= limit:
+                break
+        return list(reversed(queries))
+
     def _recent_recommendations_fallback(self, limit: int = 10) -> List[Dict[str, Any]]:
         deduped: List[Dict[str, Any]] = []
         seen: set[str] = set()
@@ -3502,10 +3527,11 @@ class EnhancedPipeline:
         base_category = self.memory.get_last_user_category() or "general"
         self.memory.append_user(base_category, user_q, None)
         rag_history_context = self._rag_history_for_prompt()
+        user_query_history = self._recent_user_queries(limit=len(self.recent_rag_results))
 
         # Combined routing: chit-chat OR tool parameters
         is_chitchat, tool_params, router_ms, router_label = self._route_chitchat_or_tool_params(
-            user_q, rag_history_context, request_id
+            user_q, rag_history_context, user_query_history, request_id
         )
         timings["router_ms"] = router_ms
         print("Router (chat/tool) took ", router_ms, "ms ->", router_label)
