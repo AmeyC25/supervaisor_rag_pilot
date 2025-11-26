@@ -46,7 +46,11 @@ def run_ollama_chat(
     Thin wrapper for fast non-thinking chats using Ollama AsyncClient with timeout.
     Safe to call from sync code (spins a short-lived event loop if needed).
     """
-
+    if "gpt-oss" in model:
+        think = "low"
+    else:
+        think = False
+    print("ollama_chat model=%s think=%s" % (model, think))
     opts = {"temperature": temperature, "num_predict": num_predict}
     if options:
         opts.update(options)
@@ -61,7 +65,7 @@ def run_ollama_chat(
                         model=model,
                         messages=messages,
                         options=opts,
-                        think="low",
+                        think=think,
                         format=format,
                         stream=False,
                     ),

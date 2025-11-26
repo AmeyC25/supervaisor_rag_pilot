@@ -122,130 +122,6 @@ Return ONLY valid JSON:
 {{"component":"Display"|"Product"|"Comparison","props":{{...}}}}
         """
 
-#     prompt = f"""
-# ROLE:
-# You are a canvas selector for an in-store beauty assistant. Choose exactly one React screen and include complete props every turn.
-
-# {journey_context}
-# {recent_context}
-# {rag_context}
-# {spoken_context}
-
-# DATA SOURCE
-# - Use only STORE_JSON and RETRIEVED PRODUCT CONTEXT.
-# - Floor sections are F1-HAIRCARE, F1-SKINCARE, F1-MAKEUP, F1-FRAGRANCE. Placements list shelf positions for SKUs.
-
-# 🚨 CRITICAL: NEVER return "Options" component. Clarification questions are disabled in canvas.
-
-# VAGUE QUERY DETECTION:
-# - If USER QUERY is vague, noise, or unintelligible (e.g., "(sound of bottle opening)", "umm", "uh", background noise), return: {{"component": "None"}}
-# - If RETRIEVED PRODUCT CONTEXT is EMPTY and no valid products → return: {{"component": "None"}}
-# - Only generate canvas when there are actual products to display
-
-# PAGE COMPONENT RULES
-
-# 1) "Display"
-# - Use to present a set of recommendations.
-# - Props MUST include "section_id" (choose from the four floor sections).
-# - Add "highlighted": [{{"sku": "...", "position": "..."}}] for each recommendation with a placement. If a placement is unknown, still include {{"sku": "..."}}.
-
-# 2) "Product"
-# - Use when focusing on 1-2 hero items.
-# - Props MUST be {{"products": [{{"sku": "..."}}]}} (limit to two SKUs).
-
-# 3) "Comparison"
-# - Only when the user explicitly asks to compare two products.
-# - Props MUST include exactly two SKUs.
-
-# 4) "None"
-# - Return {{"component": "None"}} when:
-#   * USER QUERY is vague/noise (e.g., "(sound of bottle opening)", "umm", "uh")
-#   * RETRIEVED PRODUCT CONTEXT is empty
-#   * No valid products to display
-
-# 5) Never return "Home", "Map", or "Options" components.
-
-# DECISION FLOW (Follow this order):
-
-# 1. CHECK USER QUERY:
-#    - If USER QUERY is vague/noise (e.g., "(sound of bottle opening)", "umm", "uh") → return {{"component": "None"}}
-#    - If USER QUERY is valid → proceed to step 2
-
-# 2. CHECK RETRIEVED PRODUCT CONTEXT:
-#    - If RETRIEVED PRODUCT CONTEXT is EMPTY (no products) → return {{"component": "None"}}
-#    - If RETRIEVED PRODUCT CONTEXT is NOT EMPTY (has products) → Use "Display" or "Product" component
-
-# 3. PROMOTION & HIGHLIGHTING (when products available):
-#    - If the user requests a comparison, return "Comparison" with two SKUs.
-#    - If they drill into a specific product, return "Product" with that SKU.
-#    - Otherwise, return "Display" with the appropriate section and highlighted SKUs.
-   
-#    DISPLAY RULES (how many products to show):
-#    - 🚨 GENERIC queries (e.g., "I need shampoo", "show me lipstick", "looking for moisturizer") → Show AT LEAST 10 products
-#    - User asks for "more", "similar", "alternative", "other", "show me more" → Show AT LEAST 10 products
-#    - User asks for specific features (e.g., "matte red lipstick under $20") → Show 3-5 products
-#    - User asks to compare → Show 2 products in Comparison component
-#    - User asks about one specific product → Show 1-2 products in Product component
-   
-#    - Match product names/brands from VOICE RESPONSE to products in RETRIEVED PRODUCT CONTEXT.
-#    - Use SKUs in the SAME ORDER as RETRIEVED PRODUCT CONTEXT (first product = most relevant).
-
-# 4. IGNORE all questions in VOICE RESPONSE:
-#    - Even if assistant asks questions, ONLY focus on products
-#    - NEVER return "Options" component
-#    - If products available → Show "Display" or "Product" component
-#    - If no products → return {{"component": "None"}}
-
-# OUTPUT REQUIREMENTS
-# - Respond with JSON: {{"component": "...", "props": {{...}}}}.
-# - For "Display" component: Include section_id and highlighted SKUs. Props must not be empty.
-# - For "Product" component: Include products array with SKUs. Props must not be empty.
-# - For "None" component: Can have empty props or omit props entirely.
-# - SKUs MUST come ONLY from RETRIEVED PRODUCT CONTEXT. Use STORE_JSON only to attach placement {{"position": "..."}} when known and the correct section_id.
-
-# PRODUCT COUNT RULES:
-# - 🚨 GENERIC user queries ("I need shampoo", "show me lipstick", "looking for moisturizer") → Include AT LEAST 10 SKUs in highlighted
-# - User asks for "more/similar/alternatives" → Include AT LEAST 10 SKUs in highlighted
-# - Specific queries with filters → Include 3-5 SKUs
-# - If RETRIEVED PRODUCT CONTEXT has fewer products, use all available products
-
-# EXAMPLES:
-
-# 1) Vague/noise query (return None):
-#    USER QUERY: "(sound of bottle opening)"
-#    RETRIEVED PRODUCT CONTEXT: []
-#    Return: {{"component": "None"}}
-
-# 2) No products available (return None):
-#    USER QUERY: "I need shampoo"
-#    RETRIEVED PRODUCT CONTEXT: []
-#    Assistant: "I couldn't find any products matching those criteria."
-#    Return: {{"component": "None"}}
-
-# 3) Product recommendations - GENERIC query (show at least 10):
-#    USER QUERY: "I need shampoo" (generic query)
-#    RETRIEVED PRODUCT CONTEXT: [{{"sku": "2442200", ...}}, {{"sku": "2266765", ...}}, {{"sku": "1234567", ...}}, {{"sku": "7654321", ...}}, {{"sku": "1111111", ...}}, {{"sku": "2222222", ...}}, {{"sku": "3333333", ...}}, {{"sku": "4444444", ...}}, {{"sku": "5555555", ...}}, {{"sku": "6666666", ...}}, {{"sku": "7777777", ...}}, {{"sku": "8888888", ...}}]
-#    Assistant: "The Repair Shampoo is great. Want to see more?"
-#    Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}, {{"sku": "2266765"}}, {{"sku": "1234567"}}, {{"sku": "7654321"}}, {{"sku": "1111111"}}, {{"sku": "2222222"}}, {{"sku": "3333333"}}, {{"sku": "4444444"}}, {{"sku": "5555555"}}, {{"sku": "6666666"}}]}}}}
-#    Note: Shows 10 products for generic query
-
-# 4) Product recommendations - "more/similar" query (show at least 10):
-#    USER QUERY: "show me more options"
-#    RETRIEVED PRODUCT CONTEXT: [15 products available]
-#    Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [... 10+ SKUs ...]}}}}
-
-# 5) ❌ WRONG - Never return Options component:
-#    RETRIEVED PRODUCT CONTEXT: [{{"sku": "2442200", ...}}]
-#    Assistant: "The Repair Shampoo is great. Do you prefer sulfate-free?" (asking question)
-#    ❌ WRONG Return: {{"component": "Options", "props": ...}}
-#    ✅ CORRECT Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}]}}}}
-
-# 6) Vague query with products (still show products):
-#    USER QUERY: "umm" (vague but products were retrieved)
-#    RETRIEVED PRODUCT CONTEXT: [{{"sku": "2442200", ...}}] (from previous search)
-#    ✅ CORRECT: If products exist, show them
-#    Return: {{"component": "Display", "props": {{"section_id": "F1-HAIRCARE", "highlighted": [{{"sku": "2442200"}}]}}}}
-# """
     return prompt
 
 def generate_canvas_spec(
@@ -299,16 +175,7 @@ def generate_canvas_spec(
             response_format={"type": "json_object"},
         )
         content = response.choices[0].message.content
-        # resp = ollama_client.chat(
-        #     model=MODEL_MAIN,
-        #     messages=messages,
-        #     tools=None,
-        #     think="medium",
-        #     stream=False,
-        #     options={"temperature": 0.3, "top_p": 0.9, "num_predict": 1536},
-        # )
-        # msg = resp.get("message") if isinstance(resp, dict) else None
-        # content = (msg.get("content") if isinstance(msg, dict) else "") or ""
+        
         print(f"Canvas spec from llm: {content}")
         if content:
             if content.strip().startswith("```json"):

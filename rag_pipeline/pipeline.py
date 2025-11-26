@@ -3324,6 +3324,7 @@ class EnhancedPipeline:
             "Otherwise respond ONLY with JSON containing the parameters for the `product_knowledge_base_retriever` tool. "
             "JSON keys: `query` (string or array of strings for each product/item to search). "
             "Use RECENT_USER_QUERIES and RAG_HISTORY to resolve pronouns or references like 'both', 'compare them', or 'the first one', and include multiple queries when appropriate. No extra text."
+            "if user asks for show me similar products to 'X', X could be in RAG_HISTORY or RECENT_USER_QUERIES, extract it then use it's features as input to product_knowledge_base_retriever as query."
         )
         user_content = f"QUESTION: {cleaned}"
         if history_snippet:

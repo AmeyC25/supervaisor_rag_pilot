@@ -43,6 +43,7 @@ def llm_generate(
     stream_callback: Optional[Callable[[Any], None]] = None,
     conversation_turns: Optional[List[Any]] = None,
     request_id: Optional[str] = None,
+    use_ollama: bool = True,
 ) -> Tuple[str, float, float]:
     """Simple streaming generation (text+audio when supported)."""
     t0 = time.perf_counter()
@@ -50,7 +51,7 @@ def llm_generate(
     first_token_latency: Optional[float] = None
 
     # If using Ollama (gpt-oss*) or OpenAI is unavailable, stream directly from Ollama
-    if model.startswith("gpt-oss") or openai_client is None:
+    if use_ollama or openai_client is None:
         messages = build_conversation_messages(system, prompt, conversation_turns)
         for delta in run_ollama_chat_stream(
             model,
