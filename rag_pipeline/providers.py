@@ -115,4 +115,43 @@ def run_ollama_chat(
         return _run_with_fresh_loop()
 
 
-__all__ = ["openai_client", "run_ollama_chat"]
+def run_ollama_chat_stream(
+    model: str,
+    messages: list,
+    *,
+    temperature: float = 0.0,
+    num_predict: int = 128,
+    timeout: float = 12.0,
+    options: dict | None = None,
+):
+    """
+    Blocking stream generator for Ollama chat responses (yields text deltas).
+    Uses synchronous client to avoid event-loop juggling.
+    """
+    opts = {"temperature": temperature, "num_predict": num_predict}
+    if options:
+        opts.update(options)
+
+    try:
+        client = ollama.Client(host=OLLAMA_HOST)
+        stream = client.chat(
+            model=model,
+            messages=messages,
+            options=opts,
+            stream=True,
+        )
+        for chunk in stream:
+            try:
+                msg = chunk.get("message") or {}
+                delta = msg.get("content") or ""
+                if delta:
+                    yield delta
+            except Exception:
+                logger.debug("ollama_stream_chunk_error", exc_info=True)
+                continue
+    except Exception as exc:
+        logger.warning("ollama_chat_stream_failed model=%s error=%s", model, exc)
+        return
+
+
+__all__ = ["openai_client", "run_ollama_chat", "run_ollama_chat_stream"]

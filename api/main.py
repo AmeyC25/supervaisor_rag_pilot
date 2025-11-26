@@ -50,7 +50,7 @@ from .session_manager import SessionStore
 from tts_stt.chunker import SentenceChunker
 # from tts_stt.stt import stt_function
 from tts_stt.transcript_fixing import fix_transcript, fix_transcript_audio
-from tts_stt.kokoro_tts import kokoro_tts_wav_bytes, chunk_bytes
+from tts_stt.kokoro_tts import kokoro_tts_wav_bytes, chunk_bytes, KokoroStreamer
 
 from .helpers import kokoro_readiness_check, pcm16le_to_wav_bytes
 
@@ -604,6 +604,8 @@ async def websocket_endpoint(websocket: WebSocket):
     cancel_tts_event = asyncio.Event()                             # UI-only signal to cancel ongoing TTS/audio
     stop_event = asyncio.Event()
     tts_active = asyncio.Event()
+    current_ks: Optional[KokoroStreamer] = None
+    last_transcription_start_ts: Optional[float] = None
 
     # Interruption generation token + lock + current turn task
     generation = 0
@@ -612,11 +614,14 @@ async def websocket_endpoint(websocket: WebSocket):
 
     async def bump_generation(reason: str):
         """Invalidate all in-flight streams & cancel current turn."""
-        nonlocal generation, current_turn_task
+        nonlocal generation, current_turn_task, current_ks
         async with gen_lock:
             generation += 1
             logger.info("barge_in: bump_generation -> %s (gen=%d)", reason, generation)
             cancel_tts_event.set()
+            if current_ks:
+                with contextlib.suppress(Exception):
+                    current_ks.cancel()
             if current_turn_task and not current_turn_task.done():
                 current_turn_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
@@ -645,7 +650,12 @@ async def websocket_endpoint(websocket: WebSocket):
     async def llm_worker_main():
         logger.info("llm_worker.start")
 
-        async def handle_turn(user_text: str, wav_bytes: bytes | None, transcription_done_at: float | None = None):
+        async def handle_turn(
+            user_text: str,
+            wav_bytes: bytes | None,
+            transcription_done_at: float | None = None,
+            transcription_start_at: float | None = None,
+        ):
             nonlocal generation
             # capture generation for this turn
             async with gen_lock:
@@ -674,6 +684,30 @@ async def websocket_endpoint(websocket: WebSocket):
             ttft_trigger = False
             first_audio_trigger = False
             audio_seen = False
+            ks = KokoroStreamer(
+                stream_callback=lambda pkt: loop.call_soon_threadsafe(
+                    asyncio.create_task,
+                    send_json_safe(
+                        websocket,
+                        {"type": "audio_chunk", "data": pkt["audio"]},
+                        ws_send_lock,
+                        logger,
+                    ),
+                ),
+                voice="af_kore",
+                lang_code="a",
+                min_chars=200,
+                max_wait_ms=700,
+                chunk_bytes_sz=48_000,
+                label=f"turn.{turn_id}",
+                transcription_start_ts=transcription_start_at or transcription_done_at,
+                on_first_audio=lambda ts: _mark_first_audio(ts),
+                on_ttfa_ms=lambda ms: logger.info("metrics.kokoro_ttfa_ms turn_id=%s kokoro_ttfa_ms=%.1f", turn_id, ms),
+                on_tta_from_transcription_ms=lambda ms: logger.info(
+                    "metrics.kokoro_tta_from_transcription_ms turn_id=%s tta_ms=%.1f", turn_id, ms
+                ),
+            )
+            current_ks = ks
 
             def _mark_first_audio(now: float) -> None:
                 """Record first-audio timing and emit metrics."""
@@ -702,6 +736,10 @@ async def websocket_endpoint(websocket: WebSocket):
                     if isinstance(evt, dict) and "audio" in evt:
                         if cancel_tts_event.is_set() or is_stale():
                             return
+                        try:
+                            ks.cancel()
+                        except Exception:
+                            pass
                         _mark_first_audio(time.perf_counter())
                         b64 = evt["audio"]
                         loop.call_soon_threadsafe(
@@ -718,6 +756,11 @@ async def websocket_endpoint(websocket: WebSocket):
                         # push token; consumer will chunk
                         if not is_stale():
                             loop.call_soon_threadsafe(token_q.put_nowait, evt)
+                        try:
+                            ks.feed_text(evt)
+                            ks.maybe_time_flush()
+                        except Exception:
+                            logger.exception("kokoro_streamer.feed_text failed")
                 except Exception as e:
                     logger.warning("stream_cb.error turn_id=%s err=%s", turn_id, e)
 
@@ -804,6 +847,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     await token_q.put(STREAM_END)
                 with contextlib.suppress(Exception):
                     await chunk_task
+                with contextlib.suppress(Exception):
+                    ks.flush()
+                current_ks = None
 
                 tts_active.clear()
 
@@ -823,9 +869,11 @@ async def websocket_endpoint(websocket: WebSocket):
                 break
 
             transcription_done_at = None
+            transcription_start_at = None
             if isinstance(transcript_item, dict):
                 transcript = (transcript_item.get("text") or "").strip()
                 transcription_done_at = transcript_item.get("transcription_done_at")
+                transcription_start_at = transcript_item.get("transcription_start_at")
             else:
                 transcript = str(transcript_item).strip()
 
@@ -843,13 +891,16 @@ async def websocket_endpoint(websocket: WebSocket):
 
             # start new turn
             nonlocal current_turn_task
-            current_turn_task = asyncio.create_task(handle_turn(transcript, wav_bytes, transcription_done_at))
+            current_turn_task = asyncio.create_task(
+                handle_turn(transcript, wav_bytes, transcription_done_at, transcription_start_at)
+            )
 
         logger.info("llm_worker.stop")
 
     # ---------- Worker 2: Event sender ----------
     async def event_sender():
         logger.info("event_sender.start")
+        nonlocal last_transcription_start_ts
         while not stop_event.is_set():
             evt = await events_q.get()
             if evt is None:
@@ -868,6 +919,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 continue
 
             if etype == "recording_stop":
+                last_transcription_start_ts = time.perf_counter()
                 # finalize utterance audio
                 try:
                     async with _pcm_lock:
@@ -903,7 +955,11 @@ async def websocket_endpoint(websocket: WebSocket):
                             )
                             await q_put_or_drop(
                                 transcripts_q,
-                                {"text": transcript_text, "transcription_done_at": transcription_done_at},
+                                {
+                                    "text": transcript_text,
+                                    "transcription_done_at": transcription_done_at,
+                                    "transcription_start_at": last_transcription_start_ts,
+                                },
                                 "transcripts",
                                 logger,
                             )
@@ -1013,7 +1069,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             )
                             await bump_generation("text_query")
                             with contextlib.suppress(asyncio.QueueFull):
-                                transcripts_q.put_nowait({"text": text, "transcription_done_at": None})
+                                transcripts_q.put_nowait({"text": text, "transcription_done_at": None, "transcription_start_at": None})
                             with contextlib.suppress(Exception):
                                 await utterance_audio_q.put(b"")
                         continue

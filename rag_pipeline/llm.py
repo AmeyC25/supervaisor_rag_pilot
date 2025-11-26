@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -13,7 +14,7 @@ from .config import (
     MODEL_FAST_CLASSIFIER,
     MODEL_TOOL,
 )
-from .providers import openai_client
+from .providers import openai_client, run_ollama_chat, run_ollama_chat_stream
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,26 @@ def llm_generate(
     t0 = time.perf_counter()
     answer_parts: List[str] = []
     first_token_latency: Optional[float] = None
+
+    # If using Ollama (gpt-oss*) or OpenAI is unavailable, stream directly from Ollama
+    if model.startswith("gpt-oss") or openai_client is None:
+        messages = build_conversation_messages(system, prompt, conversation_turns)
+        for delta in run_ollama_chat_stream(
+            model,
+            messages,
+            temperature=0.2 if is_main_llm else 0.3,
+            num_predict=512,
+            timeout=12.0,
+        ):
+            if not delta:
+                continue
+            if first_token_latency is None:
+                first_token_latency = time.perf_counter() - t0
+            answer_parts.append(delta)
+            if stream_callback:
+                stream_callback(delta)
+        total_elapsed = time.perf_counter() - t0
+        return "".join(answer_parts).strip(), total_elapsed, first_token_latency or total_elapsed
 
     if openai_client is None:
         logger.warning("req_id=%s openai_client unavailable", request_id)
