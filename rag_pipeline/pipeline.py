@@ -3452,6 +3452,19 @@ class EnhancedPipeline:
                 break
         return list(reversed(queries))
 
+    def _recent_conversation(self, max_turns: int = 8, truncate: int = 160) -> str:
+        """Format recent user/assistant turns for prompting (latest first)."""
+        lines: List[str] = []
+        for turn in reversed(self.memory.conversation_history[-max_turns:]):
+            role = turn.get("role")
+            if role not in {"user", "assistant"}:
+                continue
+            text = (turn.get("text") or "").strip()
+            if truncate and len(text) > truncate:
+                text = text[:truncate] + "..."
+            lines.append(f"{role}: {text}")
+        return "\n".join(lines)
+
     def _recent_recommendations_fallback(self, limit: int = 10) -> List[Dict[str, Any]]:
         deduped: List[Dict[str, Any]] = []
         seen: set[str] = set()
@@ -3528,6 +3541,7 @@ class EnhancedPipeline:
         self.memory.append_user(base_category, user_q, None)
         rag_history_context = self._rag_history_for_prompt()
         user_query_history = self._recent_user_queries(limit=len(self.recent_rag_results))
+        recent_conversation = self._recent_conversation(max_turns=8)
 
         # Combined routing: chit-chat OR tool parameters
         is_chitchat, tool_params, router_ms, router_label = self._route_chitchat_or_tool_params(
@@ -3558,6 +3572,9 @@ class EnhancedPipeline:
                 "If appropriate, politely ask if they'd like help finding a product or recommendation. Remain professional and avoid broad small talk."
             )
             answer_tokens: List[str] = []
+            chitchat_prompt = user_q
+            if recent_conversation:
+                chitchat_prompt = f"{user_q}\n\nRecent conversation (latest first):\n{recent_conversation}"
 
             def emit(evt: Any) -> None:
                 if isinstance(evt, str):
@@ -3569,7 +3586,7 @@ class EnhancedPipeline:
             answer, total_latency, first_latency = llm_generate(
                 MODEL_AUDIO,
                 system,
-                user_q,
+                chitchat_prompt,
                 max_tokens=120,
                 is_main_llm=False,
                 stream_callback=emit,
@@ -3712,9 +3729,12 @@ class EnhancedPipeline:
         system = (
             f"Beauty Voice assistant. You have {len(recommendations)} products from search. "
             "Respond in natural speech in at most 2 concise sentences, be conversational. No follow-up questions. Do not list products in your response, they are being shown already."
-            "If asked about ratings or reviews, let the user know those details will be shown on their screen now and ignore products you received."
+            "If asked about ratings or reviews/influencer/ugc, let the user know those details will be shown on their screen now and ignore products you received."
         )
-        prompt = f"{user_q}\n\nProducts:\n{product_context}" if product_context else user_q
+        base_prompt = user_q
+        if recent_conversation:
+            base_prompt = f"{user_q}\n\nRecent conversation (latest first):\n{recent_conversation}"
+        prompt = f"{base_prompt}\n\nProducts:\n{product_context}" if product_context else base_prompt
 
         llm_start = time.perf_counter()
         answer_tokens: List[str] = []
