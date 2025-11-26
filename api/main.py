@@ -599,7 +599,7 @@ async def websocket_endpoint(websocket: WebSocket):
     # ---- Per-connection state ----
     messages = [{"role": "system", "content": "CanvasAgent session"}]
     ws_send_lock = asyncio.Lock()
-    transcripts_q: asyncio.Queue[str] = asyncio.Queue(maxsize=4)   # user utterances
+    transcripts_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=4)   # user utterances + metadata
     events_q: asyncio.Queue[dict] = asyncio.Queue(maxsize=128)     # VAD/recorder events
     cancel_tts_event = asyncio.Event()                             # UI-only signal to cancel ongoing TTS/audio
     stop_event = asyncio.Event()
@@ -645,7 +645,7 @@ async def websocket_endpoint(websocket: WebSocket):
     async def llm_worker_main():
         logger.info("llm_worker.start")
 
-        async def handle_turn(user_text: str, wav_bytes: bytes | None):
+        async def handle_turn(user_text: str, wav_bytes: bytes | None, transcription_done_at: float | None = None):
             nonlocal generation
             # capture generation for this turn
             async with gen_lock:
@@ -670,25 +670,39 @@ async def websocket_endpoint(websocket: WebSocket):
 
             ttft_ms: Optional[int] = None
             first_audio_ms: Optional[int] = None
+            first_audio_since_transcription_ms: Optional[int] = None
             ttft_trigger = False
             first_audio_trigger = False
             audio_seen = False
 
+            def _mark_first_audio(now: float) -> None:
+                """Record first-audio timing and emit metrics."""
+                nonlocal first_audio_ms, first_audio_since_transcription_ms, first_audio_trigger, audio_seen
+                if first_audio_trigger:
+                    return
+                first_audio_trigger = True
+                audio_seen = True
+                first_audio_ms = int((now - t0) * 1000)
+                if transcription_done_at is not None:
+                    first_audio_since_transcription_ms = int((now - transcription_done_at) * 1000)
+                    logger.info(
+                        "metrics.first_audio_since_transcription_ms turn_id=%s latency_ms=%d",
+                        turn_id,
+                        first_audio_since_transcription_ms,
+                    )
+                logger.info("metrics.first_audio_ms turn_id=%s=%d", turn_id, first_audio_ms)
+                tts_active.set()
+
             # stream callback from RAG pipeline
             def _stream_cb(evt: Any) -> None:
-                nonlocal ttft_ms, ttft_trigger, first_audio_ms, first_audio_trigger, audio_seen
+                nonlocal ttft_ms, ttft_trigger, audio_seen
                 if is_stale():
                     return  # discard late output
                 try:
                     if isinstance(evt, dict) and "audio" in evt:
                         if cancel_tts_event.is_set() or is_stale():
                             return
-                        audio_seen = True
-                        if not first_audio_trigger:
-                            first_audio_trigger = True
-                            first_audio_ms = int((time.perf_counter() - t0) * 1000)
-                            logger.info("metrics.first_audio_ms turn_id=%s=%d", turn_id, first_audio_ms)
-                            tts_active.set()
+                        _mark_first_audio(time.perf_counter())
                         b64 = evt["audio"]
                         loop.call_soon_threadsafe(
                             asyncio.create_task,
@@ -765,10 +779,10 @@ async def websocket_endpoint(websocket: WebSocket):
                             functools.partial(kokoro_tts_wav_bytes, speak_text, voice="af_kore", lang_code="a")
                         )
                         if wav_bytes_kokoro and not is_stale():
-                            tts_active.set()
                             for part in chunk_bytes(wav_bytes_kokoro, sz=48_000):
                                 if is_stale() or cancel_tts_event.is_set():
                                     break
+                                _mark_first_audio(time.perf_counter())
                                 b64 = base64.b64encode(part).decode("ascii")
                                 ok = await send_json_safe(websocket, {"type": "audio_chunk", "data": b64}, ws_send_lock, logger)
                                 if not ok:
@@ -804,10 +818,17 @@ async def websocket_endpoint(websocket: WebSocket):
 
         # consume transcripts
         while not stop_event.is_set():
-            transcript = await transcripts_q.get()
-            if transcript is None:
+            transcript_item = await transcripts_q.get()
+            if transcript_item is None:
                 break
-            transcript = transcript.strip()
+
+            transcription_done_at = None
+            if isinstance(transcript_item, dict):
+                transcript = (transcript_item.get("text") or "").strip()
+                transcription_done_at = transcript_item.get("transcription_done_at")
+            else:
+                transcript = str(transcript_item).strip()
+
             if not transcript:
                 continue
 
@@ -822,7 +843,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
             # start new turn
             nonlocal current_turn_task
-            current_turn_task = asyncio.create_task(handle_turn(transcript, wav_bytes))
+            current_turn_task = asyncio.create_task(handle_turn(transcript, wav_bytes, transcription_done_at))
 
         logger.info("llm_worker.stop")
 
@@ -871,6 +892,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             transcript_text = await eleven_transcribe_wav(wav_bytes)
 
                         if transcript_text:
+                            transcription_done_at = time.perf_counter()
                             event_logger.log_transcription(
                                 session_id,
                                 transcript_text,
@@ -879,7 +901,12 @@ async def websocket_endpoint(websocket: WebSocket):
                                     "stt_backend": stt_to_use,
                                 },
                             )
-                            await q_put_or_drop(transcripts_q, transcript_text, "transcripts", logger)
+                            await q_put_or_drop(
+                                transcripts_q,
+                                {"text": transcript_text, "transcription_done_at": transcription_done_at},
+                                "transcripts",
+                                logger,
+                            )
                             await q_put_or_drop(events_q, {"type": "fullSentence", "data": transcript_text}, "events", logger)
                 except Exception:
                     logger.exception("switchable_stt.failed")
@@ -986,7 +1013,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             )
                             await bump_generation("text_query")
                             with contextlib.suppress(asyncio.QueueFull):
-                                transcripts_q.put_nowait(text)
+                                transcripts_q.put_nowait({"text": text, "transcription_done_at": None})
                             with contextlib.suppress(Exception):
                                 await utterance_audio_q.put(b"")
                         continue

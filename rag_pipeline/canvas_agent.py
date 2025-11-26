@@ -294,6 +294,7 @@ def generate_canvas_spec(
             messages=messages,
             # CHANGED: Increased max_tokens to prevent truncation
             max_completion_tokens=2000,
+            reasoning_effort="low",
             # temperature=0.1,
             response_format={"type": "json_object"},
         )

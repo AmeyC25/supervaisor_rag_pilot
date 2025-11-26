@@ -3313,8 +3313,7 @@ class EnhancedPipeline:
             "You route a beauty shopping assistant. "
             "If the message is pure chit-chat/greeting/smalltalk and does NOT need product help, respond EXACTLY with the single word 'Chitchat'. "
             "Otherwise respond ONLY with JSON containing the parameters for the `product_knowledge_base_retriever` tool. "
-            "JSON keys: `query` (string or array of strings for each product/item to search) and optional `category_hint` "
-            "(general|haircare|makeup|skincare|fragrance). "
+            "JSON keys: `query` (string or array of strings for each product/item to search) "
             "Re-use recent items from RAG_HISTORY when the user says 'this', 'it', or similar. No extra text."
         )
         user_content = f"QUESTION: {cleaned}"
@@ -3348,7 +3347,7 @@ class EnhancedPipeline:
         if isinstance(parsed, dict):
             params: Dict[str, Any] = {}
             query_val = parsed.get("query") or parsed.get("queries") or parsed.get("search_query")
-            category_hint = parsed.get("category_hint") or parsed.get("category")
+            # category_hint = parsed.get("category_hint") or parsed.get("category")
 
             queries: List[str] = []
             if isinstance(query_val, str):
@@ -3360,8 +3359,8 @@ class EnhancedPipeline:
                 queries = [cleaned]
 
             params["query"] = queries
-            if category_hint:
-                params["category_hint"] = str(category_hint).strip()
+            # if category_hint:
+            #     params["category_hint"] = str(category_hint).strip()
 
             return False, params, elapsed_ms, normalized
 
@@ -3659,10 +3658,9 @@ class EnhancedPipeline:
             product_context = "\n".join(product_list)
 
         system = (
-            f"Beauty assistant. You have {len(recommendations)} products from search. "
-            "Respond naturally in at most 2 concise sentences. No follow-up questions. Act as if you conversing with a human. "
-            "If asked about ratings or reviews, let the user know those details are on their screen and highlight the top item's rating if available. "
-            "Do not claim ratings/reviews are missing if products are shown."
+            f"Beauty Voice assistant. You have {len(recommendations)} products from search. "
+            "Respond in natural speech in at most 2 concise sentences, be conversational. No follow-up questions. Do not list products in your response, they are being shown already."
+            "If asked about ratings or reviews, let the user know those details will be shown on their screen now and ignore products you received."
         )
         prompt = f"{user_q}\n\nProducts:\n{product_context}" if product_context else user_q
 
@@ -3679,7 +3677,7 @@ class EnhancedPipeline:
             MODEL_AUDIO,
             system,
             prompt,
-            max_tokens=400,
+            max_tokens=600,
             is_main_llm=True,
             stream_callback=emit,
             conversation_turns=None,
