@@ -13,8 +13,8 @@ MODEL_TOOL = "gpt-4o"  # text-only/tool routing
 MODEL_AUDIO = "gpt-4o-audio-preview"  # final streaming model
 MODEL_MAIN = MODEL_AUDIO
 MODEL_SUMMARY = MODEL_SMALL
-MODEL_CHITCHAT_CLASSIFIER = os.getenv("MODEL_CHITCHAT_CLASSIFIER", "qwen2.5:7b-instruct")
-MODEL_QWEN_ROUTER = os.getenv("MODEL_QWEN_ROUTER", "qwen2.5:7b-instruct")
+MODEL_CHITCHAT_CLASSIFIER = os.getenv("MODEL_CHITCHAT_CLASSIFIER", "gpt-oss:20b")
+MODEL_QWEN_ROUTER = os.getenv("MODEL_QWEN_ROUTER", "gpt-oss:20b")
 QWEN_CHITCHAT_TIMEOUT = float(os.getenv("QWEN_CHITCHAT_TIMEOUT", "0.2"))
 QWEN_ROUTER_TIMEOUT = float(os.getenv("QWEN_ROUTER_TIMEOUT", "3"))
 

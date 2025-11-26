@@ -61,7 +61,7 @@ def run_ollama_chat(
                         model=model,
                         messages=messages,
                         options=opts,
-                        think=False,
+                        think="low",
                         format=format,
                         stream=False,
                     ),
