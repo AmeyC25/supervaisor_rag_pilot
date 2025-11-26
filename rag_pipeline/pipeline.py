@@ -3372,15 +3372,40 @@ class EnhancedPipeline:
         recommendations: List[Dict[str, Any]],
         category_hint: Optional[str],
     ) -> None:
-        if not recommendations:
+        slim_recs = self._slim_recommendations_for_history(recommendations)
+        if not slim_recs:
             return
         payload = {
             "queries": queries,
             "category": self._category_for_memory(category_hint) or "general",
-            "recommendations": recommendations,
+            "recommendations": slim_recs,
             "timestamp": time.time(),
         }
         self.recent_rag_results.append(payload)
+
+    @staticmethod
+    def _slim_recommendations_for_history(
+        recommendations: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """
+        Trim recommendation payloads before storing in rag history to avoid
+        retaining large product blobs.
+        """
+        slimmed: List[Dict[str, Any]] = []
+        for rec in recommendations:
+            if not isinstance(rec, dict):
+                continue
+            features = rec.get("features") or []
+            if isinstance(features, str):
+                features = [features]
+            slimmed.append(
+                {
+                    "title": rec.get("title") or rec.get("name"),
+                    "sku": rec.get("sku") or rec.get("id") or rec.get("product_id"),
+                    "features": features,
+                }
+            )
+        return slimmed
 
     def _rag_history_for_prompt(self) -> List[Dict[str, Any]]:
         history: List[Dict[str, Any]] = []
@@ -3389,12 +3414,11 @@ class EnhancedPipeline:
             for prod in entry.get("recommendations", [])[:3]:
                 if not isinstance(prod, dict):
                     continue
+                features = prod.get("features") or []
                 recs.append({
                     "sku": prod.get("sku"),
                     "title": prod.get("title") or prod.get("name"),
-                    "brand": prod.get("brand"),
-                    "rating": prod.get("rating"),
-                    "price": prod.get("price"),
+                    "features": features,
                 })
             history.append({
                 "queries": entry.get("queries", []),
@@ -3411,7 +3435,9 @@ class EnhancedPipeline:
                 if not isinstance(prod, dict):
                     continue
                 sku = str(prod.get("sku") or prod.get("id") or prod.get("product_id") or "").strip().lower()
-                key = sku or f"{str(prod.get('brand') or '').lower()}::{str(prod.get('title') or prod.get('name') or '').lower()}"
+                title_key = str(prod.get("title") or prod.get("name") or "").strip().lower()
+                feature_key = "::".join((prod.get("features") or [])[:2]) if isinstance(prod.get("features"), list) else ""
+                key = sku or f"{title_key}::{feature_key}"
                 if key in seen:
                     continue
                 seen.add(key)
