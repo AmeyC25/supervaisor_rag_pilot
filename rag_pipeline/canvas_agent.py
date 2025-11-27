@@ -6,8 +6,9 @@ This module translates the logic from the TypeScript canvasAgent.ts file.
 import json
 from typing import Any, Dict, List, Optional
 
-from .providers import openai_client
-from .config import MODEL_MAIN
+from .providers import openai_client, run_ollama_chat
+from .config import MODEL_CANVAS
+
 
 def build_canvas_prompt(
     store_json: Dict[str, Any],
@@ -164,18 +165,27 @@ def generate_canvas_spec(
     ]
 
     try:
-        # Use gpt-4o instead of gpt-4o-audio-preview for canvas (faster, no audio needed)
-        response = openai_client.chat.completions.create(
-            model="gpt-5-nano",  # Use regular gpt-4o for canvas generation
-            messages=messages,
-            # CHANGED: Increased max_tokens to prevent truncation
-            max_completion_tokens=2000,
-            reasoning_effort="low",
-            # temperature=0.1,
-            response_format={"type": "json_object"},
-        )
-        content = response.choices[0].message.content
-        
+        if MODEL_CANVAS.startswith("gpt-4" or MODEL_CANVAS.startswith("gpt-5")):
+            # Use gpt-4o instead of gpt-4o-audio-preview for canvas (faster, no audio needed)
+            response = openai_client.chat.completions.create(
+                model=MODEL_CANVAS,  
+                messages=messages,
+                # CHANGED: Increased max_tokens to prevent truncation
+                max_completion_tokens=2000,
+                reasoning_effort="low",
+                # temperature=0.1,
+                response_format={"type": "json_object"},
+            )
+            content = response.choices[0].message.content
+        else:
+            # run_ollama_chat
+            content = run_ollama_chat(
+                model=MODEL_CANVAS,
+                messages=messages,
+                temperature=0.1,
+                num_predict=2000,
+                timeout=10.0,
+            )
         print(f"Canvas spec from llm: {content}")
         if content:
             if content.strip().startswith("```json"):
