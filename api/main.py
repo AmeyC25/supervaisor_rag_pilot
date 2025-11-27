@@ -814,25 +814,6 @@ async def websocket_endpoint(websocket: WebSocket):
                 if speak_text and not is_stale():
                     await send_json_safe(websocket, {"type": "text_chunk", "data": speak_text}, ws_send_lock, logger)
 
-                # Fallback TTS (Kokoro) if no streaming audio came from pipeline
-                if speak_text and not audio_seen and not is_stale():
-                    try:
-                        wav_bytes_kokoro = await loop.run_in_executor(
-                            None,
-                            functools.partial(kokoro_tts_wav_bytes, speak_text, voice="af_kore", lang_code="a")
-                        )
-                        if wav_bytes_kokoro and not is_stale():
-                            for part in chunk_wav_to_pcm_chunks(wav_bytes_kokoro, sz=48_000):
-                                if is_stale() or cancel_tts_event.is_set():
-                                    break
-                                _mark_first_audio(time.perf_counter())
-                                b64 = base64.b64encode(part).decode("ascii")
-                                ok = await send_json_safe(websocket, {"type": "audio_chunk", "data": b64}, ws_send_lock, logger)
-                                if not ok:
-                                    break
-                    except Exception:
-                        logger.exception("kokoro_tts_fallback.failed")
-
                 completed_normally = True
 
             except asyncio.CancelledError:
