@@ -30,7 +30,7 @@ from .config import (
     PIPELINE_LOG_LEVEL,
     MODEL_ROUTER,
     QWEN_CHITCHAT_TIMEOUT,
-    QWEN_ROUTER_TIMEOUT,
+    ROUTER_TIMEOUT,
 )
 from .index import Doc, EnhancedVectorIndex
 from .knowledge import load_product_docs_from_json
@@ -3340,7 +3340,7 @@ class EnhancedPipeline:
             ],
             temperature=0.0,
             num_predict=160,
-            timeout=max(QWEN_ROUTER_TIMEOUT, QWEN_CHITCHAT_TIMEOUT),
+            timeout=max(ROUTER_TIMEOUT, QWEN_CHITCHAT_TIMEOUT),
         )
         elapsed_ms = (time.perf_counter() - start) * 1000
         if not raw:
