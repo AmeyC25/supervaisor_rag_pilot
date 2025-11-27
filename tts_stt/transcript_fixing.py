@@ -1,17 +1,17 @@
 import json
 from pathlib import Path
-path = Path("product.json")
-# with open("product.json", "r") as f:
-text = path.read_text(encoding="utf-8").strip()
-# data = 
-ENTITY_LIST = [i["title"] for i in json.loads(text)["products"]]
-
 import base64, mimetypes, os
 from pathlib import Path
 from typing import Iterable
 import time
 from openai import OpenAI
 import requests
+
+path = Path("product.json")
+# with open("product.json", "r") as f:
+text = path.read_text(encoding="utf-8").strip()
+# data = 
+ENTITY_LIST = [i["title"] for i in json.loads(text)["products"]]
 
 # Point the OpenAI SDK to your local OpenAI-compatible server (e.g., vLLM) on :8000
 VLLM_BASE_URL = os.getenv("VLLM_BASE_URL", "http://127.0.0.1:8000/v1")
