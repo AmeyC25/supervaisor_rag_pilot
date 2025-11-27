@@ -18,7 +18,7 @@ MODEL_ROUTER = os.getenv("MODEL_ROUTER", "gpt-oss:20b")
 # MODEL_CANVAS = os.getenv("MODEL_CANVAS", "gpt-5-nano")
 MODEL_CANVAS = os.getenv("MODEL_CANVAS", "gpt-oss:20b")
 QWEN_CHITCHAT_TIMEOUT = float(os.getenv("QWEN_CHITCHAT_TIMEOUT", "0.2"))
-QWEN_ROUTER_TIMEOUT = float(os.getenv("QWEN_ROUTER_TIMEOUT", "3"))
+ROUTER_TIMEOUT = float(os.getenv("ROUTER_TIMEOUT", "3"))
 
 # Memory and context management
 MAX_PROMPT_TOKENS = 4096
@@ -47,7 +47,7 @@ __all__ = [
     "MODEL_CHITCHAT_CLASSIFIER",
     "MODEL_ROUTER",
     "QWEN_CHITCHAT_TIMEOUT",
-    "QWEN_ROUTER_TIMEOUT",
+    "ROUTER_TIMEOUT",
     "MAX_PROMPT_TOKENS",
     "SUMMARIZE_THRESHOLD_TOKENS",
     "RAW_TURNS_KEPT",
