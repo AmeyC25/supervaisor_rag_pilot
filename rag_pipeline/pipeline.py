@@ -28,7 +28,7 @@ from .config import (
     TOPK_PASSAGES,
     TOPK_RETRIEVE,
     PIPELINE_LOG_LEVEL,
-    MODEL_QWEN_ROUTER,
+    MODEL_ROUTER,
     QWEN_CHITCHAT_TIMEOUT,
     QWEN_ROUTER_TIMEOUT,
 )
@@ -3332,7 +3332,7 @@ class EnhancedPipeline:
             user_content += f"\nRECENT_USER_QUERIES: {user_query_snippet}"
 
         raw = run_ollama_chat(
-            MODEL_QWEN_ROUTER,
+            MODEL_ROUTER,
             [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user_content},
