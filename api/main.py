@@ -1,34 +1,32 @@
 from __future__ import annotations
 import os
 import io
-import re
 import csv
 
 import time
 import uuid
 import json
-import base64
 import functools  # For running sync code in executor
 
+import math
 import threading
 import contextlib
-from typing import Optional, List, Dict, Any, TypedDict
+from typing import Optional, Any, TypedDict
 from datetime import datetime
 import numpy as np
-from huggingface_hub import login
 import logging
 import asyncio
 
 from io import BytesIO
 from elevenlabs.client import ElevenLabs  # NEW: ElevenLabs client
 
-from scipy.signal import resample  # For resampling
+from scipy.signal import resample_poly  # For resampling
 # pip install soundfile
 from RealtimeSTT import AudioToTextRecorder  # still used for VAD/segmentation only
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse, PlainTextResponse, FileResponse
+from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
 from starlette.websockets import WebSocketState
 
 from dotenv import load_dotenv
@@ -49,22 +47,17 @@ from .session_manager import SessionStore
 
 from tts_stt.chunker import SentenceChunker
 
-from tts_stt.transcript_fixing import fix_transcript, fix_transcript_audio
-from tts_stt.kokoro_tts import kokoro_tts_wav_bytes, chunk_wav_to_pcm_chunks, KokoroStreamer
+from tts_stt.kokoro_tts import KokoroStreamer
 
 from .helpers import kokoro_readiness_check, pcm16le_to_wav_bytes
-
-import traceback
-
-##
-import wave
 
 # ===== NEW: Parakeet / NeMo imports =====
 import torch
 import torchaudio
 import nemo.collections.asr as nemo_asr
 
-##
+if not logging.getLogger().handlers:
+    logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("voice-server")
 state = AppState()
 
@@ -182,25 +175,9 @@ app.add_middleware(
     allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"]
 )
 
-logger = logging.getLogger("voice-server")
-if not logger.handlers:
-    logging.basicConfig(level=logging.INFO)
-
-MIN_WAV_BYTES = 44  # WAV header size
-
-def _valid_wav(b: bytes) -> bool:
-    return bool(b) and len(b) > MIN_WAV_BYTES
-
-
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
-TURN_TIMEOUT_SEC = 60
-
-def _trim_messages(messages: list, max_len: int = 40) -> None:
-    if len(messages) > max_len:
-        del messages[:-max_len]
-
 async def send_json_safe(ws: WebSocket, payload: dict, lock: asyncio.Lock, logger: logging.Logger) -> bool:
     if ws.client_state != WebSocketState.CONNECTED:
         return False
@@ -224,9 +201,12 @@ def decode_and_resample(audio_data: bytes, original_sample_rate: int, target_sam
     if original_sample_rate == target_sample_rate:
         return audio_data
     try:
-        audio_np = np.frombuffer(audio_data, dtype=np.int16).astype(np.float32)
-        num_target_samples = int(len(audio_np) * target_sample_rate / original_sample_rate)
-        resampled_audio = resample(audio_np, num_target_samples)
+        audio_np = np.frombuffer(audio_data, dtype=np.int16)
+        # use polyphase filtering for speed/quality; reduce to simplest ratio to avoid giant up/down factors
+        gcd = math.gcd(original_sample_rate, target_sample_rate) or 1
+        up = target_sample_rate // gcd
+        down = original_sample_rate // gcd
+        resampled_audio = resample_poly(audio_np, up, down)
         resampled_audio = np.clip(np.round(resampled_audio), -32768, 32767).astype(np.int16)
         return resampled_audio.tobytes()
     except Exception as e:
