@@ -5,40 +5,33 @@ import logging
 import os
 import re
 import time
-from collections import deque
+from collections import deque, OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple, Set, Sequence
+import copy
 
 import numpy as np
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-
-from enhanced_knowledge_base import ProductDoc, create_comprehensive_knowledge_base
-from .llm import llm_generate_with_tools, llm_generate
+from .llm import llm_generate
 from .cache import SemanticCache
 from .config import (
     MODEL_EMBED,
     MODEL_MAIN,
     MODEL_AUDIO,
-    MODEL_TOOL,
-    MODEL_SMALL,
-    RAW_TURNS_KEPT,
-    SUMMARIZE_THRESHOLD_TOKENS,
-    TOPK_PASSAGES,
     TOPK_RETRIEVE,
     PIPELINE_LOG_LEVEL,
     MODEL_ROUTER,
     QWEN_CHITCHAT_TIMEOUT,
     ROUTER_TIMEOUT,
+    HISTORY_QUEUE_LENGTH,
 )
 from .index import Doc, EnhancedVectorIndex
 from .knowledge import load_product_docs_from_json
 # LLM functions - direct OpenAI calls are used in handle_simple_parallel
 from .local_embeddings import embed_text
 from .memory import CachedToolContext, Memory
-from .performance import performance_profiler
-from .prompts import build_professional_answer_prompt, get_professional_system_prompt, get_llm_first_system_prompt
 from .providers import openai_client, run_ollama_chat
 from .semantic import classify_category_nlp, classify_intent
 from .tools import tool_executor, tool_registry
@@ -316,7 +309,9 @@ class EnhancedPipeline:
         self.memory = memory
         self.hybrid_session_id: Optional[str] = None
         self._fallback_session_id = f"pipeline-{id(self)}"
-        self.recent_rag_results: deque = deque(maxlen=8)
+        self.history_queue_length = max(1, int(HISTORY_QUEUE_LENGTH))
+        self.recent_rag_results: deque = deque(maxlen=self.history_queue_length)
+        self.rag_query_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         # Load store_json once
         try:
             with open(os.path.join(os.path.dirname(__file__), "..", "product.json"), "r", encoding="utf-8") as f:
@@ -3306,14 +3301,14 @@ class EnhancedPipeline:
         history_snippet = ""
         if rag_history:
             try:
-                history_snippet = json.dumps(rag_history[-8:], ensure_ascii=False)
+                history_snippet = json.dumps(rag_history[-self.history_queue_length :], ensure_ascii=False)
             except Exception:
                 history_snippet = ""
 
         user_query_snippet = ""
         if user_query_history:
             try:
-                limit = max(len(self.recent_rag_results), 8)
+                limit = max(len(self.recent_rag_results), self.history_queue_length)
                 user_query_snippet = json.dumps(user_query_history[-limit:], ensure_ascii=False)
             except Exception:
                 user_query_snippet = ""
@@ -3395,6 +3390,55 @@ class EnhancedPipeline:
         }
         self.recent_rag_results.append(payload)
 
+    def _rag_cache_key(self, queries: Sequence[str], category_hint: Optional[str]) -> Optional[str]:
+        if not queries:
+            return None
+        normalized_queries = [str(q).strip() for q in queries if str(q).strip()]
+        if not normalized_queries:
+            return None
+        payload = {"queries": normalized_queries, "category_hint": category_hint or ""}
+        try:
+            return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            return "|".join(normalized_queries)
+
+    def _get_cached_rag_result(self, cache_key: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not cache_key:
+            return None
+        entry = self.rag_query_cache.get(cache_key)
+        if not entry:
+            return None
+        self.rag_query_cache.move_to_end(cache_key)
+        try:
+            recs = copy.deepcopy(entry.get("recommendations") or [])
+            per_query_results = copy.deepcopy(entry.get("per_query_results") or [])
+        except Exception:
+            recs = entry.get("recommendations") or []
+            per_query_results = entry.get("per_query_results") or []
+        return {"recommendations": recs, "per_query_results": per_query_results}
+
+    def _set_cached_rag_result(
+        self,
+        cache_key: Optional[str],
+        recommendations: List[Dict[str, Any]],
+        per_query_results: List[Dict[str, Any]],
+    ) -> None:
+        if not cache_key or not recommendations:
+            return
+        try:
+            recs = copy.deepcopy(recommendations)
+            per_query = copy.deepcopy(per_query_results)
+        except Exception:
+            recs = list(recommendations)
+            per_query = list(per_query_results)
+        self.rag_query_cache[cache_key] = {
+            "recommendations": recs,
+            "per_query_results": per_query,
+        }
+        self.rag_query_cache.move_to_end(cache_key)
+        while len(self.rag_query_cache) > self.history_queue_length:
+            self.rag_query_cache.popitem(last=False)
+
     @staticmethod
     def _slim_recommendations_for_history(
         recommendations: List[Dict[str, Any]]
@@ -3439,8 +3483,10 @@ class EnhancedPipeline:
             })
         return history
 
-    def _recent_user_queries(self, limit: int = 8) -> List[str]:
+    def _recent_user_queries(self, limit: Optional[int] = None) -> List[str]:
         """Return the most recent user queries (oldest -> newest) up to limit."""
+        if limit is None:
+            limit = self.history_queue_length
         queries: List[str] = []
         for turn in reversed(self.memory.conversation_history):
             if turn.get("role") != "user":
@@ -3453,8 +3499,10 @@ class EnhancedPipeline:
                 break
         return list(reversed(queries))
 
-    def _recent_conversation(self, max_turns: int = 8, truncate: int = 160) -> str:
+    def _recent_conversation(self, max_turns: Optional[int] = None, truncate: int = 160) -> str:
         """Format recent user/assistant turns for prompting (latest first)."""
+        if max_turns is None:
+            max_turns = self.history_queue_length
         lines: List[str] = []
         for turn in reversed(self.memory.conversation_history[-max_turns:]):
             role = turn.get("role")
@@ -3541,8 +3589,8 @@ class EnhancedPipeline:
         base_category = self.memory.get_last_user_category() or "general"
         self.memory.append_user(base_category, user_q, None)
         rag_history_context = self._rag_history_for_prompt()
-        user_query_history = self._recent_user_queries(limit=len(self.recent_rag_results))
-        recent_conversation = self._recent_conversation(max_turns=8)
+        user_query_history = self._recent_user_queries(limit=self.history_queue_length)
+        recent_conversation = self._recent_conversation(max_turns=self.history_queue_length)
 
         # Combined routing: chit-chat OR tool parameters
         is_chitchat, tool_params, router_ms, router_label = self._route_chitchat_or_tool_params(
@@ -3660,23 +3708,48 @@ class EnhancedPipeline:
         recommendations: List[Dict[str, Any]] = []
         per_query_results: List[Dict[str, Any]] = []
         queries_used: List[str] = list(queries_for_tool)
+        cache_key = self._rag_cache_key(queries_for_tool, category_hint_norm)
+        cache_hit = False
 
-        tool = tool_registry.get_tool("product_knowledge_base_retriever")
-        if tool:
-            exec_result = tool_executor.execute_tool(
-                tool,
-                tool_payload,
-                session_id=session_key,
+        cached_payload = self._get_cached_rag_result(cache_key)
+        if cached_payload:
+            cache_hit = True
+            recommendations = cached_payload.get("recommendations", [])
+            per_query_results = cached_payload.get("per_query_results", [])
+            timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
+            logger.info(
+                "req_id=%s event=rag_cache_hit queries=%s category_hint=%s",
+                request_id,
+                queries_for_tool,
+                category_hint_norm,
             )
-            if exec_result.get("success"):
-                payload = exec_result.get("result", {}) or {}
-                recs = payload.get("recommendations", [])
-                if isinstance(recs, list):
-                    recommendations.extend(recs)
-                per_query_results.extend(payload.get("per_query_results") or [])
-        timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
+            self._log_stage(
+                session_key,
+                "rag_cache",
+                "hit",
+                {
+                    "request_id": request_id,
+                    "queries": queries_for_tool,
+                    "category_hint": category_hint_norm,
+                },
+            )
+        else:
+            tool = tool_registry.get_tool("product_knowledge_base_retriever")
+            if tool:
+                exec_result = tool_executor.execute_tool(
+                    tool,
+                    tool_payload,
+                    session_id=session_key,
+                )
+                if exec_result.get("success"):
+                    payload = exec_result.get("result", {}) or {}
+                    recs = payload.get("recommendations", [])
+                    if isinstance(recs, list):
+                        recommendations.extend(recs)
+                    per_query_results.extend(payload.get("per_query_results") or [])
+            timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
 
-        if not recommendations:
+        if not cache_hit and not recommendations:
             recommendations = self._recent_recommendations_fallback(limit=10)
 
         # Deduplicate recommendations
@@ -3693,6 +3766,27 @@ class EnhancedPipeline:
                 seen_keys.add(key)
                 deduped_recs.append(prod)
             recommendations = deduped_recs
+        if not cache_hit:
+            self._set_cached_rag_result(cache_key, recommendations, per_query_results)
+            if recommendations:
+                logger.info(
+                    "req_id=%s event=rag_cache_store queries=%s category_hint=%s size=%d",
+                    request_id,
+                    queries_for_tool,
+                    category_hint_norm,
+                    len(self.rag_query_cache),
+                )
+                self._log_stage(
+                    session_key,
+                    "rag_cache",
+                    "store",
+                    {
+                        "request_id": request_id,
+                        "queries": queries_for_tool,
+                        "category_hint": category_hint_norm,
+                        "cache_size": len(self.rag_query_cache),
+                    },
+                )
 
         category = self._category_for_memory(category_hint_norm) if category_hint_norm else base_category
         if recommendations:
@@ -3712,7 +3806,7 @@ class EnhancedPipeline:
                         user_q,
                         q_emb.tolist(),
                         recommendations,
-                        max_entries=4,
+                        max_entries=self.history_queue_length,
                     )
             except Exception as exc:
                 logger.debug("req_id=%s store_tool_context_failed error=%s", request_id, exc)
