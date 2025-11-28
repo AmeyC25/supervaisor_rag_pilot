@@ -681,6 +681,7 @@ class EnhancedPipeline:
             "If the message is greeting/smalltalk and does NOT need shopping help, set decision='chitchat'. "
             "If the user references a previously shown product (match by SKU/title in CONTEXT), include those SKUs in `history_skus` and prefer tool `product_detail_refetch` for them. "
             "If a new search is needed, use tool `product_knowledge_base_retriever` with `query` (string or array). "
+            "If the user asks for similar products to X and X exists in RECENT TOOL CONTEXT/RAG_HISTORY, build the tool query from X's FEATURES/attributes to find similar items; if X is not found, use the literal product name X as the query. "
             "If context already covers the follow-up, return decision `use_history` and no tool. "
             "If user wants old + new (e.g., compare), return decision `history_and_tool` and provide tool params for the NEW search; include history_skus for the old items. "
             "Return STRICT JSON: {\"decision\":\"use_history|call_tool|history_and_tool|chitchat\",\"tool\":\"product_detail_refetch|product_knowledge_base_retriever\",\"parameters\":{},\"history_skus\":[],\"reason\":\"short\"}. "
