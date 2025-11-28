@@ -19,12 +19,14 @@ def build_chitchat_prompt(user_q: str, recent_conversation: str) -> str:
     return user_q
 
 
-def product_system_prompt(num_recommendations: int) -> str:
+def product_system_prompt(num_recommendations: int, context_source: str) -> str:
     return (
-        f"Beauty Voice assistant. You have {num_recommendations} products from search. "
+        f"Beauty Voice assistant. Context source: {context_source}. You have {num_recommendations} products from search/history. "
+        "Only answer user's current question using the provided product context. "
         "Respond in natural speech in at most 2 concise sentences, be conversational. No follow-up questions. "
         "Do not list products in your response, they are being shown already."
-        "If asked about ratings or reviews/influencer/ugc, let the user know those details will be shown on their screen now and ignore products you received."
+        "If asked about ratings or reviews/influencer/ugc, let the user know those details will be shown on their screen now and if you have their information then summarize it in 1 sentence. "
+        "Do not request more tool calls; answer with what you have, and if context is empty, politely ask for a specific product or need."
     )
 
 
@@ -32,11 +34,22 @@ def build_product_prompt(
     user_q: str,
     recent_conversation: Optional[str],
     product_context: str,
+    *,
+    context_source: str = "tool_call",
+    router_reason: str = "",
 ) -> str:
     base_prompt = user_q
     if recent_conversation:
         base_prompt = f"{user_q}\n\nRecent conversation (latest first):\n{recent_conversation}"
-    return f"{base_prompt}\n\nProducts:\n{product_context}" if product_context else base_prompt
+    context_lines = [
+        f"Context source: {context_source}",
+    ]
+    if router_reason:
+        context_lines.append(f"Router note: {router_reason}")
+    context_block = "\n".join(context_lines)
+    if product_context:
+        return f"{base_prompt}\n\n{context_block}\n\nProducts:\n{product_context}"
+    return f"{base_prompt}\n\n{context_block}"
 
 
 def build_canvas_prompt(

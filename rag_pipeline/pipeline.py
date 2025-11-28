@@ -31,10 +31,10 @@ from .utils import cosine
 from .recommendation_system import ProductRecommendationSystem
 from .canvas_agent import generate_canvas_spec
 from .prompts import (
-    build_chitchat_prompt,
     build_product_prompt,
-    chitchat_system_prompt,
+    build_chitchat_prompt,
     product_system_prompt,
+    chitchat_system_prompt,
 )
 from telemetry.event_logger import event_logger
 from .pipeline_constants import DIRECT_MATCH_HIGH_SCORE, PRODUCTS_FILE
@@ -42,7 +42,6 @@ from .pipeline_helpers import (
     rag_history_for_prompt,
     recent_conversation,
     recent_recommendations_fallback,
-    recent_user_queries,
     recommendation_key,
     slim_recommendations_for_history,
 )
@@ -621,50 +620,78 @@ class EnhancedPipeline:
 
         return "\n".join(lines)
 
-    def _route_chitchat_or_tool_params(
+    def _route_tool_or_history(
         self,
         user_q: str,
         rag_history: List[Dict[str, Any]],
-        user_query_history: List[str],
+        tool_contexts: List[Any],
+        recent_conversation_text: str,
         request_id: str,
-    ) -> Tuple[bool, Dict[str, Any], float, str]:
+    ) -> Tuple[str, Dict[str, Any], float, str]:
         """
-        Single-call router: detect chit-chat or return tool parameters.
-        Returns (is_chitchat, tool_params, elapsed_ms, raw_label).
+        Decide whether to reuse history, chit-chat, call a tool, or combine history + tool.
+        Returns (decision, payload, elapsed_ms, raw_response).
+        decision: "use_history" | "call_tool" | "history_and_tool" | "chitchat"
+        payload: {"tool": <name>, "parameters": {...}, "reason": "...", "history_skus": [...]} when applicable.
         """
         start = time.perf_counter()
         cleaned = (user_q or "").strip()
+        default_payload: Dict[str, Any] = {
+            "decision": "call_tool",
+            "tool": "product_knowledge_base_retriever",
+            "parameters": {"query": [cleaned] if cleaned else []},
+            "reason": "fallback_default",
+        }
         if not cleaned:
-            return False, {"query": []}, 0.0, "empty"
+            return "call_tool", default_payload, 0.0, "empty"
 
-        history_snippet = ""
-        if rag_history:
+        # Summarize prior tool contexts for the router
+        context_items: List[Dict[str, Any]] = []
+        for ctx in tool_contexts[: self.history_queue_length]:
             try:
-                history_snippet = json.dumps(rag_history[-self.history_queue_length :], ensure_ascii=False)
+                top_products = []
+                for prod in (getattr(ctx, "recommendations", None) or [])[:3]:
+                    top_products.append(
+                        {
+                            "sku": prod.get("sku") or prod.get("id") or prod.get("product_id"),
+                            "title": prod.get("title") or prod.get("name"),
+                            "brand": prod.get("brand"),
+                            "category": prod.get("category"),
+                        }
+                    )
+                context_items.append(
+                    {
+                        "category": getattr(ctx, "category", None),
+                        "query": getattr(ctx, "query", None),
+                        "top_products": top_products,
+                    }
+                )
             except Exception:
-                history_snippet = ""
+                continue
 
-        user_query_snippet = ""
-        if user_query_history:
-            try:
-                limit = max(len(self.recent_rag_results), self.history_queue_length)
-                user_query_snippet = json.dumps(user_query_history[-limit:], ensure_ascii=False)
-            except Exception:
-                user_query_snippet = ""
+        router_context = {
+            "recent_tool_contexts": context_items,
+            "rag_history": rag_history[-self.history_queue_length :],
+            "recent_conversation": recent_conversation_text,
+        }
 
         system = (
-            "You route a beauty shopping assistant. "
-            "If the message is pure chit-chat/greeting/smalltalk and does NOT need product help, respond EXACTLY with the single word 'Chitchat'. "
-            "Otherwise respond ONLY with JSON containing the parameters for the `product_knowledge_base_retriever` tool. "
-            "JSON keys: `query` (string or array of strings for each product/item to search). "
-            "Use RECENT_USER_QUERIES and RAG_HISTORY to resolve pronouns or references like 'both', 'compare them', or 'the first one', and include multiple queries when appropriate. No extra text."
-            "if user asks for show me similar products to 'X', X could be in RAG_HISTORY or RECENT_USER_QUERIES, extract it then use it's features as input to product_knowledge_base_retriever as query, if not found, just use the product name 'X' as query."
+            "You are the routing model for a beauty shopping assistant. "
+            "Decide if the assistant can answer using RECENT TOOL CONTEXT alone, needs a RAG tool call, needs BOTH history + tool (e.g., compare old vs new), or is just chit-chat/smalltalk. "
+            "If the message is greeting/smalltalk and does NOT need shopping help, set decision='chitchat'. "
+            "If the user references a previously shown product (match by SKU/title in CONTEXT), include those SKUs in `history_skus` and prefer tool `product_detail_refetch` for them. "
+            "If a new search is needed, use tool `product_knowledge_base_retriever` with `query` (string or array). "
+            "If context already covers the follow-up, return decision `use_history` and no tool. "
+            "If user wants old + new (e.g., compare), return decision `history_and_tool` and provide tool params for the NEW search; include history_skus for the old items. "
+            "Return STRICT JSON: {\"decision\":\"use_history|call_tool|history_and_tool|chitchat\",\"tool\":\"product_detail_refetch|product_knowledge_base_retriever\",\"parameters\":{},\"history_skus\":[],\"reason\":\"short\"}. "
+            "Do not ask clarifying questions."
         )
-        user_content = f"QUESTION: {cleaned}"
-        if history_snippet:
-            user_content += f"\nRAG_HISTORY: {history_snippet}"
-        if user_query_snippet:
-            user_content += f"\nRECENT_USER_QUERIES: {user_query_snippet}"
+        try:
+            router_payload = json.dumps(router_context, ensure_ascii=False)
+        except Exception:
+            router_payload = "{}"
+
+        user_content = f"QUESTION: {cleaned}\nCONTEXT: {router_payload}"
 
         raw = run_ollama_chat(
             MODEL_ROUTER,
@@ -673,16 +700,19 @@ class EnhancedPipeline:
                 {"role": "user", "content": user_content},
             ],
             temperature=0.0,
-            num_predict=160,
+            num_predict=200,
             timeout=max(ROUTER_TIMEOUT, QWEN_CHITCHAT_TIMEOUT),
+            format="json",
         )
         elapsed_ms = (time.perf_counter() - start) * 1000
         if not raw:
-            return False, {"query": [cleaned]}, elapsed_ms, "empty_response"
+            return default_payload["decision"], default_payload, elapsed_ms, "empty_response"
 
         normalized = raw.strip()
-        if normalized.lower().startswith("chitchat"):
-            return True, {}, elapsed_ms, normalized
+        if normalized.startswith("```"):
+            normalized = normalized.strip("`").strip()
+            if normalized.lower().startswith("json"):
+                normalized = normalized[4:].strip()
 
         parsed: Dict[str, Any] = {}
         try:
@@ -690,27 +720,35 @@ class EnhancedPipeline:
         except Exception:
             parsed = {}
 
-        if isinstance(parsed, dict):
-            params: Dict[str, Any] = {}
-            query_val = parsed.get("query") or parsed.get("queries") or parsed.get("search_query")
-            # category_hint = parsed.get("category_hint") or parsed.get("category")
+        if not isinstance(parsed, dict):
+            return default_payload["decision"], default_payload, elapsed_ms, normalized
 
-            queries: List[str] = []
-            if isinstance(query_val, str):
-                queries = [query_val]
-            elif isinstance(query_val, (list, tuple)):
-                queries = [str(q).strip() for q in query_val if str(q).strip()]
+        decision = parsed.get("decision") or parsed.get("mode") or "call_tool"
+        decision = decision.lower().strip()
+        if decision not in {"use_history", "call_tool", "history_and_tool", "chitchat"}:
+            decision = "call_tool"
 
-            if not queries:
-                queries = [cleaned]
+        payload = {
+            "tool": parsed.get("tool") or parsed.get("name"),
+            "parameters": parsed.get("parameters") or parsed.get("params") or {},
+            "reason": parsed.get("reason") or parsed.get("rationale") or parsed.get("comment"),
+            "history_skus": parsed.get("history_skus") or parsed.get("history_products") or [],
+            "decision": decision,
+        }
 
-            params["query"] = queries
-            # if category_hint:
-            #     params["category_hint"] = str(category_hint).strip()
+        if decision in {"use_history", "chitchat"}:
+            payload["tool"] = None
+            payload["parameters"] = {}
+        elif decision == "history_and_tool":
+            if not payload.get("tool"):
+                payload["tool"] = "product_knowledge_base_retriever"
+                payload.setdefault("parameters", {"query": [cleaned]})
+        elif decision == "call_tool" and not payload.get("tool"):
+            payload["tool"] = "product_knowledge_base_retriever"
+            if not payload.get("parameters"):
+                payload["parameters"] = {"query": [cleaned]}
 
-            return False, params, elapsed_ms, normalized
-
-        return False, {"query": [cleaned]}, elapsed_ms, normalized
+        return decision, payload, elapsed_ms, normalized
 
     def _record_rag_snapshot(
         self,
@@ -778,6 +816,19 @@ class EnhancedPipeline:
         while len(self.rag_query_cache) > self.history_queue_length:
             self.rag_query_cache.popitem(last=False)
 
+    def _latest_tool_context(self, category_hint: Optional[str]) -> Optional[Any]:
+        """Return the most recent cached tool context, prioritizing the hinted category."""
+        ctx = self.memory.get_latest_tool_context(self._category_for_memory(category_hint))
+        if ctx:
+            return ctx
+        all_ctx = self.memory.get_all_recent_tool_contexts()
+        if not all_ctx:
+            return None
+        try:
+            return max(all_ctx, key=lambda c: getattr(c, "timestamp", 0.0))
+        except Exception:
+            return all_ctx[0]
+
     def handle(
         self,
         user_q: str,
@@ -811,12 +862,12 @@ class EnhancedPipeline:
         session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        SIMPLE PARALLEL ARCHITECTURE (Qwen-driven routing, no LLM tool calls)
+        SIMPLE PARALLEL ARCHITECTURE (Router decides history reuse vs tool call)
 
         Flow:
-        1. Single Qwen (Ollama) call routes chit-chat vs tool params for product_knowledge_base_retriever
-        2. If tools needed, execute single RAG tool call
-        3. Final response via MODEL_AUDIO (OpenAI) using retrieved products; canvas uses latest RAG + history
+        1. Routing model decides if history is sufficient or a tool is required
+        2. Execute tool (RAG search or SKU refetch) if requested, otherwise reuse history context
+        3. Final response via MODEL_AUDIO using routed context; canvas uses latest RAG + history
         """
         timings: Dict[str, float] = {}
         t_start = time.perf_counter()
@@ -834,38 +885,49 @@ class EnhancedPipeline:
         base_category = self.memory.get_last_user_category() or "general"
         self.memory.append_user(base_category, user_q, None)
         rag_history_context = rag_history_for_prompt(self.recent_rag_results)
-        user_query_history = recent_user_queries(self.memory, self.history_queue_length)
         recent_conv_text = recent_conversation(self.memory, self.history_queue_length)
+        tool_contexts = self.memory.get_recent_tool_contexts(base_category) or self.memory.get_all_recent_tool_contexts()
 
-        # Combined routing: chit-chat OR tool parameters
-        is_chitchat, tool_params, router_ms, router_label = self._route_chitchat_or_tool_params(
-            user_q, rag_history_context, user_query_history, request_id
+        decision, route_payload, router_ms, router_label = self._route_tool_or_history(
+            user_q, rag_history_context, tool_contexts, recent_conv_text, request_id
         )
         timings["router_ms"] = router_ms
         logger.info(
-            "req_id=%s event=combined_router is_chitchat=%r router_label=%r",
+            "req_id=%s event=decision_router decision=%s router_label=%r",
             request_id,
-            is_chitchat,
+            decision,
             router_label,
         )
         logger.debug("req_id=%s router_latency_ms=%.1f label=%s", request_id, router_ms, router_label)
         self._log_stage(
             session_key,
             "intent_router",
-            "combined_router",
+            "decision_router",
             {
                 "request_id": request_id,
-                "is_chitchat": is_chitchat,
                 "router_label": router_label,
-                "tool_params": tool_params,
+                "decision": decision,
+                "route_payload": route_payload,
             },
         )
-        if is_chitchat:
-            system = chitchat_system_prompt()
-            answer_tokens: List[str] = []
-            chitchat_prompt = build_chitchat_prompt(user_q, recent_conv_text)
+        router_reason = route_payload.get("reason") if isinstance(route_payload, dict) else ""
+        recommendations: List[Dict[str, Any]] = []
+        per_query_results: List[Dict[str, Any]] = []
+        queries_used: List[str] = []
+        tools_used: List[str] = []
+        tool_results: List[Dict[str, Any]] = []
+        context_source = "tool_call"
+        cache_hit = False
+        category_hint_norm: Optional[str] = None
+        category = base_category
 
-            def emit(evt: Any) -> None:
+        if decision == "chitchat":
+            context_source = "conversation"
+            system = chitchat_system_prompt()
+            chitchat_prompt = build_chitchat_prompt(user_q, recent_conv_text)
+            answer_tokens: List[str] = []
+
+            def emit_cc(evt: Any) -> None:
                 if isinstance(evt, str):
                     answer_tokens.append(evt)
                 if stream_callback:
@@ -878,7 +940,7 @@ class EnhancedPipeline:
                 chitchat_prompt,
                 max_tokens=120,
                 is_main_llm=False,
-                stream_callback=emit,
+                stream_callback=emit_cc,
                 request_id=request_id,
             )
             timings["llm_first_token_ms"] = (first_latency or 0.0) * 1000
@@ -914,83 +976,220 @@ class EnhancedPipeline:
                 "timings_ms": timings,
                 "context_inherited": False,
                 "recent_category": base_category,
-                "nlp_metrics": {"method": "simple_parallel_chitchat", "router_label": router_label},
+                "nlp_metrics": {
+                    "method": "simple_parallel_llm_tools",
+                    "router_label": router_label,
+                    "router_decision": decision,
+                    "router_reason": router_reason,
+                    "context_source": context_source,
+                },
                 "tools_used": [],
                 "tool_results": [],
                 "answer_stream": answer_tokens or [answer],
                 "canvas_spec": None,
                 "architecture": "simple_parallel",
+                "context_source": context_source,
             }
 
-        # Step 1: derive tool payload from router output
-        raw_query_val = tool_params.get("query") if isinstance(tool_params, dict) else None
-        category_hint = None
-        if isinstance(tool_params, dict):
-            category_hint = tool_params.get("category_hint")
-            if raw_query_val is None:
-                raw_query_val = tool_params.get("queries")
+        history_skus: List[str] = []
+        if decision in {"use_history", "history_and_tool"}:
+            ctx = self._latest_tool_context(base_category)
+            if ctx:
+                recommendations = copy.deepcopy(getattr(ctx, "recommendations", []) or [])
+                queries_used = [getattr(ctx, "query", "")]
+                category = self._category_for_memory(getattr(ctx, "category", None)) or base_category
+                context_source = "history" if decision == "use_history" else "history_plus_tool"
+                logger.info("req_id=%s using_history_context category=%s", request_id, category)
+            else:
+                # fall back to tool call only if no history
+                if decision == "use_history":
+                    decision = "call_tool"
+                    route_payload = {
+                        "tool": "product_knowledge_base_retriever",
+                        "parameters": {"query": [user_q]},
+                        "reason": "no_history_available",
+                    }
+            if isinstance(route_payload, dict):
+                hs = route_payload.get("history_skus") or []
+                if isinstance(hs, list):
+                    history_skus = [str(x).strip() for x in hs if str(x).strip()]
+            # If router didn't pass SKUs, derive from history recommendations
+            if not history_skus and recommendations:
+                for prod in recommendations[:2]:
+                    sku = prod.get("sku") or prod.get("id") or prod.get("product_id")
+                    if sku:
+                        history_skus.append(str(sku).strip())
 
-        queries_for_tool: List[str] = []
-        if isinstance(raw_query_val, str) and raw_query_val.strip():
-            queries_for_tool = [raw_query_val.strip()]
-        elif isinstance(raw_query_val, (list, tuple)):
-            queries_for_tool = [str(q).strip() for q in raw_query_val if str(q).strip()]
+        if decision in {"call_tool", "history_and_tool"}:
+            tool_name = ""
+            tool_params: Dict[str, Any] = {}
+            if isinstance(route_payload, dict):
+                tool_name = route_payload.get("tool") or ""
+                tool_params = route_payload.get("parameters") or {}
+            tool_name = tool_name or "product_knowledge_base_retriever"
 
-        if not queries_for_tool:
-            queries_for_tool = [user_q]
-        category_hint_norm = self._normalize_category_key(category_hint) if category_hint else None
-        tool_payload: Dict[str, Any] = {"query": queries_for_tool}
-        if category_hint_norm:
-            tool_payload["category_hint"] = category_hint_norm
+            tool_exec_start = time.perf_counter()
 
-        # Step 2: Single RAG tool call (accepts list or string)
-        tool_exec_start = time.perf_counter()
-        recommendations: List[Dict[str, Any]] = []
-        per_query_results: List[Dict[str, Any]] = []
-        queries_used: List[str] = list(queries_for_tool)
-        cache_key = self._rag_cache_key(queries_for_tool, category_hint_norm)
-        cache_hit = False
+            refetched_skus: List[str] = []
 
-        cached_payload = self._get_cached_rag_result(cache_key)
-        if cached_payload:
-            cache_hit = True
-            recommendations = cached_payload.get("recommendations", [])
-            per_query_results = cached_payload.get("per_query_results", [])
-            timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
-            logger.info(
-                "req_id=%s event=rag_cache_hit queries=%s category_hint=%s",
-                request_id,
-                queries_for_tool,
-                category_hint_norm,
-            )
-            self._log_stage(
-                session_key,
-                "rag_cache",
-                "hit",
-                {
-                    "request_id": request_id,
-                    "queries": queries_for_tool,
-                    "category_hint": category_hint_norm,
-                },
-            )
-        else:
-            tool = tool_registry.get_tool("product_knowledge_base_retriever")
-            if tool:
-                exec_result = tool_executor.execute_tool(
-                    tool,
-                    tool_payload,
-                    session_id=session_key,
-                )
-                if exec_result.get("success"):
-                    payload = exec_result.get("result", {}) or {}
-                    recs = payload.get("recommendations", [])
-                    if isinstance(recs, list):
-                        recommendations.extend(recs)
-                    per_query_results.extend(payload.get("per_query_results") or [])
-            timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
+            if tool_name == "product_detail_refetch":
+                sku_val = tool_params.get("sku") if isinstance(tool_params, dict) else None
+                if not sku_val and isinstance(tool_params, dict):
+                    for key in ("SKU", "id", "product_id"):
+                        if key in tool_params:
+                            sku_val = tool_params.get(key)
+                            break
+                if not sku_val:
+                    tool_name = "product_knowledge_base_retriever"
+                    tool_params = {"query": [user_q]}
+                else:
+                    tool = tool_registry.get_tool("product_detail_refetch")
+                    if tool:
+                        exec_result = tool_executor.execute_tool(tool, {"sku": str(sku_val)}, session_id=session_key)
+                        tool_results.append(exec_result)
+                        tools_used.append(tool.name)
+                        if exec_result.get("success"):
+                            payload = exec_result.get("result", {}) or {}
+                            recs = payload.get("recommendations", [])
+                            if isinstance(recs, list):
+                                recommendations.extend(recs)
+                            per_query_results.extend(payload.get("per_query_results") or [])
+                            queries_used = [f"sku:{sku_val}"]
+                            category = self._category_for_memory(
+                                (recs[0].get("category") if recs else None) or base_category
+                            ) or base_category
+                            refetched_skus.append(str(sku_val))
+                    timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
+            elif history_skus:
+                # If we have history SKUs and not explicitly calling detail refetch, refresh them
+                for sku_val in history_skus[:2]:
+                    tool = tool_registry.get_tool("product_detail_refetch")
+                    if not tool:
+                        break
+                    exec_result = tool_executor.execute_tool(tool, {"sku": str(sku_val)}, session_id=session_key)
+                    tool_results.append(exec_result)
+                    tools_used.append(tool.name)
+                    if exec_result.get("success"):
+                        payload = exec_result.get("result", {}) or {}
+                        recs = payload.get("recommendations", [])
+                        if isinstance(recs, list):
+                            recommendations.extend(recs)
+                        per_query_results.extend(payload.get("per_query_results") or [])
+                        refetched_skus.append(str(sku_val))
 
-        if not cache_hit and not recommendations:
-            recommendations = recent_recommendations_fallback(self.recent_rag_results, limit=10)
+            if tool_name == "product_knowledge_base_retriever":
+                raw_query_val = tool_params.get("query") if isinstance(tool_params, dict) else None
+                category_hint = None
+                if isinstance(tool_params, dict):
+                    if raw_query_val is None:
+                        raw_query_val = tool_params.get("queries") or tool_params.get("search_query")
+                    category_hint = tool_params.get("category_hint") or tool_params.get("category")
+                category_hint_norm = self._normalize_category_key(category_hint) if category_hint else None
+
+                queries_for_tool: List[str] = []
+                if isinstance(raw_query_val, str) and raw_query_val.strip():
+                    queries_for_tool = [raw_query_val.strip()]
+                elif isinstance(raw_query_val, (list, tuple)):
+                    queries_for_tool = [str(q).strip() for q in raw_query_val if str(q).strip()]
+
+                if not queries_for_tool:
+                    queries_for_tool = [user_q]
+                tool_payload: Dict[str, Any] = {"query": queries_for_tool}
+                if category_hint_norm:
+                    tool_payload["category_hint"] = category_hint_norm
+
+                cache_key = self._rag_cache_key(queries_for_tool, category_hint_norm)
+                cached_payload = self._get_cached_rag_result(cache_key)
+                if cached_payload:
+                    cache_hit = True
+                    recommendations = cached_payload.get("recommendations", [])
+                    per_query_results = cached_payload.get("per_query_results", [])
+                    timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
+                    logger.info(
+                        "req_id=%s event=rag_cache_hit queries=%s category_hint=%s",
+                        request_id,
+                        queries_for_tool,
+                        category_hint_norm,
+                    )
+                    self._log_stage(
+                        session_key,
+                        "rag_cache",
+                        "hit",
+                        {
+                            "request_id": request_id,
+                            "queries": queries_for_tool,
+                            "category_hint": category_hint_norm,
+                        },
+                    )
+                else:
+                    tool = tool_registry.get_tool("product_knowledge_base_retriever")
+                    if tool:
+                        exec_result = tool_executor.execute_tool(
+                            tool,
+                            tool_payload,
+                            session_id=session_key,
+                        )
+                        tool_results.append(exec_result)
+                        tools_used.append(tool.name)
+                        if exec_result.get("success"):
+                            payload = exec_result.get("result", {}) or {}
+                            recs = payload.get("recommendations", [])
+                            if isinstance(recs, list):
+                                recommendations.extend(recs)
+                            per_query_results.extend(payload.get("per_query_results") or [])
+                    timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
+
+                if not cache_hit and not recommendations:
+                    recommendations = recent_recommendations_fallback(self.recent_rag_results, limit=10)
+
+                # Combine history queries (if any) with new queries
+                if queries_used:
+                    combined = list(queries_used)
+                    for q in queries_for_tool:
+                        if q not in combined:
+                            combined.append(q)
+                    queries_used = combined
+                else:
+                    queries_used = list(queries_for_tool)
+
+                if not cache_hit and not recommendations:
+                    tool = tool_registry.get_tool("product_knowledge_base_retriever")
+                    if tool:
+                        exec_result = tool_executor.execute_tool(
+                            tool,
+                            {"query": [user_q]},
+                            session_id=session_key,
+                        )
+                        tool_results.append(exec_result)
+                        tools_used.append(tool.name)
+                        if exec_result.get("success"):
+                            payload = exec_result.get("result", {}) or {}
+                            recs = payload.get("recommendations", [])
+                            if isinstance(recs, list):
+                                recommendations.extend(recs)
+                            per_query_results.extend(payload.get("per_query_results") or [])
+
+                if not cache_hit:
+                    self._set_cached_rag_result(cache_key, recommendations, per_query_results)
+                    if recommendations:
+                        logger.info(
+                            "req_id=%s event=rag_cache_store queries=%s category_hint=%s size=%d",
+                            request_id,
+                            queries_for_tool,
+                            category_hint_norm,
+                            len(self.rag_query_cache),
+                        )
+                        self._log_stage(
+                            session_key,
+                            "rag_cache",
+                            "store",
+                            {
+                                "request_id": request_id,
+                                "queries": queries_for_tool,
+                                "category_hint": category_hint_norm,
+                                "cache_size": len(self.rag_query_cache),
+                            },
+                        )
 
         # Deduplicate recommendations
         if recommendations:
@@ -1006,36 +1205,17 @@ class EnhancedPipeline:
                 seen_keys.add(key)
                 deduped_recs.append(prod)
             recommendations = deduped_recs
-        if not cache_hit:
-            self._set_cached_rag_result(cache_key, recommendations, per_query_results)
-            if recommendations:
-                logger.info(
-                    "req_id=%s event=rag_cache_store queries=%s category_hint=%s size=%d",
-                    request_id,
-                    queries_for_tool,
-                    category_hint_norm,
-                    len(self.rag_query_cache),
-                )
-                self._log_stage(
-                    session_key,
-                    "rag_cache",
-                    "store",
-                    {
-                        "request_id": request_id,
-                        "queries": queries_for_tool,
-                        "category_hint": category_hint_norm,
-                        "cache_size": len(self.rag_query_cache),
-                    },
-                )
 
-        category = self._category_for_memory(category_hint_norm) if category_hint_norm else base_category
+        if not category_hint_norm:
+            category_hint_norm = None
         if recommendations:
             inferred = recommendations[0].get("category")
             if inferred:
                 category = self._category_for_memory(inferred) or base_category
+        elif category_hint_norm:
+            category = self._category_for_memory(category_hint_norm) or base_category
 
-        # Persist tool context + rag history
-        if recommendations:
+        if recommendations and context_source != "history":
             self._record_rag_snapshot(queries_used or [user_q], recommendations, category)
             try:
                 q_emb = embed_text(user_q)
@@ -1061,8 +1241,14 @@ class EnhancedPipeline:
                 )
             product_context = "\n".join(product_list)
 
-        system = product_system_prompt(len(recommendations))
-        prompt = build_product_prompt(user_q, recent_conv_text, product_context)
+        system = product_system_prompt(len(recommendations), context_source)
+        prompt = build_product_prompt(
+            user_q,
+            recent_conv_text,
+            product_context,
+            context_source=context_source,
+            router_reason=router_reason,
+        )
 
         llm_start = time.perf_counter()
         answer_tokens: List[str] = []
@@ -1110,6 +1296,7 @@ class EnhancedPipeline:
                 "category": category,
                 "intent": "product_inquiry",
                 "per_query_results": per_query_results,
+                "context_source": context_source,
             }
             canvas_spec = generate_canvas_spec(
                 store_json=self.store_json,
@@ -1143,19 +1330,26 @@ class EnhancedPipeline:
         result = {
             "category": category,
             "intent": "product_inquiry",
-            "cached": False,
+            "cached": cache_hit or context_source == "history",
             "answer": answer,
             "spoken_response": answer,
             "recommendations": recommendations[:10],
             "timings_ms": timings,
-            "context_inherited": False,
+            "context_inherited": context_source in {"history", "history_plus_tool"} or cache_hit,
             "recent_category": category,
-            "nlp_metrics": {"method": "simple_parallel_llm_tools", "router_label": router_label},
-            "tools_used": ["product_knowledge_base_retriever"] if recommendations else [],
-            "tool_results": [],
+            "nlp_metrics": {
+                "method": "simple_parallel_llm_tools",
+                "router_label": router_label,
+                "router_decision": decision,
+                "router_reason": router_reason,
+                "context_source": context_source,
+            },
+            "tools_used": tools_used if recommendations else [],
+            "tool_results": tool_results,
             "answer_stream": answer_tokens or [answer],
             "canvas_spec": canvas_spec,
             "architecture": "simple_parallel",
+            "context_source": context_source,
         }
         self._log_stage(
             session_key,
@@ -1179,7 +1373,7 @@ class EnhancedPipeline:
             request_id,
             timings["e2e_ms"],
             timings["first_token_overall_ms"],
-            len([]),
+            len(tools_used),
         )
 
         return result
