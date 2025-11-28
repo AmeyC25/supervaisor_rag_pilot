@@ -960,19 +960,19 @@ async def websocket_endpoint(websocket: WebSocket):
         try:
             enable_rt = stt_to_use == "whisper"
             rec = AudioToTextRecorder(
-                model="base.en",
+                model="Systran/faster-whisper-large-v3",
                 device="cuda",
-                realtime_model_type="tiny.en",
+                realtime_model_type="Systran/faster-whisper-large-v3",
                 language="en",
                 enable_realtime_transcription=enable_rt,
-                use_main_model_for_realtime=False,
-                realtime_processing_pause=0.15,
-                init_realtime_after_seconds=0.2,
+                use_main_model_for_realtime=True,
+                realtime_processing_pause=0.4,
+                init_realtime_after_seconds=0.3,
                 silero_sensitivity=0.4,
-                webrtc_sensitivity=3,
-                post_speech_silence_duration=0.5,
-                min_length_of_recording=0.8,
-                min_gap_between_recordings=0.0,
+                webrtc_sensitivity=1,
+                post_speech_silence_duration=0.8,
+                min_length_of_recording=1.2,
+                min_gap_between_recordings=0.4,
                 silero_deactivity_detection=True,
                 early_transcription_on_silence=0.25,
                 use_microphone=False,
@@ -1003,9 +1003,11 @@ async def websocket_endpoint(websocket: WebSocket):
     try:
         recorder_thread = threading.Thread(target=recorder_worker, args=(loop,), daemon=True)
         recorder_thread.start()
-        if not recorder_ready.wait(timeout=5.0):
-            logger.error("Recorder failed to start")
-            raise Exception("Recorder failed")
+        if not recorder_ready.wait(timeout=20.0):
+            logger.error("Recorder failed to start within timeout")
+            stop_event.set()
+            await send_json_safe(websocket, {"type": "error", "data": "recorder_start_failed"}, ws_send_lock, logger)
+            return
 
         llm_task = asyncio.create_task(llm_worker_main())
         event_task = asyncio.create_task(event_sender())
