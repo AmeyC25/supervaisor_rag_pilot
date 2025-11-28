@@ -85,12 +85,12 @@ FastAPI service that powers a multimodal store assistant: RAG over `product.json
 
 ## Pipeline Notes (rag_pipeline)
 - Index: `EnhancedVectorIndex` builds embeddings (`MODEL_EMBED`, default `text-embedding-3-small`) from `product.json` and caches them under `cache/`.
-- Tooling: `ProductKnowledgeBaseRetriever` wraps `ProductRecommendationSystem` to fetch and dedupe product recommendations; canvas payload tool is implicit (UI spec comes from `canvas_agent.generate_canvas_spec`).
+- Tooling: `ProductKnowledgeBaseRetriever` wraps `ProductRecommendationSystem` to fetch/dedupe recs; `ProductDetailRefetch` refreshes a specific SKU when the user references prior items (comparisons/old vs new). Canvas payload tool is implicit (UI spec comes from `canvas_agent.generate_canvas_spec`).
 - Flow (`EnhancedPipeline.handle_simple_parallel`):
-  1. Route chit-chat vs product query using fast router models (`MODEL_ROUTER`, `MODEL_CHITCHAT_CLASSIFIER` via Ollama/OpenAI).
-  2. Execute a single RAG tool call (with semantic cache + dedupe) to get recommendations.
-  3. Build assistant answer with `MODEL_AUDIO` (OpenAI audio if available, otherwise Ollama text) and stream tokens.
-  4. Generate canvas spec (`MODEL_CANVAS`) to render product cards/sections.
+  1. Router (`MODEL_ROUTER`) decides `chitchat` (no tools), `use_history`, `call_tool`, or `history_and_tool` (refresh old SKUs + new search). Router can pass `history_skus` to force refetch of referenced items.
+  2. If needed, refetch history SKUs via `product_detail_refetch`, then run RAG search via `product_knowledge_base_retriever` with semantic cache + dedupe (fallback to cache/history when tools return nothing).
+  3. Build assistant answer with `MODEL_AUDIO` (OpenAI audio if available, otherwise Ollama text) using the routed context source (`conversation`, `history`, `history_plus_tool`, `tool_call`).
+  4. Generate canvas spec (`MODEL_CANVAS`) using the same context (recs, per-query results, history).
   5. Track memory, semantic cache, and telemetry per session.
 - TTS: Kokoro streamer chunks text into WAV/PCM for low latency and logs TTFA metrics; OpenAI audio chunks are also forwarded if the model supports it.
 
