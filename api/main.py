@@ -81,9 +81,17 @@ if not ELEVEN_API_KEY:
     logger.warning("ELEVENLABS_API_KEY not set; STT will fail if 'elevenlabs' is selected.")
 eleven = ElevenLabs(api_key=ELEVEN_API_KEY) if ELEVEN_API_KEY else None
 
-# ===== NEW: Parakeet config =====
-DEFAULT_STT = os.getenv("DEFAULT_STT", "parakeet").lower()  # default backend
+# ===== STT config =====
+SUPPORTED_STT = {"parakeet", "elevenlabs", "whisper"}
+
+_default_stt_env = os.getenv("DEFAULT_STT", "parakeet").lower()
+if _default_stt_env not in SUPPORTED_STT:
+    logger.warning("DEFAULT_STT '%s' not recognized; falling back to 'parakeet'", _default_stt_env)
+    DEFAULT_STT = "parakeet"
+else:
+    DEFAULT_STT = _default_stt_env
 logger.info(f"Default STT: {DEFAULT_STT}")
+
 PARAKEET_MODEL_NAME = os.getenv("PARAKEET_MODEL_NAME", "nvidia/parakeet-tdt-0.6b-v2")
 logger.info(f"Will Use Parakeet model(if needed): {PARAKEET_MODEL_NAME}")
 
@@ -133,7 +141,7 @@ class ParakeetSTT:
         return ""
 
 
-# Global Parakeet instance (lazy)
+# Global STT instances (lazy)
 PARAKEET = ParakeetSTT(PARAKEET_MODEL_NAME)
 
 
@@ -148,12 +156,12 @@ async def lifespan(app: FastAPI):
     # Session store will now create sessions with BOTH pipelines
     state.session_store = SessionStore(shared_pipeline_factory=pipeline_factory)
 
-    # Optionally preload Parakeet if default
+    # Optionally preload STT backend if default
     try:
-        if DEFAULT_STT.startswith("parakeet"):
+        if DEFAULT_STT == "parakeet":
             await PARAKEET.ensure_loaded()
     except Exception:
-        logger.exception("Parakeet preload failed; will lazy-load on first use.")
+        logger.exception("STT preload failed; will lazy-load on first use.")
 
     asyncio.get_running_loop().call_later(0.1, kokoro_readiness_check)
 
@@ -543,7 +551,7 @@ async def download_logs(
 @app.websocket("/ws/voice")
 async def websocket_endpoint(websocket: WebSocket):
     """
-    Unified voice+chat socket with switchable STT (parakeet|elevenlabs).
+    Unified voice+chat socket with switchable STT (parakeet|elevenlabs|whisper).
 
     Client can:
       1) Send BINARY audio frames
@@ -552,7 +560,7 @@ async def websocket_endpoint(websocket: WebSocket):
          - {"type":"text_query","text":"..."}        -> runs a normal turn with the given text
          - {"type":"context","text":"..."}           -> logs to memory only, sends NOTHING back
          - {"type":"cancel_tts"}                     -> barge-in: cancels current TTS/audio stream (if any)
-         - {"type":"stt_select","stt_to_use":"parakeet|elevenlabs"} -> switch STT backend live
+         - {"type":"stt_select","stt_to_use":"parakeet|elevenlabs|whisper"} -> switch STT backend live
 
     Outbound (normal turns only): "text_delta" (stream), "canvas_update", "text_chunk", "assistant_transcript", "turn_end".
     """
@@ -573,21 +581,23 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=1008)
         return
 
-    # ---- STT backend selection (query/header, default parakeet) ----
+    # ---- STT backend selection (query/header, default configurable) ----
     stt_to_use = (
         websocket.query_params.get("stt_to_use")
         or websocket.headers.get("X-STT-To-Use")
         or DEFAULT_STT
     ).strip().lower()
-    if stt_to_use not in ("parakeet", "elevenlabs"):
+    if stt_to_use not in SUPPORTED_STT:
+        stt_to_use = DEFAULT_STT
+    if stt_to_use not in SUPPORTED_STT:
         stt_to_use = "parakeet"
 
-    # Try to preload Parakeet if chosen
+    # Try to preload backend if chosen
     if stt_to_use == "parakeet":
         try:
             await PARAKEET.ensure_loaded()
         except Exception:
-            logger.exception("Parakeet ensure_loaded failed; continuing…")
+            logger.exception("Parakeet ensure_loaded failed; continuing...")
 
     event_logger.log_event(
         session_id,
@@ -606,6 +616,7 @@ async def websocket_endpoint(websocket: WebSocket):
     tts_active = asyncio.Event()
     current_ks: Optional[KokoroStreamer] = None
     last_transcription_start_ts: Optional[float] = None
+    rt_emitted_for_utterance = False  # tracks if a realtime transcript already triggered for current utterance
 
     # Interruption generation token + lock + current turn task
     generation = 0
@@ -881,7 +892,7 @@ async def websocket_endpoint(websocket: WebSocket):
     # ---------- Worker 2: Event sender ----------
     async def event_sender():
         logger.info("event_sender.start")
-        nonlocal last_transcription_start_ts
+        nonlocal last_transcription_start_ts, rt_emitted_for_utterance
         while not stop_event.is_set():
             evt = await events_q.get()
             if evt is None:
@@ -891,12 +902,42 @@ async def websocket_endpoint(websocket: WebSocket):
             if etype == "recording_start":
                 # barge-in at the first sign of new speech
                 await bump_generation("recording_start")
+                rt_emitted_for_utterance = False
+                last_transcription_start_ts = time.perf_counter()
 
                 # reset per-utterance buffer
                 async with _pcm_lock:
                     _current_pcm.clear()
 
                 await send_json_safe(websocket, {"type": "recording_start"}, ws_send_lock, logger)
+                continue
+
+            if etype == "realtime_transcript":
+                if stt_to_use == "whisper":
+                    transcript_text = (evt.get("data") or "").strip()
+                    if transcript_text and not rt_emitted_for_utterance:
+                        rt_emitted_for_utterance = True
+                        transcription_done_at = time.perf_counter()
+                        event_logger.log_transcription(
+                            session_id,
+                            transcript_text,
+                            {
+                                "input_type": "voice",
+                                "stt_backend": stt_to_use,
+                                "source": "realtime",
+                            },
+                        )
+                        await q_put_or_drop(
+                            transcripts_q,
+                            {
+                                "text": transcript_text,
+                                "transcription_done_at": transcription_done_at,
+                                "transcription_start_at": last_transcription_start_ts,
+                            },
+                            "transcripts",
+                            logger,
+                        )
+                        await q_put_or_drop(events_q, {"type": "fullSentence", "data": transcript_text, "source": "realtime"}, "events", logger)
                 continue
 
             if etype == "recording_stop":
@@ -914,6 +955,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 # ======= SWITCHABLE STT HERE =======
                 try:
+                    transcript_text = ""
                     if wav_bytes:
                         if stt_to_use == "parakeet":
                             try:
@@ -921,30 +963,43 @@ async def websocket_endpoint(websocket: WebSocket):
                             except Exception:
                                 logger.exception("Parakeet ensure_loaded failed")
                             transcript_text = await PARAKEET.transcribe_wav(wav_bytes)
+                        elif stt_to_use == "whisper":
+                            if recorder and not rt_emitted_for_utterance:
+                                try:
+                                    loop_local = asyncio.get_running_loop()
+                                    transcript_text = await loop_local.run_in_executor(
+                                        None,
+                                        functools.partial(recorder.perform_final_transcription),
+                                    )
+                                except Exception:
+                                    logger.exception("whisper_final_transcription_failed")
                         else:
                             transcript_text = await eleven_transcribe_wav(wav_bytes)
 
-                        if transcript_text:
-                            transcription_done_at = time.perf_counter()
-                            event_logger.log_transcription(
-                                session_id,
-                                transcript_text,
-                                {
-                                    "input_type": "voice",
-                                    "stt_backend": stt_to_use,
-                                },
-                            )
-                            await q_put_or_drop(
-                                transcripts_q,
-                                {
-                                    "text": transcript_text,
-                                    "transcription_done_at": transcription_done_at,
-                                    "transcription_start_at": last_transcription_start_ts,
-                                },
-                                "transcripts",
-                                logger,
-                            )
-                            await q_put_or_drop(events_q, {"type": "fullSentence", "data": transcript_text}, "events", logger)
+                    # If a realtime transcript was already pushed for whisper, skip duplicate
+                    if transcript_text and (stt_to_use != "whisper" or not rt_emitted_for_utterance):
+                        if stt_to_use == "whisper":
+                            rt_emitted_for_utterance = True
+                        transcription_done_at = time.perf_counter()
+                        event_logger.log_transcription(
+                            session_id,
+                            transcript_text,
+                            {
+                                "input_type": "voice",
+                                "stt_backend": stt_to_use,
+                            },
+                        )
+                        await q_put_or_drop(
+                            transcripts_q,
+                            {
+                                "text": transcript_text,
+                                "transcription_done_at": transcription_done_at,
+                                "transcription_start_at": last_transcription_start_ts,
+                            },
+                            "transcripts",
+                            logger,
+                        )
+                        await q_put_or_drop(events_q, {"type": "fullSentence", "data": transcript_text}, "events", logger)
                 except Exception:
                     logger.exception("switchable_stt.failed")
                 # ====================================
@@ -963,26 +1018,27 @@ async def websocket_endpoint(websocket: WebSocket):
     def recorder_worker(loop_):
         nonlocal recorder
         try:
-            
+            enable_rt = stt_to_use == "whisper"
             rec = AudioToTextRecorder(
                 model="base.en",
-                device="cpu",
+                device="cuda",
                 realtime_model_type="tiny.en",
                 language="en",
-                enable_realtime_transcription=False,
+                enable_realtime_transcription=enable_rt,
                 use_main_model_for_realtime=False,
                 realtime_processing_pause=0.15,
                 init_realtime_after_seconds=0.2,
-                silero_sensitivity=0.1,
+                silero_sensitivity=0.4,
                 webrtc_sensitivity=3,
                 post_speech_silence_duration=0.5,
                 min_length_of_recording=0.8,
-                min_gap_between_recordings=0.9,
+                min_gap_between_recordings=0.0,
                 silero_deactivity_detection=True,
                 early_transcription_on_silence=0.25,
                 use_microphone=False,
                 spinner=False,
                 on_realtime_transcription_update=None,
+                on_realtime_transcription_stabilized=None,
                 on_recording_start=lambda: asyncio.run_coroutine_threadsafe(q_put_or_drop(events_q, {"type": "recording_start"}, "events", logger), loop_),
                 on_recording_stop=lambda: asyncio.run_coroutine_threadsafe(q_put_or_drop(events_q, {"type": "recording_stop"}, "events", logger), loop_),
                 on_vad_start=lambda: asyncio.run_coroutine_threadsafe(q_put_or_drop(events_q, {"type": "vad_start"}, "events", logger), loop_),
@@ -1076,7 +1132,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     # ===== NEW: live STT switch from frontend =====
                     if pkt_type == "stt_select":
                         desired = (payload.get("stt_to_use") or "").strip().lower()
-                        if desired in ("parakeet", "elevenlabs"):
+                        if desired in SUPPORTED_STT:
                             stt_to_use = desired
                             if desired == "parakeet":
                                 with contextlib.suppress(Exception):
