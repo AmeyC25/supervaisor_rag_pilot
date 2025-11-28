@@ -3,7 +3,7 @@ import logging
 import os
 import time
 from collections import deque, OrderedDict
-from typing import Any, Callable, Dict, List, Optional, Tuple, Set, Sequence
+from typing import Any, Callable, Dict, List, Optional, Tuple, Sequence, Set
 import copy
 
 import numpy as np
@@ -30,17 +30,21 @@ from .tools import tool_executor, tool_registry
 from .utils import cosine
 from .recommendation_system import ProductRecommendationSystem
 from .canvas_agent import generate_canvas_spec
+from .prompts import (
+    build_chitchat_prompt,
+    build_product_prompt,
+    chitchat_system_prompt,
+    product_system_prompt,
+)
 from telemetry.event_logger import event_logger
-from .pipeline_constants import (
-    ACKNOWLEDGEMENT_PHRASES,
-    ACKNOWLEDGEMENT_TOKENS,
-    ALNUM_APOS_RE,
-    ALNUM_RE,
-    DIRECT_MATCH_HIGH_SCORE,
-    GENERIC_DIRECT_REQUEST_FILLERS,
-    GENERIC_PRODUCT_TOKENS,
-    NON_INFORMATIVE_TOKENS,
-    PRODUCTS_FILE,
+from .pipeline_constants import DIRECT_MATCH_HIGH_SCORE, PRODUCTS_FILE
+from .pipeline_helpers import (
+    rag_history_for_prompt,
+    recent_conversation,
+    recent_recommendations_fallback,
+    recent_user_queries,
+    recommendation_key,
+    slim_recommendations_for_history,
 )
 # Unified classifier no longer used in simple parallel architecture
 
@@ -123,26 +127,6 @@ class EnhancedPipeline:
             return 0.0
         return min(1.0, score / DIRECT_MATCH_HIGH_SCORE)
 
-    @staticmethod
-    def _recommendation_key(product: Dict[str, Any]) -> Optional[str]:
-        sku = str(
-            product.get("sku")
-            or product.get("SKU")
-            or product.get("product_id")
-            or product.get("id")
-            or ""
-        ).strip()
-        if sku:
-            return sku.lower()
-        title = str(product.get("title") or product.get("name") or "").strip().lower()
-        brand = str(product.get("brand") or "").strip().lower()
-        if title or brand:
-            return f"{brand}::{title}"
-        try:
-            return json.dumps(product, sort_keys=True)
-        except Exception:
-            return str(id(product))
-
     def _resolve_direct_product(
         self,
         signals: Dict[str, Any],
@@ -164,7 +148,7 @@ class EnhancedPipeline:
         queries.append(user_query)
 
         normalized_sku = str(sku_hint or "").strip().lower()
-        seen_queries: Set[str] = set()
+        seen_queries: set[str] = set()
 
         for raw_query in queries:
             query = (raw_query or "").strip()
@@ -225,86 +209,6 @@ class EnhancedPipeline:
                 )
         return current_category, max(confidence, metrics.get("controller_category_confidence") or 0.0)
 
-    def _looks_like_direct_product_request(self, user_q: str) -> bool:
-        if not user_q:
-            return False
-        lowered = user_q.lower()
-        triggers = [
-            "do you have",
-            "have you got",
-            "looking for",
-            "searching for",
-            "trying to find",
-            "want",
-            "need",
-            "show me",
-            "get me",
-            "find me",
-        ]
-        if not any(trigger in lowered for trigger in triggers):
-            return False
-        tokens = [tok for tok in ALNUM_RE.findall(lowered) if tok not in NON_INFORMATIVE_TOKENS]
-        if len(tokens) < 2:
-            return False
-        informative_tokens = [
-            tok
-            for tok in tokens
-            if tok not in GENERIC_PRODUCT_TOKENS and tok not in GENERIC_DIRECT_REQUEST_FILLERS
-        ]
-        return bool(informative_tokens)
-
-    def _is_detail_followup_query(self, user_q: str) -> bool:
-        if not user_q:
-            return False
-        lowered = user_q.strip().lower()
-        if not lowered:
-            return False
-        detail_keywords = [
-            "price",
-            "cost",
-            "how much",
-            "discount",
-            "sale",
-            "deal",
-            "rating",
-            "ratings",
-            "review",
-            "reviews",
-            "ingredient",
-            "ingredients",
-            "benefit",
-            "benefits",
-            "usage",
-            "use it",
-            "apply it",
-            "how to apply",
-            "how to use",
-            "size",
-            "ml",
-            "oz",
-            "available",
-            "stock",
-            "shade",
-            "color options",
-        ]
-        return any(keyword in lowered for keyword in detail_keywords)
-
-    def _is_acknowledgement(self, user_q: str) -> bool:
-        if not user_q:
-            return False
-        lowered = user_q.strip().lower()
-        if not lowered:
-            return False
-        if lowered in ACKNOWLEDGEMENT_PHRASES:
-            return True
-        tokens = ALNUM_APOS_RE.findall(lowered)
-        if not tokens:
-            return False
-        for tok in tokens:
-            if tok not in ACKNOWLEDGEMENT_TOKENS:
-                return False
-        return True
-
     def _ensure_recommendation_coverage(
         self,
         base: Sequence[Dict[str, Any]],
@@ -319,7 +223,7 @@ class EnhancedPipeline:
             for item in items:
                 if not isinstance(item, dict):
                     continue
-                key = self._recommendation_key(item)
+                key = recommendation_key(item)
                 if key is None:
                     continue
                 title_text = str(item.get("title") or item.get("name") or "").strip()
@@ -387,7 +291,7 @@ class EnhancedPipeline:
             if sku_raw:
                 sku_str = str(sku_raw)
             else:
-                key = self._recommendation_key(rec)
+                key = recommendation_key(rec)
                 sku_str = key if key else f"item-{len(highlighted) + 1}"
             if sku_str in seen_highlight:
                 continue
@@ -625,62 +529,6 @@ class EnhancedPipeline:
         normalized = self._normalize_category_key(category)
         return normalized if normalized else "general"
 
-    def _filter_seen_recommendations(
-        self,
-        recommendations: List[Dict[str, Any]],
-        category: Optional[str],
-        *,
-        preserve_first: bool = False,
-    ) -> List[Dict[str, Any]]:
-        if not recommendations:
-            return recommendations
-
-        cat_key = self._category_for_memory(category)
-        if cat_key == "general":
-            return recommendations
-
-        seen_skus = self.memory.get_seen_skus(cat_key)
-        if not seen_skus:
-            return recommendations
-
-        filtered: List[Dict[str, Any]] = []
-        seen_set = set(seen_skus)
-
-        for rec in recommendations:
-            sku = (
-                rec.get("sku")
-                or rec.get("SKU")
-                or rec.get("product_id")
-                or rec.get("id")
-            )
-            key = str(sku).strip().lower() if sku else None
-            if key and key in seen_set:
-                continue
-            filtered.append(rec)
-
-        if filtered:
-            return filtered
-
-        if not preserve_first:
-            return recommendations
-
-        # allow at least first unseen if everything filtered; pick next after removing duplicates
-        unique: List[Dict[str, Any]] = []
-        seen_keys: Set[str] = set()
-        for rec in recommendations:
-            key = str(
-                rec.get("sku")
-                or rec.get("SKU")
-                or rec.get("product_id")
-                or rec.get("id")
-                or ""
-            ).strip().lower()
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            unique.append(rec)
-        return unique
-
     def _get_text_embedding(self, text: str) -> Optional[np.ndarray]:
         if not text:
             return None
@@ -870,7 +718,7 @@ class EnhancedPipeline:
         recommendations: List[Dict[str, Any]],
         category_hint: Optional[str],
     ) -> None:
-        slim_recs = self._slim_recommendations_for_history(recommendations)
+        slim_recs = slim_recommendations_for_history(recommendations)
         if not slim_recs:
             return
         payload = {
@@ -930,103 +778,9 @@ class EnhancedPipeline:
         while len(self.rag_query_cache) > self.history_queue_length:
             self.rag_query_cache.popitem(last=False)
 
-    @staticmethod
-    def _slim_recommendations_for_history(
-        recommendations: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
-        """
-        Trim recommendation payloads before storing in rag history to avoid
-        retaining large product blobs.
-        """
-        slimmed: List[Dict[str, Any]] = []
-        for rec in recommendations:
-            if not isinstance(rec, dict):
-                continue
-            features = rec.get("features") or []
-            if isinstance(features, str):
-                features = [features]
-            slimmed.append(
-                {
-                    "title": rec.get("title") or rec.get("name"),
-                    "sku": rec.get("sku") or rec.get("id") or rec.get("product_id"),
-                    "features": features,
-                }
-            )
-        return slimmed
-
-    def _rag_history_for_prompt(self) -> List[Dict[str, Any]]:
-        history: List[Dict[str, Any]] = []
-        for entry in list(self.recent_rag_results):
-            recs = []
-            for prod in entry.get("recommendations", [])[:3]:
-                if not isinstance(prod, dict):
-                    continue
-                features = prod.get("features") or []
-                recs.append({
-                    "sku": prod.get("sku"),
-                    "title": prod.get("title") or prod.get("name"),
-                    "features": features,
-                })
-            history.append({
-                "queries": entry.get("queries", []),
-                "category": entry.get("category"),
-                "top_matches": recs,
-            })
-        return history
-
-    def _recent_user_queries(self, limit: Optional[int] = None) -> List[str]:
-        """Return the most recent user queries (oldest -> newest) up to limit."""
-        if limit is None:
-            limit = self.history_queue_length
-        queries: List[str] = []
-        for turn in reversed(self.memory.conversation_history):
-            if turn.get("role") != "user":
-                continue
-            text = (turn.get("text") or "").strip()
-            if not text:
-                continue
-            queries.append(text)
-            if len(queries) >= limit:
-                break
-        return list(reversed(queries))
-
-    def _recent_conversation(self, max_turns: Optional[int] = None, truncate: int = 160) -> str:
-        """Format recent user/assistant turns for prompting (latest first)."""
-        if max_turns is None:
-            max_turns = self.history_queue_length
-        lines: List[str] = []
-        for turn in reversed(self.memory.conversation_history[-max_turns:]):
-            role = turn.get("role")
-            if role not in {"user", "assistant"}:
-                continue
-            text = (turn.get("text") or "").strip()
-            if truncate and len(text) > truncate:
-                text = text[:truncate] + "..."
-            lines.append(f"{role}: {text}")
-        return "\n".join(lines)
-
-    def _recent_recommendations_fallback(self, limit: int = 10) -> List[Dict[str, Any]]:
-        deduped: List[Dict[str, Any]] = []
-        seen: set[str] = set()
-        for entry in reversed(self.recent_rag_results):
-            for prod in entry.get("recommendations", []):
-                if not isinstance(prod, dict):
-                    continue
-                sku = str(prod.get("sku") or prod.get("id") or prod.get("product_id") or "").strip().lower()
-                title_key = str(prod.get("title") or prod.get("name") or "").strip().lower()
-                feature_key = "::".join((prod.get("features") or [])[:2]) if isinstance(prod.get("features"), list) else ""
-                key = sku or f"{title_key}::{feature_key}"
-                if key in seen:
-                    continue
-                seen.add(key)
-                deduped.append(prod)
-                if len(deduped) >= limit:
-                    return deduped
-        return deduped
-
     def handle(
-        self, 
-        user_q: str, 
+        self,
+        user_q: str,
         stream_callback: Optional[Callable[[str], None]] = None,
         clarification_context: Optional[Dict[str, Any]] = None,
         session_id: Optional[str] = None,
@@ -1079,9 +833,9 @@ class EnhancedPipeline:
 
         base_category = self.memory.get_last_user_category() or "general"
         self.memory.append_user(base_category, user_q, None)
-        rag_history_context = self._rag_history_for_prompt()
-        user_query_history = self._recent_user_queries(limit=self.history_queue_length)
-        recent_conversation = self._recent_conversation(max_turns=self.history_queue_length)
+        rag_history_context = rag_history_for_prompt(self.recent_rag_results)
+        user_query_history = recent_user_queries(self.memory, self.history_queue_length)
+        recent_conv_text = recent_conversation(self.memory, self.history_queue_length)
 
         # Combined routing: chit-chat OR tool parameters
         is_chitchat, tool_params, router_ms, router_label = self._route_chitchat_or_tool_params(
@@ -1107,14 +861,9 @@ class EnhancedPipeline:
             },
         )
         if is_chitchat:
-            system = (
-                "You are 'Sam', an in-store beauty voice assistant. Stay warm and concise (1-2 short sentences), keep chit-chat brief, and gently steer back to beauty shopping. "
-                "If appropriate, politely ask if they'd like help finding a product or recommendation. Remain professional and avoid broad small talk."
-            )
+            system = chitchat_system_prompt()
             answer_tokens: List[str] = []
-            chitchat_prompt = user_q
-            if recent_conversation:
-                chitchat_prompt = f"{user_q}\n\nRecent conversation (latest first):\n{recent_conversation}"
+            chitchat_prompt = build_chitchat_prompt(user_q, recent_conv_text)
 
             def emit(evt: Any) -> None:
                 if isinstance(evt, str):
@@ -1241,7 +990,7 @@ class EnhancedPipeline:
             timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
 
         if not cache_hit and not recommendations:
-            recommendations = self._recent_recommendations_fallback(limit=10)
+            recommendations = recent_recommendations_fallback(self.recent_rag_results, limit=10)
 
         # Deduplicate recommendations
         if recommendations:
@@ -1312,15 +1061,8 @@ class EnhancedPipeline:
                 )
             product_context = "\n".join(product_list)
 
-        system = (
-            f"Beauty Voice assistant. You have {len(recommendations)} products from search. "
-            "Respond in natural speech in at most 2 concise sentences, be conversational. No follow-up questions. Do not list products in your response, they are being shown already."
-            "If asked about ratings or reviews/influencer/ugc, let the user know those details will be shown on their screen now and ignore products you received."
-        )
-        base_prompt = user_q
-        if recent_conversation:
-            base_prompt = f"{user_q}\n\nRecent conversation (latest first):\n{recent_conversation}"
-        prompt = f"{base_prompt}\n\nProducts:\n{product_context}" if product_context else base_prompt
+        system = product_system_prompt(len(recommendations))
+        prompt = build_product_prompt(user_q, recent_conv_text, product_context)
 
         llm_start = time.perf_counter()
         answer_tokens: List[str] = []
@@ -1377,7 +1119,7 @@ class EnhancedPipeline:
                 rag_output=canvas_input,
                 user_query=user_q,
                 spoken_response=answer,
-                rag_history=self._rag_history_for_prompt(),
+                rag_history=rag_history_for_prompt(self.recent_rag_results),
             )
             timings["canvas_ms"] = (time.perf_counter() - canvas_start) * 1000
             self._log_stage(

@@ -8,19 +8,16 @@ import uuid
 import json
 import functools  # For running sync code in executor
 
-import math
 import threading
 import contextlib
 from typing import Optional, Any, TypedDict
 from datetime import datetime
-import numpy as np
 import logging
 import asyncio
 
 from io import BytesIO
 from elevenlabs.client import ElevenLabs  # NEW: ElevenLabs client
 
-from scipy.signal import resample_poly  # For resampling
 # pip install soundfile
 from RealtimeSTT import AudioToTextRecorder  # still used for VAD/segmentation only
 
@@ -41,6 +38,7 @@ from rag_pipeline.pipeline import EnhancedPipeline
 from rag_pipeline.cache import SemanticCache
 from rag_pipeline.memory import Memory
 from telemetry.event_logger import event_logger
+from .utils import decode_and_resample, q_put_or_drop, send_json_safe
 
 from .schemas import ChatRequest, SessionResponse, HealthResponse, AppState, StoreJSON
 from .session_manager import SessionStore
@@ -174,44 +172,6 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"]
 )
-
-# ------------------------------------------------------------------
-# Helpers
-# ------------------------------------------------------------------
-async def send_json_safe(ws: WebSocket, payload: dict, lock: asyncio.Lock, logger: logging.Logger) -> bool:
-    if ws.client_state != WebSocketState.CONNECTED:
-        return False
-    try:
-        async with lock:
-            await ws.send_json(payload)
-        return True
-    except Exception as e:
-        logger.warning("send_json_failed", exc_info=e)
-        return False
-
-async def q_put_or_drop(q: asyncio.Queue, item, name: str, logger: logging.Logger):
-    try:
-        q.put_nowait(item)
-    except asyncio.QueueFull:
-        logger.warning("queue_full_drop", extra={"queue": name})
-
-def decode_and_resample(audio_data: bytes, original_sample_rate: int, target_sample_rate: int = 16000) -> bytes:
-    if not audio_data:
-        return b""
-    if original_sample_rate == target_sample_rate:
-        return audio_data
-    try:
-        audio_np = np.frombuffer(audio_data, dtype=np.int16)
-        # use polyphase filtering for speed/quality; reduce to simplest ratio to avoid giant up/down factors
-        gcd = math.gcd(original_sample_rate, target_sample_rate) or 1
-        up = target_sample_rate // gcd
-        down = original_sample_rate // gcd
-        resampled_audio = resample_poly(audio_np, up, down)
-        resampled_audio = np.clip(np.round(resampled_audio), -32768, 32767).astype(np.int16)
-        return resampled_audio.tobytes()
-    except Exception as e:
-        logger.error(f"Resampling error: {e}")
-        return b''
 
 # ===== ElevenLabs STT helper =====
 async def eleven_transcribe_wav(wav_bytes: bytes, *, tag_audio_events: bool = True, timeout: float = 30.0) -> str:

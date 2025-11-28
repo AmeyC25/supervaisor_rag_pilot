@@ -26,7 +26,5 @@ from .semantic import (  # noqa: F401
 from .cache import SemanticCache  # noqa: F401
 from .memory import Memory  # noqa: F401
 from .index import EnhancedVectorIndex  # noqa: F401
-# LLM functions not exported - direct OpenAI calls are used in pipeline
-from .prompts import build_professional_answer_prompt, get_professional_system_prompt  # noqa: F401
 from .pipeline import EnhancedPipeline  # noqa: F401
 from .providers import openai_client  # noqa: F401
