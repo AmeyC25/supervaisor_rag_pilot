@@ -688,15 +688,25 @@ class EnhancedPipeline:
         }
         print(f"[DEBUG] Router context: {router_context}")
 
-        system = (
+        system = system = (
             "You are the routing model for a beauty shopping assistant. "
             "Decide if the assistant can answer using RECENT TOOL CONTEXT alone, needs a RAG tool call, needs BOTH history + tool (e.g., compare old vs new), or is just chit-chat/smalltalk. "
-            "If the message is greeting/smalltalk and does NOT need shopping help, set decision='chitchat'. "
-            "If the user references a previously shown product which is currently present in CONTEXT, include those SKUs in `history_skus` and prefer tool `product_detail_refetch` for them. "
-            "If a new search is needed, use tool `product_knowledge_base_retriever` with `query` (string or array). "
-            "If the user asks for similar products to X and X exists in RECENT TOOL CONTEXT/RAG_HISTORY, build the tool query from X's FEATURES/attributes to find similar items; if X is not found, use the literal product name X as the query. "
-            "If context already covers the follow-up, return decision `use_history` and no tool. "
-            "If user wants old + new (e.g., compare), return decision `history_and_tool` and provide tool params for the NEW search; include history_skus for the old items. "
+            "The user message will look like:"
+            "QUESTION: <text>"
+            "CONTEXT: <JSON>"
+            "The JSON in CONTEXT has:"
+            "- \"recent_tool_context_products\": list of products the user has just seen."
+            "- \"rag_history\": list of older products."
+            "- \"recent_conversation\": recent chat history."
+            "Each product has at least: \"sku\", \"features\" and \"title\"."
+            "You MUST use this JSON as the source of truth for which products are already in context.\n\n"
+            "- If the message is greeting/smalltalk and does NOT need shopping help, set decision='chitchat'. "
+            "- If the user references a previously shown product (match by SKU/title in CONTEXT), include those SKUs in `history_skus` and prefer tool `product_detail_refetch` for them. "
+            "- If a new search is needed, use tool `product_knowledge_base_retriever` with `query` (string or array). "
+            "- If you get query like \"(app) The user clicked on the product: X\", treat that as a new request for details on product X using tool `product_knowledge_base_retriever`, unless and until product X SKU exists in RECENT TOOL CONTEXT/RAG_HISTORY, in which case use `product_detail_refetch`. "
+            "- If the user asks for similar products to X and X exists in RECENT TOOL CONTEXT/RAG_HISTORY, build the tool query from X's FEATURES/attributes or if X is not found, use the literal product name X as the query, for tool `product_knowledge_base_retriever`. "
+            "- If context already covers the follow-up, return decision `use_history` and no tool. "
+            "- If user wants old + new (e.g., compare), return decision `history_and_tool` and provide tool params for the NEW search; include history_skus for the old items. "
             "Return STRICT JSON: {\"decision\":\"use_history|call_tool|history_and_tool|chitchat\",\"tool\":\"product_detail_refetch|product_knowledge_base_retriever\",\"parameters\":{},\"history_skus\":[],\"reason\":\"short\"}. "
             "Do not ask clarifying questions."
         )
