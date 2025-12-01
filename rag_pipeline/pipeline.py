@@ -56,7 +56,7 @@ from .pipeline_helpers import (
 )
 # Unified classifier no longer used in simple parallel architecture
 
-HYBRID_RAG_ENABLED = os.getenv("USE_HYBRID_RAG", "false").lower() in {"1", "true", "yes"}
+HYBRID_RAG_ENABLED = os.getenv("USE_HYBRID_RAG", "true").lower() in {"1", "true", "yes"}
 
 if HYBRID_RAG_ENABLED:
     try:
@@ -686,12 +686,13 @@ class EnhancedPipeline:
             "rag_history": rag_history[-self.history_queue_length :],
             "recent_conversation": recent_conversation_text,
         }
+        print(f"[DEBUG] Router context: {router_context}")
 
         system = (
             "You are the routing model for a beauty shopping assistant. "
             "Decide if the assistant can answer using RECENT TOOL CONTEXT alone, needs a RAG tool call, needs BOTH history + tool (e.g., compare old vs new), or is just chit-chat/smalltalk. "
             "If the message is greeting/smalltalk and does NOT need shopping help, set decision='chitchat'. "
-            "If the user references a previously shown product (match by SKU/title in CONTEXT), include those SKUs in `history_skus` and prefer tool `product_detail_refetch` for them. "
+            "If the user references a previously shown product which is currently present in CONTEXT, include those SKUs in `history_skus` and prefer tool `product_detail_refetch` for them. "
             "If a new search is needed, use tool `product_knowledge_base_retriever` with `query` (string or array). "
             "If the user asks for similar products to X and X exists in RECENT TOOL CONTEXT/RAG_HISTORY, build the tool query from X's FEATURES/attributes to find similar items; if X is not found, use the literal product name X as the query. "
             "If context already covers the follow-up, return decision `use_history` and no tool. "
@@ -898,7 +899,7 @@ class EnhancedPipeline:
         base_category = self.memory.get_last_user_category() or "general"
         self.memory.append_user(base_category, user_q, None)
         rag_history_context = rag_history_for_prompt(self.recent_rag_results)
-        recent_conv_text = recent_conversation(self.memory, self.history_queue_length)
+        recent_conv_text = recent_conversation(self.memory, self.history_queue_length, skip_latest_user=True)
         tool_contexts = self.memory.get_recent_tool_contexts(base_category) or self.memory.get_all_recent_tool_contexts()
 
         decision, route_payload, router_ms, router_label = self._route_tool_or_history(

@@ -41,7 +41,6 @@ class FilterExtractor:
 
     def build_prompt(
         self,
-        query: str,
         schema: Dict[str, List],
     ) -> str:
         """Build concise prompt using TOON (pipe) format (stateless)."""
@@ -117,8 +116,6 @@ FIELDS (allowed): category, brand, features, price, rating.
     async def extract_filters(
         self,
         query: str,
-        # previous_filters: FilterState | None = None,
-        # conversation_history: List[str] | None = None,
         timeout: float = 3.0,
     ) -> Tuple[List[FilterCondition], float]:
         """Extract filters using schema-aware prompt (stateless)."""
@@ -128,8 +125,7 @@ FIELDS (allowed): category, brand, features, price, rating.
             schema = await self.schema_retriever.get_schema()
             print(f"[DEBUG] Query: {query}")
 
-            prompt = self.build_prompt(query, schema)
-
+            prompt = self.build_prompt(schema)
             response = await asyncio.wait_for(
                 self.client.chat(
                     model=self.model,
@@ -196,5 +192,7 @@ FIELDS (allowed): category, brand, features, price, rating.
             print("[WARN] Filter extraction timeout")
             return [], (time.perf_counter() - start) * 1000
         except Exception as e:
+            import traceback
+            traceback.print_exc()
             print(f"[ERROR] Filter extraction error: {type(e).__name__}: {e}")
             return [], (time.perf_counter() - start) * 1000

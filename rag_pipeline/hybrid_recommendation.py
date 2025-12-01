@@ -24,6 +24,27 @@ def _safe_list(value: Any) -> List[Any]:
     return [value] if value not in (None, "") else []
 
 
+# def _normalize_category(value: Optional[str]) -> Optional[str]:
+#     if not value:
+#         return None
+#     lowered = value.strip().lower()
+#     replacements = {
+#         "hair": "haircare",
+#         "hair care": "haircare",
+#         "hair-care": "haircare",
+#         "hair_care": "haircare",
+#         "skin": "skincare",
+#         "skin care": "skincare",
+#         "skin-care": "skincare",
+#         "skin_care": "skincare",
+#         "fragrances": "fragrance",
+#         "perfumes": "fragrance",
+#         "cosmetics": "makeup",
+#         "beauty": "makeup",
+#     }
+#     return replacements.get(lowered, lowered.replace(" ", "_"))
+
+
 class HybridRecommendationSystem:
     """Qdrant-backed hybrid (dense + sparse) recommendation wrapper (stateless per query)."""
 
@@ -39,7 +60,7 @@ class HybridRecommendationSystem:
         self._loop_thread = threading.Thread(target=self._start_loop, daemon=True)
         self._loop_thread.start()
         # Initialize vector store once on the background loop
-        self._run_on_loop(self._engine.initialize())
+        # self._run_on_loop(self._engine.initialize())
 
     def _start_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
@@ -53,18 +74,23 @@ class HybridRecommendationSystem:
     @staticmethod
     def _normalize_product(result: SearchResult) -> Dict[str, Any]:
         payload = dict(result.metadata or {})
+        # category_norm = _normalize_category(payload.get("category"))
         product: Dict[str, Any] = {
             **payload,
-            "id": result.id,
-            "sku": payload.get("sku") or result.id,
+            "id": str(result.id),
+            "sku": payload.get("sku") or str(result.id),
             "score": result.score,
             "title": payload.get("title") or payload.get("name"),
+            "name": payload.get("title") or payload.get("name"),
             "brand": payload.get("brand"),
             "category": payload.get("category"),
-            "product_type": payload.get("product_type"),
+            "product_type": payload.get("product_type") or payload.get("subcategory"),
             "buy_link": payload.get("buy_link"),
             "image": payload.get("image"),
             "content": payload.get("content") or result.content,
+            "price": payload.get("price"),
+            "rating": payload.get("rating"),
+            "rating_count": payload.get("rating_count"),
         }
         if "tags" in payload:
             product["tags"] = _safe_list(payload["tags"])
@@ -86,6 +112,9 @@ class HybridRecommendationSystem:
         try:
             results = self._run_on_loop(self._engine.search(request))
         except Exception as exc:  # pragma: no cover - defensive path
+            print(f"[ERROR] Hybrid RAG recommendation error: {type(exc).__name__}: {exc}")
+            import traceback
+            traceback.print_exc()
             return {
                 "success": False,
                 "message": str(exc),

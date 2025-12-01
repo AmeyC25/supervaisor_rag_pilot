@@ -222,11 +222,15 @@ def recent_user_queries(memory: Memory, limit: int) -> List[str]:
     return list(reversed(queries))
 
 
-def recent_conversation(memory: Memory, max_turns: int, truncate: int = 160) -> str:
+def recent_conversation(memory: Memory, max_turns: int, truncate: int = 160, skip_latest_user: bool = False) -> str:
     lines: List[str] = []
+    skipped_user = False
     for turn in reversed(memory.conversation_history[-max_turns:]):
         role = turn.get("role")
         if role not in {"user", "assistant"}:
+            continue
+        if skip_latest_user and not skipped_user and role == "user":
+            skipped_user = True
             continue
         text = (turn.get("text") or "").strip()
         if truncate and len(text) > truncate:

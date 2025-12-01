@@ -20,7 +20,7 @@ class RAGEngine:
         self.vector_store = VectorStore()
         self.schema_retriever = SchemaRetriever(self.vector_store.client)
         self.filter_extractor = FilterExtractor(
-            model="",  # Use your model
+            model="qwen3-beauty:latest",  # Use your model
             schema_retriever=self.schema_retriever
         )
         
@@ -69,7 +69,7 @@ class RAGEngine:
             updated_filters,
             limit=request.top_k
         )
-        
+        # print(f"h-rag results: {results} ")
         total_latency = (time.perf_counter() - start_time) * 1000
         
         print(f"Total: {total_latency:.1f}ms | Filters: {len(updated_filters.conditions)}")
