@@ -1,144 +1,34 @@
-# 🚀 Quick Start Guide
-
-## Installation & Setup (5 minutes)
-
-### 1. Install Dependencies
+For docker route
 ```bash
-pip install -r requirements.txt
+docker compose up -d --build
 ```
-
-### 2. Set OpenAI API Key
+otherwise make venv n install requirements.txt
+then run
 ```bash
-export OPENAI_API_KEY='sk-your-key-here'
+uvicorn api.main:app --host 0.0.0.0 --port 8003 --reload
 ```
 
-### 3. Run Application
+to run this project you need atleast >50gb vram
+
+run below models in seperate terminals
 ```bash
-streamlit run app.py
+ollama run gpt-oss:20b --keepalive=-1m
 ```
-
-### 4. Access UI
-Open browser: http://localhost:8501
-
----
-
-## How It Works (30 seconds)
-
-```
-User Query → RAG Tool (product search) → LLM (with context) → Canvas (UI) → Response
-```
-
-**Example:**
-- Input: "I need shampoo for dry hair"
-- RAG finds: 15 relevant products
-- LLM generates: Short recommendation (text + audio)
-- Canvas shows: Product cards with images
-- Total time: ~2 seconds
-
----
-
-## File Structure
-
-```
-app.py                    # Run this! (streamlit run app.py)
-rag_pipeline/
-  ├── pipeline.py         # Main logic (handle_simple_parallel)
-  ├── llm.py             # OpenAI calls
-  ├── tools.py           # Product search
-  ├── canvas_agent.py    # UI generation
-  └── config.py          # Settings
-product.json             # Product catalog (15 items)
-```
-
----
-
-## Configuration
-
-### Change Model
-Edit `rag_pipeline/config.py`:
-```python
-MODEL_MAIN = "gpt-4o"  # For text-only (faster, cheaper)
-# or
-MODEL_MAIN = "gpt-4o-audio-preview"  # For audio (current)
-```
-
-### Adjust Response Length
-Edit `rag_pipeline/pipeline.py` (line ~3370):
-```python
-max_tokens=200  # Increase for longer responses
-```
-
-### Change Number of Products
-Edit `rag_pipeline/config.py`:
-```python
-TOPK_RETRIEVE = 20  # More products (currently 15)
-```
-
----
-
-## Testing
 
 ```bash
-# Test basic flow
-python -c "
-from rag_pipeline import EnhancedPipeline
-from rag_pipeline.index import EnhancedVectorIndex
-from rag_pipeline.cache import SemanticCache
-from rag_pipeline.memory import Memory
-from enhanced_knowledge_base import create_comprehensive_knowledge_base
-
-# Initialize
-index = EnhancedVectorIndex('text-embedding-3-small')
-index.add_product_docs(create_comprehensive_knowledge_base())
-index.build()
-pipeline = EnhancedPipeline(index, SemanticCache(), Memory())
-
-# Test query
-result = pipeline.handle('I need shampoo')
-print(result['answer'])
-"
+ollama run qwen3:30b-a3b-instruct-2507-q4_K_M --keepalive=-1m
 ```
 
----
-
-## Troubleshooting
-
-### No Audio?
-Check `pipeline.py` line ~3365:
-```python
-modalities=["text", "audio"],  # Must include both
+```bash 
+ollama run qwen3-beauty:latest --keepalive=-1m
 ```
 
-### Canvas is None?
-Check `canvas_agent.py` line ~214:
-```python
-model="gpt-4o",  # NOT "gpt-4o-audio-preview"
-```
+the qwen3 beauty model is a custom finetuned model from qwen3 4b for extracting data in correct format from user query as required, only in case hybrid rag
 
-### API Key Error?
+for hybrid RAG you will also need qdrant server
+
 ```bash
-echo $OPENAI_API_KEY  # Should print sk-...
+docker run -d -p 6333:6333 qdrant/qdrant
 ```
 
----
-
-## Common Tasks
-
-### Add New Products
-1. Edit `product.json`
-2. Restart app (index rebuilds automatically)
-
-### Change Voice
-Edit `pipeline.py` line ~3367:
-```python
-audio={"voice": "nova", "format": "pcm16"},  # Options: alloy, echo, fable, onyx, nova, shimmer
-```
-
-### Disable Canvas
-Edit `pipeline.py` line ~3420:
-```python
-# canvas_spec = generate_canvas_spec(...)  # Comment out
-canvas_spec = None
-```
-
----
+then you can run api
