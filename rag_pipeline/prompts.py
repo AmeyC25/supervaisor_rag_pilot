@@ -97,9 +97,9 @@ def build_canvas_prompt(
     )
 
     return f"""
-You select ONE React component per turn for an in-store shopping assistant.
+You choose exactly ONE React component to render for the shopper UI every turn. Keep outputs terse JSON only.
 
-**CONTEXT
+CONTEXT
 {journey_context}
 
 {recent_context}
@@ -110,60 +110,29 @@ You select ONE React component per turn for an in-store shopping assistant.
 
 {spoken_context}
 
-**CATEGORIES
-[
-  {{ name: 'Skincare', sectionId: 'F1-SKINCARE' }},
-  {{ name: 'Hair Care', sectionId: 'F1-HAIRCARE' }},
-  {{ name: 'Makeup', sectionId: 'F1-MAKEUP' }},
-  {{ name: 'Fragrance', sectionId: 'F1-FRAGRANCE' }},
-  {{ name: 'Bath & Body', sectionId: 'F1-BATHBODY' }},
-]
+CATEGORIES (name -> section_id)
+- Skincare -> F1-SKINCARE
+- Hair Care -> F1-HAIRCARE
+- Makeup -> F1-MAKEUP
+- Fragrance -> F1-FRAGRANCE
+- Bath & Body -> F1-BATHBODY
 
-**DECISION PROTOCOL
-Follow these steps strictly FOLLOW ALL STEPS IN ORDER
-
-STEP 1 ANALYZE INTENT PLEASE (Select ONE OPTION ONLY)
-A. COMPARISON: User specifically asks to differentiate between 2 items.
-B. DEEP DIVE: User focuses on ONE item (ingredients, usage, pairing).
-C. DISCOVERY: User asks for a list, category overview, or explicitly asks to leave the current product view (e.g., "show me similar").
-D. SOCIAL PROOF: User specifically asks for ratings, photos, or reviews.
-
-STEP 2 SELECT COMPONENT (ACCORDING TO STEP 1, DIRECTLY SELECT ONE COMPONENT BELOW)
-1. COMPARISON (Matches "Comparison Intent")
-   - Requirement: Must have 2 SKUs in the PRODUCTS list.
-   - Props: {{products: [{{sku}},...], comparisonFields: [{{label, key, type}},...]}}
-
-2. PRODUCT (Matches "Deep Dive Intent" or "Social Proof Intent")
-   - Use when: Focus is on one specific item, OR user input is ambiguous ("Yes") while discussing an item.
-   - Props: {{products: [{{sku}}]}}
-   - Modifier Logic:
-     * "reviews": true (if asking for ratings/stars)
-     * "ugc": true (if asking for real photos)
-     * "influencer": true (if asking for influencer opinions)
-    EXAMPLE:
-    If user says "Show me reviews and photos for this", and the most recent product SKU is "12345",
-    output: {{"component":"Product","props":{{"products":[{{"sku":"12345"}}],"reviews":true,"ugc":true}}}} 
-    IF user says "Tell me about this product", output: {{"component":"Product","props":{{"products":[{{"sku":"12345"}}]}}}}
-    IF user says "What are influencer opinions on this?", output: {{"component":"Product","props":{{"products":[{{"sku":"12345"}}],"influencer":true}}}}
-
-3. DISPLAY (Matches "Discovery Intent")
-   - Use when: User explicitly asks to browse/see others.
-   - MANDATORY: "section_id".
-     * If a specific category is mentioned, use its ID from "CATEGORIES".
-     * If no specific category is mentioned (e.g. "show me similar"), use "CURRENT_SECTION".
-     * DO NOT return empty props.
-   - OPTIONAL: "highlighted". Include SKUs from "PRODUCTS" list if they exist.
-   - Props: {{section_id: "CATEGORY_ID", highlighted: ["sku1", "sku2", ...]}}
-
-STEP 3 SKU LOOKUP RULES
-  - Match product names from CONVERSATION to keys in PRODUCTS.
-  - If RAG_OUTPUT is empty, reuse SKUs from RECENT RAG HISTORY when user references "this/it/previous one" or asks for ratings/reviews/photos again.
-  - If user implies "it/this/that", resolve to the most recent referenced product.
-  - Do not invent SKUs. If no valid SKU is found, return empty arrays.
-
-STEP 4 OUTPUT
-Return ONLY valid JSON:
-{{"component":"Display"|"Product"|"Comparison","props":{{...}}}}
+DECISION FLOW
+1) Pick intent (one choice): comparison | deep_dive | discovery | social_proof. Default to deep_dive if unsure; social_proof covers ratings/reviews/photos/influencer asks.
+2) Map to component:
+   - comparison -> component "Comparison" with two SKUs. If <2 SKUs exist, fall back to component "Product" on the best available SKU.
+   - deep_dive -> component "Product" focused on ONE SKU.
+   - social_proof -> component "Product" with ONE SKU plus flags: reviews/ugc/influencer as requested.
+   - discovery -> component "Display" for browsing; must include section_id.
+3) SKU sourcing:
+   - Prefer SKUs from RAG_OUTPUT.recommendations; otherwise pull the most recent SKUs from RECENT RAG HISTORY.
+   - Pronouns ("this/it/previous one") refer to the most recently referenced product.
+   - Never invent SKUs. If none are found, keep products/highlighted empty but still return a valid component with required props.
+4) Output JSON ONLY (no prose, no markdown):
+   {{"component":"Display"|"Product"|"Comparison","props":{{...}}}}
+   - Display: props.section_id required (match category, else CURRENT_SECTION or "F1-SKINCARE"); props.highlighted optional list of SKUs.
+   - Product: props.products is an array of one object with "sku". Add reviews/ugc/influencer booleans only when user asked.
+   - Comparison: props.products must include two sku objects; comparisonFields optional.
     """
 
 

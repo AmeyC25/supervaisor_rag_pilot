@@ -51,7 +51,7 @@ def generate_canvas_spec(
     ]
 
     try:
-        if MODEL_CANVAS.startswith("gpt-4" or MODEL_CANVAS.startswith("gpt-5")):
+        if MODEL_CANVAS.startswith("gpt-4") or MODEL_CANVAS.startswith("gpt-5"):
             response = openai_client.chat.completions.create(
                 model=MODEL_CANVAS,
                 messages=messages,
