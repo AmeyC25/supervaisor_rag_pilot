@@ -9,6 +9,13 @@ import copy
 import numpy as np
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+logger = logging.getLogger(__name__)
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s | pipeline | %(levelname)s | %(message)s"))
+    logger.addHandler(handler)
+
 from .llm import llm_generate
 from .cache import SemanticCache
 from .config import (
@@ -21,6 +28,7 @@ from .config import (
     ROUTER_TIMEOUT,
     HISTORY_QUEUE_LENGTH,
 )
+logger.setLevel(PIPELINE_LOG_LEVEL)
 from .index import EnhancedVectorIndex
 # LLM functions - direct OpenAI calls are used in handle_simple_parallel
 from .local_embeddings import embed_text
@@ -29,6 +37,7 @@ from .providers import openai_client, run_ollama_chat
 from .tools import tool_executor, tool_registry
 from .utils import cosine
 from .recommendation_system import ProductRecommendationSystem
+from .hybrid_recommendation import HybridRecommendationSystem
 from .canvas_agent import generate_canvas_spec
 from .prompts import (
     build_product_prompt,
@@ -47,20 +56,23 @@ from .pipeline_helpers import (
 )
 # Unified classifier no longer used in simple parallel architecture
 
+HYBRID_RAG_ENABLED = os.getenv("USE_HYBRID_RAG", "false").lower() in {"1", "true", "yes"}
 
-rec_system = ProductRecommendationSystem(
-    "not-set",  # Won't error if not set
-    PRODUCTS_FILE
-)
+if HYBRID_RAG_ENABLED:
+    try:
+        rec_system = HybridRecommendationSystem(
+            default_top_k=TOPK_RETRIEVE,
+        )
+        logger.info("Using Hybrid RAG recommendation system (USE_HYBRID_RAG=true)")
+    except Exception:
+        logger.exception("Hybrid RAG initialization failed; falling back to default recommender")
+        rec_system = ProductRecommendationSystem("not-set", PRODUCTS_FILE)
+else:
+    rec_system = ProductRecommendationSystem(
+        "not-set",  # Won't error if not set
+        PRODUCTS_FILE
+    )
 tool_registry.add_tool_dependencies({"rec_system": rec_system, "TOPK_RETRIEVE": TOPK_RETRIEVE})
-
-
-logger = logging.getLogger(__name__)
-if not logger.handlers:
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter("%(asctime)s | pipeline | %(levelname)s | %(message)s"))
-    logger.addHandler(handler)
-logger.setLevel(PIPELINE_LOG_LEVEL)
 class EnhancedPipeline:
     """End-to-end retrieval augmented generation pipeline for RAG chat."""
 
@@ -1128,6 +1140,7 @@ class EnhancedPipeline:
                         exec_result = tool_executor.execute_tool(
                             tool,
                             tool_payload,
+                            use_cache=True,
                             session_id=session_key,
                         )
                         tool_results.append(exec_result)
@@ -1159,6 +1172,7 @@ class EnhancedPipeline:
                         exec_result = tool_executor.execute_tool(
                             tool,
                             {"query": [user_q]},
+                            use_cache=True,
                             session_id=session_key,
                         )
                         tool_results.append(exec_result)

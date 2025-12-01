@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+training ollama llama3.2/filter-lora/
+training ollama llama3.2/filter-lora-cleaner/
+llama-3.2-1b-instruct/

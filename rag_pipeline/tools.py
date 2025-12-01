@@ -290,7 +290,12 @@ class ProductKnowledgeBaseRetriever(Tool):
         per_query_results: List[Dict[str, Any]] = []
 
         for q in queries:
-            result = rec_system.get_recommendations(q, top_k, True, category_hint)
+            result = rec_system.get_recommendations(
+                q,
+                top_k,
+                True,
+                category_hint,
+            )
             recs = result.get("recommendations", [])
             per_query_results.append({
                 "query": q,

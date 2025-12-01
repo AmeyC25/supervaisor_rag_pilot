@@ -27,13 +27,15 @@ FastAPI service that powers a multimodal store assistant: RAG over `product.json
   pip install -r requirements.txt
   ```
 - Configure environment (either export or place in a `.env` file):
-  - `OPENAI_API_KEY` – needed for OpenAI embeddings/audio completions and the canvas agent.
-  - `HUGGINGFACE_HUB_TOKEN` – required to download the default Parakeet model (`nvidia/parakeet-tdt-0.6b-v2`) if not cached.
-  - `ELEVENLABS_API_KEY` – enable ElevenLabs STT when `DEFAULT_STT=elevenlabs`.
-  - `DEFAULT_STT` – `parakeet` (default), `elevenlabs`, or `whisper`.
-  - `PARAKEET_MODEL_NAME` – override NeMo model name; defaults to `nvidia/parakeet-tdt-0.6b-v2`.
-  - `MODEL_AUDIO`, `MODEL_CANVAS`, `MODEL_ROUTER`, `MODEL_CHITCHAT_CLASSIFIER`, `MODEL_MAIN`, `MODEL_EMBED`, `OLLAMA_HOST` – tune RAG/LLM models; defaults are set in `rag_pipeline/config.py`.
-  - `PRESERVE_LOGS_ON_START=true` – keep existing SQLite telemetry between restarts.
+  - `OPENAI_API_KEY` - needed for OpenAI embeddings/audio completions and the canvas agent.
+  - `HUGGINGFACE_HUB_TOKEN` - required to download the default Parakeet model (`nvidia/parakeet-tdt-0.6b-v2`) if not cached.
+  - `ELEVENLABS_API_KEY` - enable ElevenLabs STT when `DEFAULT_STT=elevenlabs`.
+  - `DEFAULT_STT` - `parakeet` (default), `elevenlabs`, or `whisper`.
+  - `PARAKEET_MODEL_NAME` - override NeMo model name; defaults to `nvidia/parakeet-tdt-0.6b-v2`.
+  - `MODEL_AUDIO`, `MODEL_CANVAS`, `MODEL_ROUTER`, `MODEL_CHITCHAT_CLASSIFIER`, `MODEL_MAIN`, `MODEL_EMBED`, `OLLAMA_HOST` - tune RAG/LLM models; defaults are set in `rag_pipeline/config.py`.
+  - `PRESERVE_LOGS_ON_START=true` - keep existing SQLite telemetry between restarts.
+  - `USE_HYBRID_RAG=true` - switch to the Qdrant-backed hybrid RAG (dense + sparse) from `Hybrid_RAG/`; requires Qdrant seeded via `python -m Hybrid_RAG.setup`.
+  - `HYBRID_RAG_QDRANT_HOST`, `HYBRID_RAG_QDRANT_PORT`, `HYBRID_RAG_COLLECTION` - tune hybrid mode connectivity.
   - Standard extras like `HF_HUB_ENABLE_HF_TRANSFER` can speed up large HF downloads.
 - Data: ensure `product.json` exists at repo root (used to build the vector index). If missing, a small built-in demo KB from `enhanced_knowledge_base.py` is used.
 - Run locally
