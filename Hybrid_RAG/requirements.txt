@@ -6,3 +6,4 @@ fastembed
 ollama
 aiosqlite
 pydantic
+pypdf

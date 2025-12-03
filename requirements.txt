@@ -25,3 +25,4 @@ fastembed
 aiosqlite
 uvicorn[standard]
 openpyxl
+pypdf

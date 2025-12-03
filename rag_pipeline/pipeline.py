@@ -21,6 +21,8 @@ from .cache import SemanticCache
 from .config import (
     MODEL_EMBED,
     MODEL_AUDIO,
+    FAQ_LLM,
+    FALLBACK_FAQ_LLM,
     TOPK_RETRIEVE,
     PIPELINE_LOG_LEVEL,
     MODEL_ROUTER,
@@ -34,6 +36,7 @@ from .index import EnhancedVectorIndex
 from .local_embeddings import embed_text
 from .memory import Memory
 from .providers import openai_client, run_ollama_chat
+from .faq_search import FaqSearchClient
 from .tools import tool_executor, tool_registry
 from .utils import cosine
 from .recommendation_system import ProductRecommendationSystem
@@ -72,7 +75,15 @@ else:
         "not-set",  # Won't error if not set
         PRODUCTS_FILE
     )
-tool_registry.add_tool_dependencies({"rec_system": rec_system, "TOPK_RETRIEVE": TOPK_RETRIEVE})
+try:
+    faq_search_client = FaqSearchClient()
+except Exception:
+    logger.exception("FAQ search client initialization failed")
+    faq_search_client = None
+tool_registry.add_tool_dependencies(
+    {"rec_system": rec_system, "TOPK_RETRIEVE": TOPK_RETRIEVE, "faq_search": faq_search_client}
+)
+
 class EnhancedPipeline:
     """End-to-end retrieval augmented generation pipeline for RAG chat."""
 
@@ -131,6 +142,34 @@ class EnhancedPipeline:
         if normalized:
             return normalized
         return lower.replace(" ", "_")
+
+    @staticmethod
+    def _is_faq_query(text: Optional[str]) -> bool:
+        if not text:
+            return False
+        lowered = text.lower()
+        keywords = [
+            "shipping",
+            "delivery",
+            "returns",
+            "refund",
+            "exchange",
+            "order status",
+            "payment",
+            "checkout",
+            "account",
+            "login",
+            "technical",
+            "not working",
+            "error",
+            "support",
+            "faq",
+            "policy",
+            "privacy",
+            "data",
+            "app",
+        ]
+        return any(key in lowered for key in keywords)
 
     @staticmethod
     def _score_to_confidence(score: float) -> float:
@@ -701,13 +740,14 @@ class EnhancedPipeline:
             "Each product has at least: \"sku\", \"features\" and \"title\"."
             "You MUST use this JSON as the source of truth for which products are already in context.\n\n"
             "- If the message is greeting/smalltalk and does NOT need shopping help, set decision='chitchat'. "
+            "- If the user asks an FAQ/policy/support/technical question (shipping, returns, payment issues, app/account/login, how recommendations work), call tool `faq_knowledge_base_retriever` with the user's wording as the query. "
             "- If the user references a previously shown product (match by SKU/title in CONTEXT), include those SKUs in `history_skus` and prefer tool `product_detail_refetch` for them. "
             "- If a new search is needed, use tool `product_knowledge_base_retriever` with `query` (string or array). "
             "- If you get query like \"(app) The user clicked on the product: X\", treat that as a new request for details on product X using tool `product_knowledge_base_retriever`, unless and until product X SKU exists in RECENT TOOL CONTEXT/RAG_HISTORY, in which case use `product_detail_refetch`. "
             "- If the user asks for similar products to X and X exists in RECENT TOOL CONTEXT/RAG_HISTORY, build the tool query from X's FEATURES/attributes or if X is not found, use the literal product name X as the query, for tool `product_knowledge_base_retriever`. "
             "- If context already covers the follow-up, return decision `use_history` and no tool. "
             "- If user wants old + new (e.g., compare), return decision `history_and_tool` and provide tool params for the NEW search; include history_skus for the old items. "
-            "Return STRICT JSON: {\"decision\":\"use_history|call_tool|history_and_tool|chitchat\",\"tool\":\"product_detail_refetch|product_knowledge_base_retriever\",\"parameters\":{},\"history_skus\":[],\"reason\":\"short\"}. "
+            "Return STRICT JSON: {\"decision\":\"use_history|call_tool|history_and_tool|chitchat\",\"tool\":\"product_detail_refetch|product_knowledge_base_retriever|faq_knowledge_base_retriever\",\"parameters\":{},\"history_skus\":[],\"reason\":\"short\"}. "
             "Do not ask clarifying questions."
         )
         try:
@@ -945,6 +985,16 @@ class EnhancedPipeline:
         category_hint_norm: Optional[str] = None
         category = base_category
 
+        if decision != "chitchat" and self._is_faq_query(user_q):
+            if not (isinstance(route_payload, dict) and route_payload.get("tool") == "faq_knowledge_base_retriever"):
+                route_payload = {
+                    "tool": "faq_knowledge_base_retriever",
+                    "parameters": {"query": [user_q]},
+                    "reason": router_reason or "faq_keyword_route",
+                }
+                decision = "call_tool"
+                router_reason = route_payload["reason"]
+
         if decision == "chitchat":
             context_source = "conversation"
             system = chitchat_system_prompt()
@@ -1055,6 +1105,169 @@ class EnhancedPipeline:
             tool_exec_start = time.perf_counter()
 
             refetched_skus: List[str] = []
+
+            if tool_name == "faq_knowledge_base_retriever":
+                raw_query_val = tool_params.get("query") if isinstance(tool_params, dict) else None
+                if raw_query_val is None and isinstance(tool_params, dict):
+                    raw_query_val = tool_params.get("queries") or tool_params.get("search_query")
+
+                queries_for_tool: List[str] = []
+                if isinstance(raw_query_val, str) and raw_query_val.strip():
+                    queries_for_tool = [raw_query_val.strip()]
+                elif isinstance(raw_query_val, (list, tuple)):
+                    queries_for_tool = [str(q).strip() for q in raw_query_val if str(q).strip()]
+                else:
+                    queries_for_tool = [user_q]
+
+                faq_contexts: List[Dict[str, Any]] = []
+                faq_tool = tool_registry.get_tool("faq_knowledge_base_retriever")
+                exec_result: Dict[str, Any] = {"success": False, "error": "faq_tool_missing"}
+                if faq_tool:
+                    extra_params: Dict[str, Any] = {}
+                    if isinstance(tool_params, dict):
+                        extra_params = {k: v for k, v in tool_params.items() if k == "top_k"}
+                    exec_result = tool_executor.execute_tool(
+                        faq_tool,
+                        {"query": queries_for_tool, **extra_params},
+                        use_cache=True,
+                        session_id=session_key,
+                    )
+                    tool_results.append(exec_result)
+                    tools_used.append(faq_tool.name)
+                    if exec_result.get("success"):
+                        payload = exec_result.get("result", {}) or {}
+                        faq_contexts = payload.get("contexts") or []
+                        per_query_results.extend(payload.get("per_query_results") or [])
+                        queries_used = payload.get("queries") or queries_for_tool
+                else:
+                    tool_results.append(exec_result)
+                timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
+
+                # Build context string for LLM
+                context_lines: List[str] = []
+                for idx, ctx in enumerate(faq_contexts[:5], 1):
+                    question = str(ctx.get("question") or "").strip()
+                    answer_text = str(ctx.get("answer") or ctx.get("text") or "").strip()
+                    if question:
+                        context_lines.append(f"FAQ {idx} Question: {question}")
+                    if answer_text:
+                        context_lines.append(f"FAQ {idx} Answer: {answer_text}")
+                faq_context_text = "\n".join(context_lines) if context_lines else "No FAQ context available."
+
+                faq_system = (
+                    "You are a precise FAQ assistant for a beauty catalog. "
+                    "Use ONLY the provided FAQ context to answer. "
+                    "If the context is insufficient, respond with exactly: Not enough context"
+                )
+                faq_prompt_parts = [
+                    f"User question: {user_q}",
+                    f"Recent conversation: {recent_conv_text or 'None'}",
+                    "FAQ context:",
+                    faq_context_text,
+                    "Respond in 2-4 clear sentences.",
+                ]
+                faq_prompt = "\n\n".join(faq_prompt_parts)
+
+                llm_start = time.perf_counter()
+                answer_tokens: List[str] = []
+
+                answer, total_latency, first_latency = llm_generate(
+                    FAQ_LLM,
+                    faq_system,
+                    faq_prompt,
+                    max_tokens=220,
+                    is_main_llm=True,
+                    stream_callback=None,
+                    request_id=request_id,
+                )
+
+                fallback_used = answer.strip().lower().startswith("not enough context")
+                if fallback_used:
+                    fallback_system = (
+                        "You are an expert support assistant for a beauty retailer. "
+                        "Answer using your own knowledge of common policies, troubleshooting steps, and beauty best practices. "
+                        "If unsure, be honest."
+                    )
+                    fallback_prompt = (
+                        f"The FAQ snippets did not cover the question.\n"
+                        f"Question: {user_q}\n"
+                        f"Recent conversation: {recent_conv_text or 'None'}"
+                    )
+                    fallback_answer, fallback_total, fallback_first = llm_generate(
+                        FALLBACK_FAQ_LLM,
+                        fallback_system,
+                        fallback_prompt,
+                        max_tokens=220,
+                        is_main_llm=True,
+                        stream_callback=None,
+                        request_id=request_id,
+                    )
+                    answer = fallback_answer.strip()
+                    answer_tokens = [answer]
+                    timings["faq_fallback_ms"] = (fallback_total or 0.0) * 1000
+                    timings["llm_first_token_ms"] = (fallback_first or 0.0) * 1000
+                    timings["llm_total_ms"] = (fallback_total or 0.0) * 1000
+                    timings["first_token_overall_ms"] = ((llm_start - t_start) + (fallback_first or 0.0)) * 1000
+                else:
+                    answer = answer.strip()
+                    answer_tokens = [answer]
+                    timings["llm_first_token_ms"] = (first_latency or 0.0) * 1000
+                    timings["llm_total_ms"] = (total_latency or 0.0) * 1000
+                    timings["first_token_overall_ms"] = ((llm_start - t_start) + (first_latency or 0.0)) * 1000
+
+                if stream_callback:
+                    stream_callback(answer)
+
+                timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
+
+                self.memory.append_assistant(base_category, answer)
+
+                self._log_stage(
+                    session_key,
+                    "llm_response",
+                    "faq_answer",
+                    {
+                        "request_id": request_id,
+                        "answer": answer,
+                        "first_token_ms": timings.get("llm_first_token_ms"),
+                        "total_ms": timings.get("llm_total_ms"),
+                        "fallback_used": fallback_used,
+                        "faq_contexts": len(faq_contexts),
+                    },
+                )
+                self._log_stage(
+                    session_key,
+                    "pipeline_complete",
+                    "simple_parallel_faq",
+                    {"request_id": request_id, "timings_ms": timings},
+                )
+
+                return {
+                    "category": base_category,
+                    "intent": "faq",
+                    "cached": bool(exec_result.get("cached")),
+                    "answer": answer,
+                    "spoken_response": answer,
+                    "recommendations": [],
+                    "timings_ms": timings,
+                    "context_inherited": False,
+                    "recent_category": base_category,
+                    "nlp_metrics": {
+                        "method": "faq_tool",
+                        "router_label": router_label,
+                        "router_decision": decision,
+                        "router_reason": router_reason,
+                        "context_source": "faq_tool",
+                    },
+                    "tools_used": tools_used,
+                    "tool_results": tool_results,
+                    "answer_stream": answer_tokens or [answer],
+                    "canvas_spec": None,
+                    "architecture": "simple_parallel",
+                    "context_source": "faq_tool",
+                    "tool_contexts": faq_contexts,
+                    "per_query_results": per_query_results,
+                }
 
             if tool_name == "product_detail_refetch":
                 sku_val = tool_params.get("sku") if isinstance(tool_params, dict) else None

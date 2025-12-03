@@ -12,6 +12,8 @@ MODEL_FAST_CLASSIFIER = "gpt-4o-mini"
 MODEL_TOOL = "gpt-4o"  # text-only/tool routing
 MODEL_AUDIO = os.getenv("MODEL_AUDIO", "qwen3:30b-a3b-instruct-2507-q4_K_M")  # final streaming model (Ollama)
 MODEL_MAIN = MODEL_AUDIO
+FAQ_LLM = MODEL_MAIN
+FALLBACK_FAQ_LLM = os.getenv("FALLBACK_FAQ_LLM", "gpt-5.1")
 MODEL_SUMMARY = MODEL_SMALL
 MODEL_CHITCHAT_CLASSIFIER = os.getenv("MODEL_CHITCHAT_CLASSIFIER", "gpt-oss:20b")
 MODEL_ROUTER = os.getenv("MODEL_ROUTER", "gpt-oss:20b")
@@ -45,6 +47,8 @@ __all__ = [
     "MODEL_MAIN",
     "MODEL_SUMMARY",
     "MODEL_AUDIO",
+    "FAQ_LLM",
+    "FALLBACK_FAQ_LLM",
     "MODEL_CHITCHAT_CLASSIFIER",
     "MODEL_ROUTER",
     "QWEN_CHITCHAT_TIMEOUT",
