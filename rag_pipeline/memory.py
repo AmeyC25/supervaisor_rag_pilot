@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 
 @dataclass
@@ -15,10 +15,35 @@ class Turn:
 
 
 @dataclass
+class CachedToolContext:
+    query: str
+    query_embedding: List[float]
+    category: str
+    recommendations: List[Dict[str, Any]]
+    timestamp: float
+
+
+@dataclass
 class CatState:
     turns: List[Turn] = field(default_factory=list)
     rolling_summary: Optional[str] = None
     last_entity: Optional[str] = None
+    last_entity_id: Optional[str] = None
+    last_docs: List[Any] = field(default_factory=list)
+    recent_tool_contexts: List[CachedToolContext] = field(default_factory=list)
+    preferences: Dict[str, str] = field(default_factory=dict)
+    last_product_info: Optional[Dict[str, Any]] = None
+    last_product_timestamp: float = 0.0
+    recent_products: List["ProductMemoryEntry"] = field(default_factory=list)
+    next_recommendation_offset: int = 0
+
+
+@dataclass
+class ProductMemoryEntry:
+    product: Dict[str, Any]
+    confidence: float
+    source: str
+    timestamp: float
 
 
 class Memory:
@@ -62,6 +87,41 @@ class Memory:
             "timestamp": time.time(),
         })
 
+    def store_tool_context(
+        self,
+        cat: str,
+        query: str,
+        query_embedding: List[float],
+        recommendations: List[Dict[str, Any]],
+        max_entries: int = 3,
+    ) -> None:
+        state = self.get(cat)
+        context = CachedToolContext(
+            query=query,
+            query_embedding=query_embedding,
+            category=cat,
+            recommendations=recommendations,
+            timestamp=time.time(),
+        )
+        state.recent_tool_contexts.insert(0, context)
+        if len(state.recent_tool_contexts) > max_entries:
+            state.recent_tool_contexts = state.recent_tool_contexts[:max_entries]
+
+    def get_recent_tool_contexts(self, cat: str) -> List[CachedToolContext]:
+        return list(self.get(cat).recent_tool_contexts)
+
+    def get_all_recent_tool_contexts(self) -> List[CachedToolContext]:
+        contexts: List[CachedToolContext] = []
+        for state in self.by_cat.values():
+            contexts.extend(state.recent_tool_contexts)
+        return contexts
+
+    def get_latest_tool_context(self, cat: Optional[str]) -> Optional[CachedToolContext]:
+        if not cat:
+            return None
+        contexts = self.get(cat).recent_tool_contexts
+        return contexts[0] if contexts else None
+
     def get_recent_categories(self, n: int = 3) -> List[str]:
         if not self.conversation_history:
             return []
@@ -76,6 +136,122 @@ class Memory:
                 return turn["category"]
         return None
 
+    def set_preference(self, cat: str, topic: str, value: str) -> None:
+        state = self.get(cat)
+        state.preferences[topic] = value.strip()
+
+    def has_preference(self, cat: str, topic: str) -> bool:
+        state = self.get(cat)
+        return topic in state.preferences
+
+    def get_preferences(self, cat: str) -> Dict[str, str]:
+        state = self.get(cat)
+        return dict(state.preferences)
+
+    def clear_preferences(self, cat: str, topics: Optional[List[str]] = None) -> None:
+        state = self.get(cat)
+        if topics is None:
+            state.preferences.clear()
+            return
+        for topic in topics:
+            state.preferences.pop(topic, None)
+
+    def set_last_product(
+        self,
+        cat: str,
+        product: Dict[str, Any],
+        *,
+        confidence: float = 1.0,
+        source: str = "unknown",
+        max_entries: int = 5,
+    ) -> None:
+        state = self.get(cat)
+        entry = ProductMemoryEntry(
+            product=dict(product),
+            confidence=max(0.0, float(confidence)),
+            source=source,
+            timestamp=time.time(),
+        )
+        state.recent_products.insert(0, entry)
+
+        deduped: List[ProductMemoryEntry] = []
+        seen: set[str] = set()
+        for item in state.recent_products:
+            sku = str(
+                item.product.get("sku")
+                or item.product.get("SKU")
+                or item.product.get("id")
+                or item.product.get("product_id")
+                or ""
+            )
+            key = sku or str(id(item.product))
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(item)
+            if len(deduped) >= max_entries:
+                break
+
+        state.recent_products = deduped
+        state.last_product_info = dict(entry.product)
+        state.last_product_timestamp = entry.timestamp
+
+    def get_last_product_entry(
+        self,
+        cat: Optional[str],
+        *,
+        min_confidence: float = 0.0,
+    ) -> Optional[ProductMemoryEntry]:
+        if not cat:
+            return None
+        state = self.get(cat)
+        if not state.recent_products:
+            return None
+        for entry in state.recent_products:
+            if entry.confidence >= min_confidence:
+                return entry
+        # return most recent even if below threshold
+        return state.recent_products[0]
+
+    def get_last_product(self, cat: Optional[str], *, min_confidence: float = 0.0) -> Optional[Dict[str, Any]]:
+        if not cat:
+            return None
+        entry = self.get_last_product_entry(cat, min_confidence=min_confidence)
+        if not entry:
+            return None
+        return dict(entry.product)
+
+    def get_recommendation_offset(self, cat: Optional[str]) -> int:
+        if not cat:
+            return 0
+        return self.get(cat).next_recommendation_offset
+
+    def set_recommendation_offset(self, cat: Optional[str], offset: int) -> None:
+        if not cat:
+            return
+        self.get(cat).next_recommendation_offset = max(0, int(offset))
+
+    def get_seen_skus(self, cat: Optional[str], limit: int = 12) -> List[str]:
+        if not cat:
+            return []
+        state = self.get(cat)
+        seen: List[str] = []
+        for entry in state.recent_products:
+            sku = (
+                entry.product.get("sku")
+                or entry.product.get("SKU")
+                or entry.product.get("product_id")
+                or entry.product.get("id")
+            )
+            if not sku:
+                continue
+            sku_str = str(sku).strip().lower()
+            if sku_str and sku_str not in seen:
+                seen.append(sku_str)
+            if len(seen) >= limit:
+                break
+        return seen
+
     def last_k_text(self, cat: str, k: int) -> str:
         state = self.get(cat)
         return "\n".join(f"{turn.role}: {turn.text}" for turn in state.turns[-k:])
@@ -85,4 +261,4 @@ class Memory:
         return "\n".join(f"{turn.role}: {turn.text}" for turn in state.turns)
 
 
-__all__ = ["Turn", "CatState", "Memory"]
+__all__ = ["Turn", "CatState", "ProductMemoryEntry", "Memory"]

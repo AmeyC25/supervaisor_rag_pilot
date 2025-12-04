@@ -1,3 +1,11 @@
 .env
 venv/
+.venv/
 rag_pipeline/__pycache__
+cache/
+__pycache__/
+intricate-dryad-448505-v9-2eab55362b6c.json
+logs/interaction_logs.db
+realtimesst.log
+test.ipynb
+ttsnv/

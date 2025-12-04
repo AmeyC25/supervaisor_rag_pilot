@@ -10,6 +10,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from telemetry.event_logger import event_logger
+
+from .recommendation_system import ProductRecommendationSystem
+
 
 class Tool:
     """Abstract base class for all tools."""
@@ -17,6 +21,7 @@ class Tool:
     def __init__(self, name: str, description: str):
         self.name = name
         self.description = description
+        self.dependencies: Dict[str, Any] = {}
 
     def get_schema(self) -> dict:
         """Return OpenAI function schema for this tool."""
@@ -25,6 +30,10 @@ class Tool:
     def execute(self, **kwargs) -> dict:
         """Execute the tool with given parameters."""
         raise NotImplementedError
+
+    def add_dependencies(self, dependencies: Dict[str, Any]):
+        """Add dependencies to the tool."""
+        self.dependencies.update(dependencies)
 
     def validate_params(self, params: dict) -> bool:
         """Validate parameters before execution."""
@@ -43,6 +52,12 @@ class ToolRegistry:
         with self.lock:
             self.tools[tool.name] = tool
             print(f"🔧 Registered tool: {tool.name}")
+
+    def add_tool_dependencies(self, dependencies: Dict[str, Any]):
+        """Add dependencies to all registered tools."""
+        with self.lock:
+            for tool in self.tools.values():
+                tool.add_dependencies(dependencies)
 
     def get_tool(self, name: str) -> Optional[Tool]:
         """Get a tool by name."""
@@ -92,11 +107,28 @@ class ToolExecutor:
             return False
         return True
 
-    def execute_tool(self, tool: Tool, params: dict, use_cache: bool = True) -> dict:
+    def execute_tool(
+        self,
+        tool: Tool,
+        params: Optional[dict] = None,
+        use_cache: bool = True,
+        extra_context: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
+    ) -> dict:
         """Execute a tool with caching and error handling."""
-        cache_key = self._cache_key(tool.name, params)
+        call_params: Dict[str, Any] = dict(params or {})
+        if extra_context:
+            call_params.update(extra_context)
+
+        cache_key = self._cache_key(tool.name, call_params)
 
         if use_cache and self._is_cached(cache_key):
+            event_logger.log_tool_event(
+                session_id,
+                tool.name,
+                "cached_success",
+                {"params": call_params, "result": self.cache[cache_key]},
+            )
             return {
                 "success": True,
                 "result": self.cache[cache_key],
@@ -105,18 +137,37 @@ class ToolExecutor:
             }
 
         try:
-            if not tool.validate_params(params):
+            if not tool.validate_params(call_params):
+                event_logger.log_tool_event(
+                    session_id,
+                    tool.name,
+                    "validation_failed",
+                    {"params": call_params},
+                )
                 return {
                     "success": False,
                     "error": f"Invalid parameters for tool {tool.name}",
                     "tool_name": tool.name,
                 }
 
-            result = tool.execute(**params)
+            event_logger.log_tool_event(
+                session_id,
+                tool.name,
+                "start",
+                {"params": call_params},
+            )
+            result = tool.execute(**call_params)
 
             if use_cache:
                 self.cache[cache_key] = result
                 self.cache_ttl[cache_key] = time.time()
+
+            event_logger.log_tool_event(
+                session_id,
+                tool.name,
+                "success",
+                {"params": call_params, "result": result},
+            )
 
             return {
                 "success": True,
@@ -126,13 +177,24 @@ class ToolExecutor:
             }
 
         except Exception as exc:  # pragma: no cover - defensive logging
+            event_logger.log_tool_event(
+                session_id,
+                tool.name,
+                "error",
+                {"params": call_params, "error": str(exc)},
+            )
             return {
                 "success": False,
                 "error": str(exc),
                 "tool_name": tool.name,
             }
 
-    def execute_multiple_tools(self, tool_calls: List[dict], registry: ToolRegistry) -> List[dict]:
+    def execute_multiple_tools(
+        self,
+        tool_calls: List[dict],
+        registry: ToolRegistry,
+        session_id: Optional[str] = None,
+    ) -> List[dict]:
         """Execute multiple tools in parallel."""
         results = []
         futures = []
@@ -142,7 +204,7 @@ class ToolExecutor:
             tool = registry.get_tool(tool_name)
 
             if tool:
-                future = self.executor.submit(self.execute_tool, tool, params)
+                future = self.executor.submit(self.execute_tool, tool, params, True, None, session_id)
                 futures.append(future)
             else:
                 results.append({
@@ -165,141 +227,15 @@ class ToolExecutor:
         return results
 
 
-class RealTimePriceTool(Tool):
-    """Get real-time pricing information for products."""
+class ProductKnowledgeBaseRetriever(Tool):
+    """Query the product knowledge base to get information about products."""
 
     def __init__(self):
-        super().__init__("get_real_time_price", "Get current pricing and availability for a product")
-
-    def get_schema(self) -> dict:
-        return {
-            "type": "function",
-            "function": {
-                "name": self.name,
-                "description": self.description,
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "product_name": {
-                            "type": "string",
-                            "description": "Name of the product (e.g., 'Nike Pegasus 40', 'Adidas Boston 12')",
-                        },
-                        "size": {
-                            "type": "string",
-                            "description": "Product size (e.g., shoe size or volume)",
-                            "default": None,
-                        },
-                        "location": {
-                            "type": "string",
-                            "description": "Location or store to check (optional)",
-                            "default": None,
-                        },
-                    },
-                    "required": ["product_name"],
-                },
-            },
-        }
-
-    def execute(self, product_name: str, size: Optional[str] = None, location: Optional[str] = None) -> dict:
-        price = random.uniform(80, 180)
-        stock_level = random.choice(["In Stock", "Low Stock", "Out of Stock", "Pre-order"])
-        estimated_delivery = datetime.now() + timedelta(days=random.randint(2, 7))
-
-        return {
-            "product_name": product_name,
-            "size": size,
-            "location": location,
-            "price": round(price, 2),
-            "currency": "USD",
-            "stock_status": stock_level,
-            "estimated_delivery": estimated_delivery.strftime("%Y-%m-%d"),
-            "retailer": random.choice(["Nike.com", "Adidas.com", "Amazon", "Foot Locker"]),
-        }
-
-
-class ProductComparisonTool(Tool):
-    """Compare features and specifications between products."""
-
-    def __init__(self):
-        super().__init__("compare_products", "Compare features, specs, and value between products")
-
-    def get_schema(self) -> dict:
-        return {
-            "type": "function",
-            "function": {
-                "name": self.name,
-                "description": self.description,
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "product1": {"type": "string", "description": "First product to compare"},
-                        "product2": {"type": "string", "description": "Second product to compare"},
-                        "comparison_aspects": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Specific aspects to compare (e.g., price, durability, comfort)",
-                            "default": ["price", "features", "value"],
-                        },
-                    },
-                    "required": ["product1", "product2"],
-                },
-            },
-        }
-
-    def execute(self, product1: str, product2: str, comparison_aspects: Optional[List[str]] = None) -> dict:
-        if comparison_aspects is None:
-            comparison_aspects = ["price", "features", "value", "durability"]
-
-        comparison_data = {
-            "products": [product1, product2],
-            "comparison_date": datetime.now().strftime("%Y-%m-%d"),
-            "aspects": {},
-            "overall_winner": None,
-            "recommendation": "",
-        }
-
-        for aspect in comparison_aspects:
-            if aspect.lower() == "price":
-                comparison_data["aspects"][aspect] = {
-                    "winner": random.choice([product1, product2]),
-                    "details": f"{product1}: $130, {product2}: $140",
-                    "score_difference": "7% cheaper",
-                }
-            elif aspect.lower() == "durability":
-                comparison_data["aspects"][aspect] = {
-                    "winner": random.choice([product1, product2]),
-                    "details": "Based on material quality and user reviews",
-                    "score_difference": "15% more durable",
-                }
-            elif aspect.lower() == "comfort":
-                comparison_data["aspects"][aspect] = {
-                    "winner": random.choice([product1, product2]),
-                    "details": "Cushioning and fit analysis",
-                    "score_difference": "Better arch support",
-                }
-            else:
-                comparison_data["aspects"][aspect] = {
-                    "winner": random.choice([product1, product2]),
-                    "details": f"Comparative analysis of {aspect}",
-                    "score_difference": "Slight advantage",
-                }
-
-        winners = [data["winner"] for data in comparison_data["aspects"].values()]
-        comparison_data["overall_winner"] = max(set(winners), key=winners.count)
-        comparison_data["recommendation"] = (
-            f"Based on {len(comparison_aspects)} factors, {comparison_data['overall_winner']} "
-            "is the better choice for most users."
+        super().__init__(
+            "product_knowledge_base_retriever",
+            "Query the product knowledge base for information about products, features, and comparisons.",
         )
 
-        return comparison_data
-
-
-class InventoryCheckTool(Tool):
-    """Check product availability and inventory levels."""
-
-    def __init__(self):
-        super().__init__("check_inventory", "Check product availability across different locations and sizes")
-
     def get_schema(self) -> dict:
         return {
             "type": "function",
@@ -309,140 +245,97 @@ class InventoryCheckTool(Tool):
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "product_name": {"type": "string", "description": "Product name to check inventory for"},
-                        "location": {
-                            "type": "string",
-                            "description": "Location/region to check (e.g., 'US', 'California', 'New York')",
-                            "default": "US",
+                        "query": {
+                            "description": "User search query. Accepts a string or an array of strings when multiple products are requested.",
+                            "oneOf": [
+                                {"type": "string"},
+                                {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "minItems": 1,
+                                },
+                            ],
                         },
-                        "size_range": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Specific sizes to check availability for",
-                            "default": [],
-                        },
-                    },
-                    "required": ["product_name"],
-                },
-            },
-        }
-
-    def execute(self, product_name: str, location: str = "US", size_range: Optional[List[str]] = None) -> dict:
-        if size_range is None:
-            size_range = []
-
-        inventory = {
-            "product_name": product_name,
-            "location": location,
-            "last_updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "sizes": {},
-            "recommended_store": random.choice(["Flagship Store", "Online Exclusive", "Partner Retailer"]),
-            "pickup_available": random.choice([True, False]),
-        }
-
-        default_sizes = ["7", "8", "9", "10", "11", "12"] if not size_range else size_range
-        for size in default_sizes:
-            inventory["sizes"][size] = {
-                "stock_status": random.choice(["In Stock", "Low Stock", "Pre-order", "Out of Stock"]),
-                "quantity": random.randint(0, 20),
-                "next_restock": (datetime.now() + timedelta(days=random.randint(3, 14))).strftime("%Y-%m-%d"),
-            }
-
-        return inventory
-
-
-class SizeRecommendationTool(Tool):
-    """Provide size recommendations based on user profile."""
-
-    def __init__(self):
-        super().__init__("get_size_recommendation", "Recommend shoe sizes based on user measurements and preferences")
-
-    def get_schema(self) -> dict:
-        return {
-            "type": "function",
-            "function": {
-                "name": self.name,
-                "description": self.description,
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "product_name": {"type": "string", "description": "Name of the shoe the user is interested in"},
-                        "foot_length_cm": {"type": "number", "description": "User foot length in centimeters"},
-                        "current_shoe_size": {
+                        "category_hint": {
                             "type": "string",
-                            "description": "Current shoe size in other brands",
+                            "description": "A hint for the product category to narrow down the search.",
                             "default": None,
                         },
-                        "width_preference": {
-                            "type": "string",
-                            "enum": ["narrow", "regular", "wide", "extra_wide"],
-                            "description": "Foot width preference",
-                            "default": "regular",
-                        },
-                        "usage_type": {
-                            "type": "string",
-                            "enum": ["running", "walking", "casual", "training"],
-                            "description": "Primary usage type",
-                            "default": "running",
-                        },
                     },
-                    "required": ["product_name"],
+                    "required": ["query"],
                 },
             },
         }
 
-    def execute(
-        self,
-        product_name: str,
-        foot_length_cm: Optional[float] = None,
-        current_shoe_size: Optional[str] = None,
-        width_preference: str = "regular",
-        usage_type: str = "running",
-    ) -> dict:
-        recommendation_data = {
-            "product_name": product_name,
-            "recommended_size": "9.5",
-            "confidence_level": "High",
-            "size_range": ["9", "9.5", "10"],
-            "width_recommendation": width_preference,
-            "fit_notes": [],
-            "sizing_tips": [],
-            "alternative_sizes": {},
+    def execute(self, query: Any, category_hint: Optional[str] = None) -> dict:
+        rec_system: Optional[ProductRecommendationSystem] = self.dependencies.get("rec_system")
+        if not rec_system:
+            return {"success": False, "message": "Recommendation system not available."}
+
+        # Normalize to a list of queries to support multi-product requests
+        raw_queries: List[str] = []
+        if isinstance(query, str):
+            raw_queries = [query]
+        elif isinstance(query, (list, tuple)):
+            raw_queries = [str(q) for q in query if q is not None]
+        else:
+            raw_queries = [str(query)]
+
+        queries: List[str] = [q.strip() for q in raw_queries if q and str(q).strip()]
+        if not queries:
+            return {"success": False, "message": "Empty query provided."}
+
+        top_k = self.dependencies.get("TOPK_RETRIEVE", 5)
+        aggregated: List[Dict[str, Any]] = []
+        per_query_results: List[Dict[str, Any]] = []
+
+        for q in queries:
+            result = rec_system.get_recommendations(
+                q,
+                top_k,
+                True,
+                category_hint,
+            )
+            recs = result.get("recommendations", [])
+            per_query_results.append({
+                "query": q,
+                "recommendations": recs,
+                "raw_result": result,
+            })
+            aggregated.extend(recs if isinstance(recs, list) else [])
+
+        # Deduplicate combined recommendations by SKU/title
+        deduped: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in aggregated:
+            if not isinstance(item, dict):
+                continue
+            sku = str(item.get("sku") or item.get("id") or item.get("product_id") or "").strip().lower()
+            key = sku or f"{str(item.get('brand') or '').strip().lower()}::{str(item.get('title') or item.get('name') or '').strip().lower()}"
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            deduped.append(item)
+
+        success_flag = any(entry.get("recommendations") for entry in per_query_results)
+        return {
+            "success": success_flag,
+            "query": queries[0],
+            "queries": queries,
+            "category_hint": category_hint,
+            "recommendations": deduped,
+            "per_query_results": per_query_results,
         }
 
-        if foot_length_cm:
-            us_size = round((foot_length_cm - 22) / 0.847 + 6, 1)
-            recommendation_data["recommended_size"] = str(us_size)
-            recommendation_data["confidence_level"] = "Very High"
-        elif current_shoe_size:
-            try:
-                base_size = float(current_shoe_size)
-                if "nike" in product_name.lower():
-                    adjusted_size = base_size
-                elif "adidas" in product_name.lower():
-                    adjusted_size = base_size + 0.5
-                else:
-                    adjusted_size = base_size
-                recommendation_data["recommended_size"] = str(adjusted_size)
-            except ValueError:
-                recommendation_data["recommended_size"] = "9.5"
 
-        if usage_type == "running":
-            recommendation_data["fit_notes"].append("Consider going 0.5 size up for running to allow toe room")
-            recommendation_data["sizing_tips"].append("Try on shoes in the afternoon when feet are slightly swollen")
-
-        if width_preference == "wide":
-            recommendation_data["fit_notes"].append("Look for wide-width versions if available")
-            recommendation_data["alternative_sizes"]["wide_option"] = f"{recommendation_data['recommended_size']} Wide"
-
-        return recommendation_data
-
-
-class ToolOverviewTool(Tool):
-    """Summarize available tools and their capabilities."""
+class FaqKnowledgeBaseRetriever(Tool):
+    """Semantic FAQ retriever backed by the dedicated FAQ collection."""
 
     def __init__(self):
-        super().__init__("get_tool_overview", "List available tools with descriptions and use cases")
+        super().__init__(
+            "faq_knowledge_base_retriever",
+            "Search the FAQ/technical knowledge base for policy or troubleshooting answers.",
+        )
 
     def get_schema(self) -> dict:
         return {
@@ -452,22 +345,160 @@ class ToolOverviewTool(Tool):
                 "description": self.description,
                 "parameters": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "query": {
+                            "description": "User question or list of questions to match against the FAQ collection.",
+                            "oneOf": [
+                                {"type": "string"},
+                                {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "minItems": 1,
+                                },
+                            ],
+                        },
+                        "top_k": {
+                            "type": "integer",
+                            "description": "How many FAQ passages to return (defaults to server setting).",
+                        },
+                    },
+                    "required": ["query"],
                 },
             },
         }
 
-    def execute(self) -> dict:
-        overview = []
-        for tool in tool_registry.get_all_tools():
-            schema = tool.get_schema()
-            func_info = schema.get("function", {})
-            overview.append({
-                "name": func_info.get("name", tool.name),
-                "description": func_info.get("description", tool.description),
-                "parameters": func_info.get("parameters", {}),
-            })
-        return {"tools": overview}
+    def execute(self, query: Any, top_k: Optional[int] = None) -> dict:
+        faq_search = self.dependencies.get("faq_search")
+        if not faq_search or not getattr(faq_search, "is_ready", False):
+            return {"success": False, "message": "FAQ search not available."}
+
+        raw_queries: List[str] = []
+        if isinstance(query, str):
+            raw_queries = [query]
+        elif isinstance(query, (list, tuple)):
+            raw_queries = [str(q) for q in query if q is not None]
+        else:
+            raw_queries = [str(query)]
+
+        queries: List[str] = [q.strip() for q in raw_queries if q and str(q).strip()]
+        if not queries:
+            return {"success": False, "message": "Empty FAQ query provided."}
+
+        k = max(1, int(top_k)) if top_k else None
+        aggregated: List[Dict[str, Any]] = []
+        per_query_results: List[Dict[str, Any]] = []
+
+        for q in queries:
+            results = faq_search.search(q, top_k=k)
+            per_query_results.append({"query": q, "results": results})
+            aggregated.extend(results)
+
+        deduped: List[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in aggregated:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or "").strip()
+            if item_id and item_id in seen_ids:
+                continue
+            seen_ids.add(item_id)
+            deduped.append(item)
+
+        success_flag = bool(deduped)
+        return {
+            "success": success_flag,
+            "query": queries[0],
+            "queries": queries,
+            "contexts": deduped[: k or len(deduped)],
+            "per_query_results": per_query_results,
+        }
+
+
+class ProductDetailRefetch(Tool):
+    """Fetch fresh product details by SKU when the user references a known item."""
+
+    def __init__(self):
+        super().__init__(
+            "product_detail_refetch",
+            "Fetch a single product by SKU to refresh details for a referenced item.",
+        )
+
+    def get_schema(self) -> dict:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "sku": {
+                            "type": "string",
+                            "description": "Exact SKU of the product to refresh.",
+                        },
+                    },
+                    "required": ["sku"],
+                },
+            },
+        }
+
+    def execute(self, sku: str) -> dict:
+        rec_system: Optional[ProductRecommendationSystem] = self.dependencies.get("rec_system")
+        if not rec_system:
+            return {"success": False, "message": "Recommendation system not available."}
+
+        if not sku:
+            return {"success": False, "message": "SKU is required"}
+
+        result = rec_system.get_product_info(sku)
+        if not result.get("success"):
+            return result
+
+        product = result.get("product") or {}
+        return {
+            "success": True,
+            "sku": sku,
+            "product": product,
+            "recommendations": [product],
+            "per_query_results": [{"sku": sku, "product": product}],
+        }
+
+
+class CanvasPayloadTool(Tool):
+    """Dummy tool so the LLM can emit structured canvas specs via function calling."""
+
+    def __init__(self):
+        super().__init__(
+            "canvas_payload",
+            "Emit a structured UI payload for the shopper display. Must include component and props.",
+        )
+
+    def get_schema(self) -> dict:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "component": {
+                            "type": "string",
+                            "description": "One of: Display, Product, Options, Comparison.",
+                        },
+                        "props": {
+                            "type": "object",
+                            "description": "React props for the canvas component. Should include products or highlighted SKUs.",
+                        },
+                    },
+                    "required": ["component", "props"],
+                },
+            },
+        }
+
+    def execute(self, **kwargs) -> dict:
+        """No-op executor. Simply echo the payload for logging."""
+        return {"accepted": True, "payload": kwargs}
 
 
 # Global tool registry and executor
@@ -475,11 +506,11 @@ tool_registry = ToolRegistry()
 tool_executor = ToolExecutor()
 
 # Register tools on import
-tool_registry.register(RealTimePriceTool())
-tool_registry.register(ProductComparisonTool())
-tool_registry.register(InventoryCheckTool())
-tool_registry.register(SizeRecommendationTool())
-tool_registry.register(ToolOverviewTool())
+tool_registry.register(ProductKnowledgeBaseRetriever())
+tool_registry.register(FaqKnowledgeBaseRetriever())
+tool_registry.register(ProductDetailRefetch())
+# NOTE: canvas_payload tool is intentionally NOT registered. The canvas
+# spec is generated by a separate canvas agent call for better separation of concerns.
 
 __all__ = [
     "Tool",
@@ -487,9 +518,7 @@ __all__ = [
     "ToolExecutor",
     "tool_registry",
     "tool_executor",
-    "RealTimePriceTool",
-    "ProductComparisonTool",
-    "InventoryCheckTool",
-    "SizeRecommendationTool",
-    "ToolOverviewTool",
+    "ProductKnowledgeBaseRetriever",
+    "FaqKnowledgeBaseRetriever",
+    "ProductDetailRefetch",
 ]

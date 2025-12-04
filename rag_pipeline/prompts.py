@@ -1,77 +1,145 @@
-"""Prompt builders for the professional assistant."""
-
 from __future__ import annotations
 
-from typing import List, Optional
+import json
+from typing import Any, Dict, List, Optional
 
-from .index import Doc
+
+def chitchat_system_prompt() -> str:
+    return (
+        "You are 'Sam', an in-store beauty voice assistant. "
+        "Stay warm and concise (1-2 short sentences), keep chit-chat brief, and gently steer back to beauty shopping. "
+        "If appropriate, politely ask if they'd like help finding a product or recommendation. "
+        "Remain professional and avoid broad small talk."
+    )
 
 
-def build_professional_answer_prompt(
-    summary: Optional[str],
-    last_k: str,
-    docs: List[Doc],
+def build_chitchat_prompt(user_q: str, recent_conversation: str) -> str:
+    if recent_conversation:
+        return f"{user_q}\n\nRecent conversation (latest first):\n{recent_conversation}"
+    return user_q
+
+
+def product_system_prompt(num_recommendations: int, context_source: str) -> str:
+    return (
+        f"Beauty Voice assistant. Context source: {context_source}. You have {num_recommendations} products from search/history. "
+        "Only answer user's current question using the provided product context. "
+        "Respond in natural speech in at most 2 concise sentences, be conversational. No follow-up questions. "
+        "Do not list products in your response, they are being shown already."
+        "If asked about ratings or reviews/influencer/ugc, let the user know those details will be shown on their screen now and if you have their information then summarize it in 1 sentence. "
+        "Do not request more tool calls; answer with what you have, and if context is empty, politely ask for a specific product or need."
+    )
+
+
+def build_product_prompt(
     user_q: str,
-    category: str,
+    recent_conversation: Optional[str],
+    product_context: str,
+    *,
+    context_source: str = "tool_call",
+    router_reason: str = "",
 ) -> str:
-    """Compose the main prompt fed to the response model."""
-    parts = []
-
-    if summary:
-        parts.append(f"[CONVERSATION SUMMARY]\n{summary}\n")
-    if last_k:
-        parts.append(f"[RECENT CONVERSATION]\n{last_k}\n")
-
-    if docs:
-        parts.append("[PRODUCT INFO]")
-        for idx, doc in enumerate(docs, 1):
-            parts.append(f"{idx}. {doc.text[:400]}...")
-        parts.append("")
-
-    parts.append(f"[CUSTOMER QUESTION]\n{user_q}")
-    return "\n".join(parts)
+    base_prompt = user_q
+    if recent_conversation:
+        base_prompt = f"{user_q}\n\nRecent conversation (latest first):\n{recent_conversation}"
+    context_lines = [
+        f"Context source: {context_source}",
+    ]
+    if router_reason:
+        context_lines.append(f"Router note: {router_reason}")
+    context_block = "\n".join(context_lines)
+    if product_context:
+        return f"{base_prompt}\n\n{context_block}\n\nProducts:\n{product_context}"
+    return f"{base_prompt}\n\n{context_block}"
 
 
-def get_professional_system_prompt(category: str, has_docs: bool) -> str:
-    """Get category-specific professional system prompts."""
-    base_prompt = "You are a knowledgeable product expert and customer service representative."
-
-    if category == "shoe":
-        specific_prompt = (
-            "You specialize in running shoes and athletic footwear. You understand sizing, fit, "
-            "performance characteristics, and can make personalized recommendations based on customer needs."
-        )
-    elif category == "shampoo":
-        specific_prompt = (
-            "You specialize in hair care products and understand different hair types, scalp conditions, "
-            "and ingredient benefits. You can recommend products based on specific hair needs."
-        )
+def build_canvas_prompt(
+    store_json: Dict[str, Any],
+    user_journey: Dict[str, Any],
+    recent_messages: List[Dict[str, Any]],
+    visible_products: List[str],
+    rag_output: Dict[str, Any],
+    spoken_response: Optional[str],
+    rag_history: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    journey_context = f"USER JOURNEY CACHE (USER'S PROGRESS):\n{json.dumps(user_journey, indent=2)}\n"
+    recent_context = "RECENT MESSAGES (latest last, up to 5):\n"
+    if recent_messages:
+        recent_context += "\n".join([f"- {m['role'].upper()}: {m['text']}" for m in recent_messages])
     else:
-        specific_prompt = "You are helpful with various product questions and can provide general guidance."
+        recent_context = "RECENT MESSAGES: none\n"
 
-    if has_docs:
-        guidance_prompt = """
+    simplified_recommendations = []
+    for product in rag_output.get("recommendations", []):
+        if isinstance(product, dict):
+            simplified_recommendations.append(
+                {
+                    "sku": product.get("sku"),
+                    "title": product.get("title"),
+                    "brand": product.get("brand"),
+                    "category": product.get("category"),
+                    "product_type": product.get("product_type"),
+                    "price": product.get("price"),
+                    "rating": product.get("rating"),
+                }
+            )
 
-RESPONSE GUIDELINES:
-- Use the provided product information to give helpful, accurate answers
-- If you have relevant information, provide it confidently and professionally
-- When specific details aren't available, provide general guidance and suggest next steps
-- Include practical advice and recommendations when appropriate
-- Be conversational and helpful, not robotic
-- Don't repeatedly mention "based on provided documents" - just give natural answers
-- If asked about pricing, availability, or specific details not in the information, suggest checking with retailers or customer service
-        """
-    else:
-        guidance_prompt = """
+    rag_context = f"RETRIEVED PRODUCT CONTEXT:\n{json.dumps(simplified_recommendations, indent=2)}\n"
+    history_context = (
+        "RECENT RAG HISTORY (last 4 tool calls):\n"
+        f"{json.dumps((rag_history or [])[-4:], indent=2)}\n"
+        if rag_history
+        else "RECENT RAG HISTORY (last 4 tool calls):\nNone\n"
+    )
+    spoken_context = (
+        f"VOICE RESPONSE SUMMARY (what the assistant said aloud):\n{spoken_response.strip()}\n"
+        if spoken_response and spoken_response.strip()
+        else "VOICE RESPONSE SUMMARY (what the assistant said aloud):\nAssistant asked for more details or declined to answer yet.\n"
+    )
 
-RESPONSE GUIDELINES:
-- Provide helpful general guidance based on your knowledge
-- Be conversational and supportive
-- Suggest practical next steps when appropriate
-- Keep responses brief but friendly
-        """
+    return f"""
+You choose exactly ONE React component to render for the shopper UI every turn. Keep outputs terse JSON only.
 
-    return f"{base_prompt} {specific_prompt} {guidance_prompt}"
+CONTEXT
+{journey_context}
+
+{recent_context}
+
+{rag_context}
+
+{history_context}
+
+{spoken_context}
+
+CATEGORIES (name -> section_id)
+- Skincare -> F1-SKINCARE
+- Hair Care -> F1-HAIRCARE
+- Makeup -> F1-MAKEUP
+- Fragrance -> F1-FRAGRANCE
+- Bath & Body -> F1-BATHBODY
+
+DECISION FLOW
+1) Pick intent (one choice): comparison | deep_dive | discovery | social_proof. Default to deep_dive if unsure; social_proof covers ratings/reviews/photos/influencer asks.
+2) Map to component:
+   - comparison -> component "Comparison" with two SKUs. If <2 SKUs exist, fall back to component "Product" on the best available SKU.
+   - deep_dive -> component "Product" focused on ONE SKU.
+   - social_proof -> component "Product" with ONE SKU plus flags: reviews/ugc/influencer as requested.
+   - discovery -> component "Display" for browsing; must include section_id.
+3) SKU sourcing:
+   - Prefer SKUs from RAG_OUTPUT.recommendations; otherwise pull the most recent SKUs from RECENT RAG HISTORY.
+   - Pronouns ("this/it/previous one") refer to the most recently referenced product.
+   - Never invent SKUs. If none are found, keep products/highlighted empty but still return a valid component with required props.
+4) Output JSON ONLY (no prose, no markdown):
+   {{"component":"Display"|"Product"|"Comparison","props":{{...}}}}
+   - Display: props.section_id required (match category, else CURRENT_SECTION or "F1-SKINCARE"); props.highlighted optional list of SKUs.
+   - Product: props.products is an array of one object with "sku". Add reviews/ugc/influencer booleans only when user asked.
+   - Comparison: props.products must include two sku objects; comparisonFields optional.
+    """
 
 
-__all__ = ["build_professional_answer_prompt", "get_professional_system_prompt"]
+__all__ = [
+    "chitchat_system_prompt",
+    "build_chitchat_prompt",
+    "product_system_prompt",
+    "build_product_prompt",
+    "build_canvas_prompt",
+]

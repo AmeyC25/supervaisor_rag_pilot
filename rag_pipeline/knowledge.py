@@ -27,6 +27,26 @@ def _coerce_list(value: Any) -> List[str]:
         return [segment.strip() for segment in value.split(",") if segment.strip()]
     return []
 
+def _normalize_category(value: str) -> str:
+    """Map raw category strings to canonical pipeline categories."""
+    if not value:
+        return "general"
+    lowered = value.strip().lower()
+    replacements = {
+        "hair": "haircare",
+        "hair care": "haircare",
+        "hair-care": "haircare",
+        "hair_care": "haircare",
+        "skin care": "skincare",
+        "skin-care": "skincare",
+        "skin_care": "skincare",
+        "fragrances": "fragrance",
+        "perfumes": "fragrance",
+        "cosmetics": "makeup",
+        "beauty": "makeup",
+    }
+    return replacements.get(lowered, lowered.replace(" ", "_"))
+
 
 def _build_store_lookup(data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     """Build a lookup table for store sections keyed by names and ids."""
@@ -76,8 +96,9 @@ def load_product_docs_from_json(json_path: str, *, verbose: bool = True) -> List
         title = (product.get("title") or sku).strip()
         category_raw = (product.get("category") or "general").strip()
         subcategory_raw = (product.get("product_type") or category_raw).strip()
-        category = category_raw.lower()
-        subcategory = subcategory_raw.lower()
+        category = _normalize_category(category_raw)
+        subcategory_normalized = _normalize_category(subcategory_raw)
+        subcategory = subcategory_normalized if subcategory_normalized != category else subcategory_raw.lower()
         brand = (product.get("brand") or "unknown").strip()
         model = sku.strip()
         price = _safe_float(product.get("price"))
@@ -89,9 +110,7 @@ def load_product_docs_from_json(json_path: str, *, verbose: bool = True) -> List
 
         location_key_candidates = [
             category,
-            subcategory,
             category_raw.lower(),
-            subcategory_raw.lower(),
         ]
         location_info = {}
         for key in location_key_candidates:
@@ -157,6 +176,7 @@ def load_product_docs_from_json(json_path: str, *, verbose: bool = True) -> List
             "store_floor": location_info.get("floor"),
             "last_updated": product.get("last_updated"),
             "ugc_images": product.get("ugc_images"),
+            "product_type": subcategory_raw,
         }
         metadata = {k: v for k, v in metadata.items() if v not in (None, "", [], {})}
 
