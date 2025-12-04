@@ -148,6 +148,7 @@ def chunk_wav_to_pcm_chunks(wav: bytes, sz: int = 48_000) -> list[bytes]:
 
 # ---------- pseudo-streaming class ----------
 _SENTENCE_END_RE = re.compile(r'[.!?\u203c\u2047\u2048\u2049]+["\')\]]?\s*$')
+_CLEAN_RE = re.compile(r"[^A-Za-z0-9 ,.!?';:\\-]+")
 
 class KokoroStreamer:
     """
@@ -204,13 +205,18 @@ class KokoroStreamer:
     def feed_text(self, delta: str) -> None:
         if not delta:
             return
+        clean = _CLEAN_RE.sub("", delta)
+        if not clean:
+            return
         with self._lock:
             if self._t_first_text is None:
                 self._t_first_text = time.perf_counter()
                 if self._on_first_text:
-                    try: self._on_first_text(self._t_first_text)
-                    except Exception: LOG.exception("on_first_text hook failed")
-        self.buf.append(delta)
+                    try:
+                        self._on_first_text(self._t_first_text)
+                    except Exception:
+                        LOG.exception("on_first_text hook failed")
+        self.buf.append(clean)
         self._last_add = time.perf_counter()
         txt = "".join(self.buf)
         if _SENTENCE_END_RE.search(txt) or len(txt) >= self.min_chars:
@@ -246,9 +252,12 @@ class KokoroStreamer:
 
     # internal
     def _flush_async(self, text: str) -> None:
+        clean_text = _CLEAN_RE.sub("", text)
+        if not clean_text.strip():
+            return
         def run():
             try:
-                wav = kokoro_tts_wav_bytes(text, voice=self.voice, lang_code=self.lang)
+                wav = kokoro_tts_wav_bytes(clean_text, voice=self.voice, lang_code=self.lang)
                 if not wav or self._cancel:
                     return
 

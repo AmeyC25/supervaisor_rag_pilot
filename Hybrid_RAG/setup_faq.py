@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import re
+import uuid
 from pathlib import Path
 from typing import Dict, List
 
@@ -126,11 +127,13 @@ async def setup_faq_collection(
                 "source": "faq_seed",
             }
 
+            point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{entry['id']}-{idx}"))
+
             await vector_store.upsert_product(
-                id=f"{entry['id']}-{idx}",
+                id=point_id,
                 vector=dense_vector,
                 sparse=sparse_vector,
-                payload=payload,
+                payload={**payload, "doc_id": entry["id"]},
             )
             total_chunks += 1
 

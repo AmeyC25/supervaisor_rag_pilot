@@ -144,34 +144,6 @@ class EnhancedPipeline:
         return lower.replace(" ", "_")
 
     @staticmethod
-    def _is_faq_query(text: Optional[str]) -> bool:
-        if not text:
-            return False
-        lowered = text.lower()
-        keywords = [
-            "shipping",
-            "delivery",
-            "returns",
-            "refund",
-            "exchange",
-            "order status",
-            "payment",
-            "checkout",
-            "account",
-            "login",
-            "technical",
-            "not working",
-            "error",
-            "support",
-            "faq",
-            "policy",
-            "privacy",
-            "data",
-            "app",
-        ]
-        return any(key in lowered for key in keywords)
-
-    @staticmethod
     def _score_to_confidence(score: float) -> float:
         if score <= 0:
             return 0.0
@@ -985,16 +957,6 @@ class EnhancedPipeline:
         category_hint_norm: Optional[str] = None
         category = base_category
 
-        if decision != "chitchat" and self._is_faq_query(user_q):
-            if not (isinstance(route_payload, dict) and route_payload.get("tool") == "faq_knowledge_base_retriever"):
-                route_payload = {
-                    "tool": "faq_knowledge_base_retriever",
-                    "parameters": {"query": [user_q]},
-                    "reason": router_reason or "faq_keyword_route",
-                }
-                decision = "call_tool"
-                router_reason = route_payload["reason"]
-
         if decision == "chitchat":
             context_source = "conversation"
             system = chitchat_system_prompt()
@@ -1142,7 +1104,7 @@ class EnhancedPipeline:
                 else:
                     tool_results.append(exec_result)
                 timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
-
+                print(f"[DEBUG] FAQ tool executed, results: {exec_result}")
                 # Build context string for LLM
                 context_lines: List[str] = []
                 for idx, ctx in enumerate(faq_contexts[:5], 1):
@@ -1153,7 +1115,7 @@ class EnhancedPipeline:
                     if answer_text:
                         context_lines.append(f"FAQ {idx} Answer: {answer_text}")
                 faq_context_text = "\n".join(context_lines) if context_lines else "No FAQ context available."
-
+                print(f"[DEBUG] FAQ contexts used: {len(faq_contexts)}")
                 faq_system = (
                     "You are a precise FAQ assistant for a beauty catalog. "
                     "Use ONLY the provided FAQ context to answer. "
@@ -1161,7 +1123,6 @@ class EnhancedPipeline:
                 )
                 faq_prompt_parts = [
                     f"User question: {user_q}",
-                    f"Recent conversation: {recent_conv_text or 'None'}",
                     "FAQ context:",
                     faq_context_text,
                     "Respond in 2-4 clear sentences.",
@@ -1170,6 +1131,46 @@ class EnhancedPipeline:
 
                 llm_start = time.perf_counter()
                 answer_tokens: List[str] = []
+                prefix_buffer: List[str] = []
+                prefix_decided = False
+                suppress_stream = False
+                forwarded_initial = False
+                prefix_phrase = "not enough context"
+
+                def _flush_prefix_buffer() -> None:
+                    nonlocal forwarded_initial
+                    if forwarded_initial or not stream_callback:
+                        return
+                    if prefix_buffer:
+                        stream_callback("".join(prefix_buffer))
+                        forwarded_initial = True
+
+                def emit_faq(evt: Any) -> None:
+                    nonlocal prefix_decided, suppress_stream
+                    if not isinstance(evt, str):
+                        return
+                    answer_tokens.append(evt)
+                    if prefix_decided:
+                        if not suppress_stream and stream_callback:
+                            stream_callback(evt)
+                        return
+                    prefix_buffer.append(evt)
+                    clean = "".join(prefix_buffer).replace("\n", " ").strip().lower()
+                    # Wait for a few characters to decide; if the prefix deviates from "not enough context", start streaming.
+                    if not prefix_phrase.startswith(clean):
+                        prefix_decided = True
+                        suppress_stream = False
+                        _flush_prefix_buffer()
+                        if stream_callback:
+                            stream_callback(evt)
+                        return
+                    # If we've consumed the whole phrase, treat as insufficient context and suppress streaming.
+                    if len(clean) >= len(prefix_phrase):
+                        prefix_decided = True
+                        suppress_stream = True
+                        return
+                    # If we have more than 4 chars and still matching, keep buffering until decision.
+                    return
 
                 answer, total_latency, first_latency = llm_generate(
                     FAQ_LLM,
@@ -1180,18 +1181,27 @@ class EnhancedPipeline:
                     stream_callback=None,
                     request_id=request_id,
                 )
-
-                fallback_used = answer.strip().lower().startswith("not enough context")
+                print(f"[DEBUG] FAQ LLM raw answer: {answer}")
+                full_answer = "".join(answer_tokens).strip() or answer.strip()
+                fallback_used = full_answer.lower().startswith("not enough context")
                 if fallback_used:
+                    fallback_tokens: List[str] = []
+
+                    def emit_fb(evt: Any) -> None:
+                        if isinstance(evt, str):
+                            fallback_tokens.append(evt)
+                            if stream_callback:
+                                stream_callback(evt)
+
                     fallback_system = (
                         "You are an expert support assistant for a beauty retailer. "
-                        "Answer using your own knowledge of common policies, troubleshooting steps, and beauty best practices. "
+                        "Answer using your own knowledge of the topics, common policies, troubleshooting steps, and beauty best practices. "
                         "If unsure, be honest."
+                        "Be conversational and answer in no more than 2-4 sentences, keep it short and to the point."
                     )
                     fallback_prompt = (
                         f"The FAQ snippets did not cover the question.\n"
-                        f"Question: {user_q}\n"
-                        f"Recent conversation: {recent_conv_text or 'None'}"
+                        f"Question: {user_q}"
                     )
                     fallback_answer, fallback_total, fallback_first = llm_generate(
                         FALLBACK_FAQ_LLM,
@@ -1199,24 +1209,21 @@ class EnhancedPipeline:
                         fallback_prompt,
                         max_tokens=220,
                         is_main_llm=True,
-                        stream_callback=None,
+                        stream_callback=emit_fb,
                         request_id=request_id,
                     )
                     answer = fallback_answer.strip()
-                    answer_tokens = [answer]
+                    answer_tokens = fallback_tokens or [answer]
                     timings["faq_fallback_ms"] = (fallback_total or 0.0) * 1000
                     timings["llm_first_token_ms"] = (fallback_first or 0.0) * 1000
                     timings["llm_total_ms"] = (fallback_total or 0.0) * 1000
                     timings["first_token_overall_ms"] = ((llm_start - t_start) + (fallback_first or 0.0)) * 1000
                 else:
                     answer = answer.strip()
-                    answer_tokens = [answer]
+                    answer_tokens = answer_tokens or [answer]
                     timings["llm_first_token_ms"] = (first_latency or 0.0) * 1000
                     timings["llm_total_ms"] = (total_latency or 0.0) * 1000
                     timings["first_token_overall_ms"] = ((llm_start - t_start) + (first_latency or 0.0)) * 1000
-
-                if stream_callback:
-                    stream_callback(answer)
 
                 timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
 

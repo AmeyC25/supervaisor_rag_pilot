@@ -78,10 +78,10 @@ def llm_generate(
     stream = openai_client.chat.completions.create(
         model=model,
         messages=messages,
-        modalities=["text", "audio"],
-        audio={"voice": "alloy", "format": "pcm16"},
-        max_tokens=max_tokens,
-        temperature=0.3,
+        # modalities=["text", "audio"],
+        # audio={"voice": "alloy", "format": "pcm16"},
+        # max_tokens=max_tokens,
+        # temperature=0.3,
         stream=True,
     )
 
