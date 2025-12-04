@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import threading
 import time
@@ -13,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from telemetry.event_logger import event_logger
 
 from .recommendation_system import ProductRecommendationSystem
+from .local_embeddings import embed_text
 
 
 class Tool:
@@ -336,6 +338,11 @@ class FaqKnowledgeBaseRetriever(Tool):
             "faq_knowledge_base_retriever",
             "Search the FAQ/technical knowledge base for policy or troubleshooting answers.",
         )
+        self._fallback_entries = None
+        self._fallback_file = os.getenv(
+            "FAQ_FALLBACK_FILE",
+            os.path.join(os.path.dirname(__file__), "..", "Hybrid_RAG", "faq_source.txt"),
+        )
 
     def get_schema(self) -> dict:
         return {
@@ -404,6 +411,12 @@ class FaqKnowledgeBaseRetriever(Tool):
             seen_ids.add(item_id)
             deduped.append(item)
 
+        # Fallback: lightweight local search over seed text if vector store returns nothing
+        if not deduped:
+            fallback_contexts = self._fallback_search(queries, top_k=k or 3)
+            if fallback_contexts:
+                deduped = fallback_contexts
+
         success_flag = bool(deduped)
         return {
             "success": success_flag,
@@ -412,6 +425,109 @@ class FaqKnowledgeBaseRetriever(Tool):
             "contexts": deduped[: k or len(deduped)],
             "per_query_results": per_query_results,
         }
+
+    # ------------------------------------------------------------------ #
+    # Fallback helpers
+    # ------------------------------------------------------------------ #
+    def _load_fallback_entries(self) -> List[Dict[str, str]]:
+        if self._fallback_entries is not None:
+            return self._fallback_entries
+
+        path = self._fallback_file
+        entries: List[Dict[str, str]] = []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = f.read()
+        except Exception:
+            self._fallback_entries = []
+            return self._fallback_entries
+
+        blocks = [b.strip() for b in raw.split("\n\n") if b.strip()]
+        for idx, block in enumerate(blocks, 1):
+            lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+            question = ""
+            answer_lines: List[str] = []
+            for line in lines:
+                lower = line.lower()
+                if lower.startswith("q:"):
+                    question = line[2:].strip()
+                elif lower.startswith("a:"):
+                    answer_lines.append(line[2:].strip())
+                else:
+                    answer_lines.append(line)
+            if not question and lines:
+                # Use the first sentence as the "question" anchor
+                question = lines[0]
+                answer_lines = lines[1:] or answer_lines
+            answer_text = " ".join(answer_lines).strip() or block
+            entries.append(
+                {
+                    "id": f"fallback-{idx}",
+                    "question": question,
+                    "answer": answer_text,
+                    "text": f"{question}\n{answer_text}".strip(),
+                    "source": "fallback_txt",
+                }
+            )
+
+        self._fallback_entries = entries
+        return entries
+
+    def _fallback_search(self, queries: List[str], top_k: int = 3) -> List[Dict[str, Any]]:
+        entries = self._load_fallback_entries()
+        if not entries:
+            return []
+
+        results: List[Dict[str, Any]] = []
+        for q in queries:
+            q_norm = q.strip()
+            if not q_norm:
+                continue
+            # Try semantic similarity if embedding is available
+            q_emb = embed_text(q_norm)
+            if q_emb is None:
+                # simple keyword match
+                keyword_hits = [
+                    e for e in entries if q_norm.lower() in e.get("text", "").lower()
+                ]
+                results.extend(keyword_hits[:top_k])
+                continue
+
+            scores: List[tuple[float, Dict[str, Any]]] = []
+            for entry in entries:
+                entry_text = entry.get("text") or ""
+                emb = embed_text(entry_text)
+                if emb is None:
+                    continue
+                # cosine similarity
+                dot = sum(a * b for a, b in zip(q_emb, emb))
+                q_norm_val = sum(a * a for a in q_emb) ** 0.5 or 1e-9
+                e_norm_val = sum(a * a for a in emb) ** 0.5 or 1e-9
+                sim = dot / (q_norm_val * e_norm_val)
+                scores.append((sim, entry))
+            scores.sort(key=lambda x: x[0], reverse=True)
+            results.extend(
+                {
+                    "id": entry["id"],
+                    "question": entry.get("question"),
+                    "answer": entry.get("answer"),
+                    "text": entry.get("text"),
+                    "source": entry.get("source"),
+                    "score": score,
+                }
+                for score, entry in scores[:top_k]
+            )
+
+        # Deduplicate by id
+        deduped: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in results:
+            iid = item.get("id")
+            if iid in seen:
+                continue
+            seen.add(iid)
+            deduped.append(item)
+        return deduped[:top_k]
 
 
 class ProductDetailRefetch(Tool):
