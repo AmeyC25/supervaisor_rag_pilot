@@ -1,4 +1,4 @@
-For docker route
+For docker route, use below and only do ollama runs
 ```bash
 docker compose up -d --build
 ```
@@ -30,5 +30,6 @@ for hybrid RAG you will also need qdrant server
 ```bash
 docker run -d -p 6333:6333 qdrant/qdrant
 ```
+NOTE: No need seperate qdrant terminal instance if you go docker compose, as docker compose already has a qdrant instance
 
 then you can run api

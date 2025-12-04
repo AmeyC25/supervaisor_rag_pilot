@@ -1,11 +1,20 @@
 services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: rag_qdrant
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
   api:
     build:
       context: .
       dockerfile: Dockerfile.api
     container_name: rag_api
     network_mode: host
-    # ✅ request GPUs for this service
     deploy:
       resources:
         reservations:
@@ -15,13 +24,14 @@ services:
               capabilities: [gpu]
     environment:
       - OPENAI_API_KEY=${OPENAI_API_KEY}
-      # ✅ pass HF token at runtime (safer than baking in image)
       - HUGGINGFACE_HUB_TOKEN=${HUGGINGFACE_HUB_TOKEN}
       # optional but handy for HF large downloads
       - HF_HUB_ENABLE_HF_TRANSFER=1
     ports:
       - "8003:8003"
     restart: unless-stopped
+    depends_on:
+      - qdrant
 
   # ui:
   #   build:
@@ -35,3 +45,6 @@ services:
   #   depends_on:
   #     - api
   #   restart: unless-stopped
+
+volumes:
+  qdrant_data:
