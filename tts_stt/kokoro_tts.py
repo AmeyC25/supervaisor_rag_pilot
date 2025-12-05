@@ -30,6 +30,10 @@ _STATE = {
     "lang_code": "a",
     "voice": "af_kore",
 }
+_STREAM_EXECUTOR: Optional[concurrent.futures.Executor] = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2,
+    thread_name_prefix="kokoro-stream",
+)
 
 def kokoro_init(*, lang_code: str = "a", voice: str = "af_kore") -> bool:
     """Idempotent init with desired defaults."""
@@ -184,7 +188,7 @@ class KokoroStreamer:
         self.chunk_bytes_sz = chunk_bytes_sz
         self.buf: List[str] = []
         self._last_add = time.perf_counter()
-        self._executor = executor or concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self._executor = executor or _STREAM_EXECUTOR
         self._cancel = False
         self._lock = threading.Lock()
 
@@ -255,6 +259,8 @@ class KokoroStreamer:
         clean_text = _CLEAN_RE.sub("", text)
         if not clean_text.strip():
             return
+        if self._cancel:
+            return
         def run():
             try:
                 wav = kokoro_tts_wav_bytes(clean_text, voice=self.voice, lang_code=self.lang)
@@ -292,4 +298,10 @@ class KokoroStreamer:
                     self.cb({"audio": base64.b64encode(part).decode("ascii")})
             except Exception:
                 LOG.exception("kokoro synth/emit failed")
-        self._executor.submit(run)
+        try:
+            if self._executor:
+                self._executor.submit(run)
+            else:
+                concurrent.futures.ThreadPoolExecutor(max_workers=1).submit(run)
+        except Exception:
+            LOG.exception("kokoro executor submit failed")

@@ -14,6 +14,8 @@ from typing import Optional, Any, TypedDict
 from datetime import datetime
 import logging
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 
 from io import BytesIO
 from elevenlabs.client import ElevenLabs  # NEW: ElevenLabs client
@@ -58,6 +60,8 @@ if not logging.getLogger().handlers:
     logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("voice-server")
 state = AppState()
+RAG_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rag-worker")
+AUDIO_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="audio-worker")
 
 _PRESERVE_LOGS_ON_START = os.getenv("PRESERVE_LOGS_ON_START", "false").lower() in {"1", "true", "yes"}
 if not _PRESERVE_LOGS_ON_START:
@@ -162,6 +166,10 @@ async def lifespan(app: FastAPI):
     state.shared_index = None
     state.store_json = None
     state.session_store = None
+    with contextlib.suppress(Exception):
+        RAG_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+    with contextlib.suppress(Exception):
+        AUDIO_EXECUTOR.shutdown(wait=False, cancel_futures=True)
 
 
 # ------------------------------------------------------------------
@@ -322,7 +330,7 @@ async def chat(req: ChatRequest, x_session_id: Optional[str] = Header(None)):
         # 1. Get RAG response (speech)
         loop = asyncio.get_running_loop()
         rag_result = await loop.run_in_executor(
-            None, functools.partial(rag_pipeline.handle, req.query, session_id=x_session_id)
+            RAG_EXECUTOR, functools.partial(rag_pipeline.handle, req.query, session_id=x_session_id)
         )
         speak_text = (rag_result.get("answer", "")).strip()
         canvas_spec_pipeline = (rag_result.get("canvas_spec", ""))
@@ -586,7 +594,7 @@ async def websocket_endpoint(websocket: WebSocket):
     recorder_stop = threading.Event()
 
     utterance_audio_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=4)
-    _current_pcm = bytearray()
+    _pcm_chunks: deque[bytes] = deque()
     _pcm_lock = asyncio.Lock()
     _current_sample_rate = 16000
 
@@ -647,9 +655,9 @@ async def websocket_endpoint(websocket: WebSocket):
                 ),
                 voice="af_heart",
                 lang_code="a",
-                min_chars=250,
-                max_wait_ms=700,
-                chunk_bytes_sz=48_000,
+                min_chars=120,
+                max_wait_ms=350,
+                chunk_bytes_sz=24_000,
                 label=f"turn.{turn_id}",
                 transcription_start_ts=transcription_start_at or transcription_done_at,
                 on_first_audio=lambda ts: _mark_first_audio(ts),
@@ -716,7 +724,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     logger.warning("stream_cb.error turn_id=%s err=%s", turn_id, e)
 
             # token consumer -> text_delta
-            chunker = SentenceChunker(min_chunk_words=1, max_chunk_words=11)
+            chunker = SentenceChunker(min_chunk_words=1, max_chunk_words=15)
             async def chunker_consumer():
                 buf = []
                 while True:
@@ -747,7 +755,10 @@ async def websocket_endpoint(websocket: WebSocket):
             try:
                 # Kick RAG work
                 await send_json_safe(websocket, {"type": "canvas_update", "data": {"component": "Loading", "props": {}}}, ws_send_lock, logger)
-                rag_result = await loop.run_in_executor(None, functools.partial(rag_pipeline.handle, user_text, _stream_cb, session_id=session_id))
+                rag_result = await loop.run_in_executor(
+                    RAG_EXECUTOR,
+                    functools.partial(rag_pipeline.handle, user_text, _stream_cb, session_id=session_id),
+                )
 
                 if is_stale():
                     return
@@ -847,7 +858,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 # reset per-utterance buffer
                 async with _pcm_lock:
-                    _current_pcm.clear()
+                    _pcm_chunks.clear()
 
                 await send_json_safe(websocket, {"type": "recording_start"}, ws_send_lock, logger)
                 continue
@@ -885,8 +896,13 @@ async def websocket_endpoint(websocket: WebSocket):
                 # finalize utterance audio
                 try:
                     async with _pcm_lock:
-                        pcm_bytes = bytes(_current_pcm)
-                    wav_bytes = pcm16le_to_wav_bytes(pcm_bytes, sample_rate=_current_sample_rate, channels=1) if pcm_bytes else b""
+                        pcm_bytes = b"".join(_pcm_chunks)
+                        _pcm_chunks.clear()
+                    wav_bytes = (
+                        pcm16le_to_wav_bytes(pcm_bytes, sample_rate=_current_sample_rate, channels=1)
+                        if pcm_bytes
+                        else b""
+                    )
                     await utterance_audio_q.put(wav_bytes)
                 except Exception:
                     logger.exception("utterance_audio.finalize_failed")
@@ -1106,10 +1122,15 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 sample_rate = int(metadata.get("sampleRate", 16000))
                 if sample_rate != 16000:
-                    chunk = decode_and_resample(chunk, sample_rate)
-                    _current_sample_rate = 16000
-                else:
-                    _current_sample_rate = 16000
+                    try:
+                        chunk = await loop.run_in_executor(
+                            AUDIO_EXECUTOR,
+                            functools.partial(decode_and_resample, chunk, sample_rate),
+                        )
+                    except Exception:
+                        logger.exception("audio_resample_failed")
+                        chunk = b""
+                _current_sample_rate = 16000
 
                 if recorder and chunk:
                     with contextlib.suppress(Exception):
@@ -1118,7 +1139,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 if chunk:
                     try:
                         async with _pcm_lock:
-                            _current_pcm.extend(chunk)
+                            _pcm_chunks.append(chunk)
                     except Exception as e:
                         logger.warning(f"pcm_buffer.append_failed: {e}")
 
