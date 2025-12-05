@@ -20,13 +20,12 @@ from .llm import llm_generate
 from .cache import SemanticCache
 from .config import (
     MODEL_EMBED,
-    MODEL_AUDIO,
+    MODEL_RESPONSE,
     FAQ_LLM,
     FALLBACK_FAQ_LLM,
     TOPK_RETRIEVE,
     PIPELINE_LOG_LEVEL,
     MODEL_ROUTER,
-    QWEN_CHITCHAT_TIMEOUT,
     ROUTER_TIMEOUT,
     HISTORY_QUEUE_LENGTH,
 )
@@ -737,7 +736,7 @@ class EnhancedPipeline:
             ],
             temperature=0.0,
             num_predict=200,
-            timeout=max(ROUTER_TIMEOUT, QWEN_CHITCHAT_TIMEOUT),
+            timeout=ROUTER_TIMEOUT,
             format="json",
         )
         elapsed_ms = (time.perf_counter() - start) * 1000
@@ -903,7 +902,7 @@ class EnhancedPipeline:
         Flow:
         1. Routing model decides if history is sufficient or a tool is required
         2. Execute tool (RAG search or SKU refetch) if requested, otherwise reuse history context
-        3. Final response via MODEL_AUDIO using routed context; canvas uses latest RAG + history
+        3. Final response via MODEL_RESPONSE using routed context; canvas uses latest RAG + history
         """
         timings: Dict[str, float] = {}
         t_start = time.perf_counter()
@@ -971,7 +970,7 @@ class EnhancedPipeline:
 
             llm_start = time.perf_counter()
             answer, total_latency, first_latency = llm_generate(
-                MODEL_AUDIO,
+                MODEL_RESPONSE,
                 system,
                 chitchat_prompt,
                 max_tokens=120,
@@ -1506,7 +1505,7 @@ class EnhancedPipeline:
                 stream_callback(evt)
 
         answer, total_latency, first_latency = llm_generate(
-            MODEL_AUDIO,
+            MODEL_RESPONSE,
             system,
             prompt,
             max_tokens=600,

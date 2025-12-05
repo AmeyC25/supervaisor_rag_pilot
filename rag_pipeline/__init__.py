@@ -2,8 +2,7 @@
 
 from .config import (  # noqa: F401
     MODEL_EMBED,
-    MODEL_SMALL,
-    MODEL_MAIN,
+    MODEL_RESPONSE,
     MAX_PROMPT_TOKENS,
     SUMMARIZE_THRESHOLD_TOKENS,
     RAW_TURNS_KEPT,
