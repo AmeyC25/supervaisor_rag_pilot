@@ -96,6 +96,7 @@ class EnhancedPipeline:
         self.recent_rag_results: deque = deque(maxlen=self.history_queue_length)
         self.rag_query_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._embedding_cache: Dict[str, np.ndarray] = {}
+        self.faq_history: deque = deque(maxlen=self.history_queue_length * 2)
         # Load store_json once
         try:
             with open(os.path.join(os.path.dirname(__file__), "..", "product.json"), "r", encoding="utf-8") as f:
@@ -115,6 +116,37 @@ class EnhancedPipeline:
         if self.hybrid_session_id:
             return self.hybrid_session_id
         return self._fallback_session_id
+
+    def _record_faq_turn(self, role: str, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        self.faq_history.append(
+            {
+                "role": role,
+                "text": cleaned,
+                "timestamp": time.time(),
+            }
+        )
+
+    def _faq_history_text(self, limit: Optional[int] = None) -> str:
+        if not self.faq_history:
+            return ""
+        items = list(self.faq_history)
+        if limit is not None:
+            try:
+                max_items = max(1, int(limit))
+                items = items[-max_items:]
+            except Exception:
+                pass
+        lines: List[str] = []
+        for turn in items:
+            role = turn.get("role", "")
+            text = str(turn.get("text") or "").strip()
+            if not text:
+                continue
+            lines.append(f"{role}: {text}")
+        return "\n".join(lines)
 
     def _log_stage(
         self,
@@ -918,7 +950,6 @@ class EnhancedPipeline:
         )
 
         base_category = self.memory.get_last_user_category() or "general"
-        self.memory.append_user(base_category, user_q, None)
         rag_history_context = rag_history_for_prompt(self.recent_rag_results)
         recent_conv_text = recent_conversation(self.memory, self.history_queue_length, skip_latest_user=True)
         tool_contexts = self.memory.get_recent_tool_contexts(base_category) or self.memory.get_all_recent_tool_contexts()
@@ -946,6 +977,12 @@ class EnhancedPipeline:
             },
         )
         router_reason = route_payload.get("reason") if isinstance(route_payload, dict) else ""
+        route_tool = ""
+        if isinstance(route_payload, dict):
+            route_tool = route_payload.get("tool") or route_payload.get("name") or ""
+        is_faq_route = route_tool == "faq_knowledge_base_retriever"
+        if not is_faq_route:
+            self.memory.append_user(base_category, user_q, None)
         recommendations: List[Dict[str, Any]] = []
         per_query_results: List[Dict[str, Any]] = []
         queries_used: List[str] = []
@@ -1115,17 +1152,25 @@ class EnhancedPipeline:
                         context_lines.append(f"FAQ {idx} Answer: {answer_text}")
                 faq_context_text = "\n".join(context_lines) if context_lines else "No FAQ context available."
                 print(f"[DEBUG] FAQ contexts used: {len(faq_contexts)}")
+                faq_history_text = self._faq_history_text(limit=self.history_queue_length * 2)
                 faq_system = (
                     "You are a precise FAQ assistant for a beauty catalog. "
                     "Use ONLY the provided FAQ context to answer. "
                     "If the context is insufficient, respond with exactly: Not enough context"
                 )
-                faq_prompt_parts = [
-                    f"User question: {user_q}",
-                    "FAQ context:",
-                    faq_context_text,
-                    "Respond in 2-4 clear sentences.",
-                ]
+                faq_prompt_parts = []
+                if faq_history_text:
+                    faq_prompt_parts.extend(
+                        ["Recent FAQ conversation:", faq_history_text]
+                    )
+                faq_prompt_parts.extend(
+                    [
+                        f"User question: {user_q}",
+                        "FAQ context:",
+                        faq_context_text,
+                        "Respond in 2-4 clear sentences.",
+                    ]
+                )
                 faq_prompt = "\n\n".join(faq_prompt_parts)
 
                 llm_start = time.perf_counter()
@@ -1198,10 +1243,15 @@ class EnhancedPipeline:
                         "If unsure, be honest."
                         "Be conversational and answer in no more than 2-4 sentences, keep it short and to the point."
                     )
-                    fallback_prompt = (
-                        f"The FAQ snippets did not cover the question.\n"
-                        f"Question: {user_q}"
-                    )
+                    fallback_history_text = self._faq_history_text(limit=self.history_queue_length * 2)
+                    fallback_parts: List[str] = []
+                    if fallback_history_text:
+                        fallback_parts.extend(
+                            ["Recent FAQ conversation:", fallback_history_text]
+                        )
+                    fallback_parts.append("The FAQ snippets did not cover the question.")
+                    fallback_parts.append(f"Question: {user_q}")
+                    fallback_prompt = "\n\n".join(fallback_parts)
                     fallback_answer, fallback_total, fallback_first = llm_generate(
                         FALLBACK_FAQ_LLM,
                         fallback_system,
@@ -1226,7 +1276,8 @@ class EnhancedPipeline:
 
                 timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
 
-                self.memory.append_assistant(base_category, answer)
+                self._record_faq_turn("user", user_q)
+                self._record_faq_turn("assistant", answer)
 
                 self._log_stage(
                     session_key,
