@@ -21,7 +21,7 @@ This document explains how the system is structured and how a user query flows t
    - `product_knowledge_base_retriever` searches for new items; semantic cache/dedupe applied.
    - Fallback to recent history if tools return nothing.
 4. **Answering**:
-   - Main LLM (`MODEL_AUDIO`) uses `product_system_prompt` with context source (`conversation`, `history`, `history_plus_tool`, `tool_call`).
+   - Main LLM (`MODEL_RESPONSE`) uses `product_system_prompt` with context source (`conversation`, `history`, `history_plus_tool`, `tool_call`).
    - Chitchat bypasses tools entirely.
 5. **Canvas**:
    - `canvas_agent.generate_canvas_spec` builds a JSON UI spec based on recommendations, per-query results, history, and the assistant’s spoken response.
@@ -40,7 +40,7 @@ This document explains how the system is structured and how a user query flows t
 
 ## Models & Config
 Model choices and timeouts are in `rag_pipeline/config.py`:
-- `MODEL_AUDIO` (final answering), `MODEL_ROUTER` (routing), `MODEL_CANVAS` (UI agent), `MODEL_EMBED` (embeddings), plus timeouts.
+- `MODEL_RESPONSE` (final answering), `MODEL_ROUTER` (routing), `MODEL_CANVAS` (UI agent), `MODEL_EMBED` (embeddings), plus timeouts.
 - Ollama defaults (granite/gpt-oss) are used when OpenAI keys are absent; OpenAI is preferred when available (for audio + canvas).
 
 ## Common Behaviors
@@ -68,7 +68,7 @@ graph LR
     Catalog[(product.json)]
     Cache[(Embeddings / semantic cache)]
     Memory["Memory + SemanticCache"]
-    LLM["Answer LLM<br/>MODEL_AUDIO"]
+    LLM["Answer LLM<br/>MODEL_RESPONSE"]
     Canvas["Canvas Agent<br/>MODEL_CANVAS"]
     STT["STT Backends<br/>Parakeet / Whisper / ElevenLabs"]
     TTS["TTS<br/>Kokoro or OpenAI audio"]
@@ -108,7 +108,7 @@ sequenceDiagram
     participant Router as Router (MODEL_ROUTER)
     participant Tools as Tool Exec
     participant Recs as RecSys
-    participant LLM as MODEL_AUDIO
+    participant LLM as MODEL_RESPONSE
     participant Canvas as MODEL_CANVAS
 
     Client->>API: Send text/voice turn
@@ -173,7 +173,7 @@ sequenceDiagram
         |         |                       |
         |         +------> [RecSys + product.json]
         v
-[LLM MODEL_AUDIO] ---> answer stream
+[LLM MODEL_RESPONSE] ---> answer stream
         |
         v
 [Canvas Agent MODEL_CANVAS] ---> canvas spec JSON

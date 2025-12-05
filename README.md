@@ -32,7 +32,7 @@ FastAPI service that powers a multimodal store assistant: RAG over `product.json
   - `ELEVENLABS_API_KEY` - enable ElevenLabs STT when `DEFAULT_STT=elevenlabs`.
   - `DEFAULT_STT` - `parakeet` (default), `elevenlabs`, or `whisper`.
   - `PARAKEET_MODEL_NAME` - override NeMo model name; defaults to `nvidia/parakeet-tdt-0.6b-v2`.
-  - `MODEL_AUDIO`, `MODEL_CANVAS`, `MODEL_ROUTER`, `MODEL_CHITCHAT_CLASSIFIER`, `MODEL_MAIN`, `MODEL_EMBED`, `OLLAMA_HOST` - tune RAG/LLM models; defaults are set in `rag_pipeline/config.py`.
+  - `MODEL_RESPONSE`, `MODEL_CANVAS`, `MODEL_ROUTER`, `MODEL_EMBED`, `OLLAMA_HOST` - tune RAG/LLM models; defaults are set in `rag_pipeline/config.py`.
   - `PRESERVE_LOGS_ON_START=true` - keep existing SQLite telemetry between restarts.
   - `USE_HYBRID_RAG=true` - switch to the Qdrant-backed hybrid RAG (dense + sparse) from `Hybrid_RAG/`; requires Qdrant seeded via `python -m Hybrid_RAG.setup`.
   - `HYBRID_RAG_QDRANT_HOST`, `HYBRID_RAG_QDRANT_PORT`, `HYBRID_RAG_COLLECTION` - tune hybrid mode connectivity.
@@ -91,7 +91,7 @@ FastAPI service that powers a multimodal store assistant: RAG over `product.json
 - Flow (`EnhancedPipeline.handle_simple_parallel`):
   1. Router (`MODEL_ROUTER`) decides `chitchat` (no tools), `use_history`, `call_tool`, or `history_and_tool` (refresh old SKUs + new search). Router can pass `history_skus` to force refetch of referenced items.
   2. If needed, refetch history SKUs via `product_detail_refetch`, then run RAG search via `product_knowledge_base_retriever` with semantic cache + dedupe (fallback to cache/history when tools return nothing).
-  3. Build assistant answer with `MODEL_AUDIO` (OpenAI audio if available, otherwise Ollama text) using the routed context source (`conversation`, `history`, `history_plus_tool`, `tool_call`).
+  3. Build assistant answer with `MODEL_RESPONSE` (OpenAI audio if available, otherwise Ollama text) using the routed context source (`conversation`, `history`, `history_plus_tool`, `tool_call`).
   4. Generate canvas spec (`MODEL_CANVAS`) using the same context (recs, per-query results, history).
   5. Track memory, semantic cache, and telemetry per session.
 - TTS: Kokoro streamer chunks text into WAV/PCM for low latency and logs TTFA metrics; OpenAI audio chunks are also forwarded if the model supports it.
@@ -103,5 +103,5 @@ FastAPI service that powers a multimodal store assistant: RAG over `product.json
 
 ## Tips
 - To switch STT defaults at runtime, set `DEFAULT_STT` before launch or send `stt_select` on the websocket.
-- If using Ollama defaults (`MODEL_AUDIO=granite4:small-h`, `MODEL_CANVAS=gpt-oss:20b`, etc.), ensure an Ollama daemon is reachable at `OLLAMA_HOST`.
+- If using Ollama defaults (`MODEL_RESPONSE=granite4:small-h`, `MODEL_CANVAS=gpt-oss:20b`, etc.), ensure an Ollama daemon is reachable at `OLLAMA_HOST`.
 - For fresh starts in production, clear logs via `GET /logs?clear=true` and rebuild embeddings by removing `cache/index_*.embeddings.pkl`.

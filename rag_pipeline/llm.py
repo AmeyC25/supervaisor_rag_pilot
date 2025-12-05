@@ -8,12 +8,7 @@ import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .config import (
-    MODEL_AUDIO,
-    MODEL_SMALL,
-    MODEL_FAST_CLASSIFIER,
-    MODEL_TOOL,
-)
+from .config import MODEL_RESPONSE
 from .providers import openai_client, run_ollama_chat, run_ollama_chat_stream
 
 logger = logging.getLogger(__name__)
@@ -134,7 +129,7 @@ def llm_generate_with_tools(
 ) -> Tuple[str, List[dict], float, float]:
     """Compatibility wrapper: we no longer let the LLM call tools."""
     answer, total_elapsed, first_latency = llm_generate(
-        MODEL_AUDIO if is_main_llm else model,
+        MODEL_RESPONSE if is_main_llm else model,
         system,
         prompt,
         max_tokens=max_tokens,
@@ -150,7 +145,7 @@ def summarize_text(text: str, budget_tokens: int = 120, *, request_id: Optional[
     system = "You are a concise assistant. Summarize the following conversation into key points. 5 lines max."
     prompt = text[:8000]
     summary, elapsed, _ = llm_generate(
-        MODEL_SMALL,
+        MODEL_RESPONSE,
         system,
         prompt,
         max_tokens=budget_tokens,
@@ -166,7 +161,7 @@ def fast_classify(
     recent_category: Optional[str] = None,
     request_id: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], float]:
-    """Simple fast intent/category classifier using MODEL_FAST_CLASSIFIER (OpenAI) or heuristic fallback."""
+    """Simple fast intent/category classifier using the main response model or heuristic fallback."""
     t0 = time.perf_counter()
     system = (
         "Classify the query. Return JSON with keys: category (general|haircare|makeup|skincare|fragrance), "
@@ -197,7 +192,7 @@ def fast_classify(
 
     try:
         resp = openai_client.chat.completions.create(
-            model=MODEL_FAST_CLASSIFIER,
+            model=MODEL_RESPONSE,
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": prompt},
@@ -213,7 +208,7 @@ def fast_classify(
         except Exception:
             pass
         if isinstance(parsed, dict):
-            parsed["model_used"] = MODEL_FAST_CLASSIFIER
+            parsed["model_used"] = MODEL_RESPONSE
             return parsed, elapsed
     except Exception as exc:
         logger.warning("req_id=%s fast_classify failed: %s", request_id, exc)

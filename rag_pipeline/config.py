@@ -7,19 +7,12 @@ import os
 
 # ---- Config: models & thresholds ----
 MODEL_EMBED = "text-embedding-3-small"
-MODEL_SMALL = "gpt-4o-mini"
-MODEL_FAST_CLASSIFIER = "gpt-4o-mini"
-MODEL_TOOL = "gpt-4o"  # text-only/tool routing
-MODEL_AUDIO = os.getenv("MODEL_AUDIO", "ministral-3:14b")  # final streaming model (Ollama)
-MODEL_MAIN = MODEL_AUDIO
-FAQ_LLM = MODEL_MAIN
+MODEL_RESPONSE = os.getenv("MODEL_RESPONSE", "ministral-3:14b")  # final streaming model (Ollama)
+FAQ_LLM = MODEL_RESPONSE
 FALLBACK_FAQ_LLM = os.getenv("FALLBACK_FAQ_LLM", "gpt-5.1")
-MODEL_SUMMARY = MODEL_SMALL
-MODEL_CHITCHAT_CLASSIFIER = os.getenv("MODEL_CHITCHAT_CLASSIFIER", "gpt-oss:20b")
 MODEL_ROUTER = os.getenv("MODEL_ROUTER", "gpt-oss:20b")
 # MODEL_CANVAS = os.getenv("MODEL_CANVAS", "gpt-5-nano")
 MODEL_CANVAS = os.getenv("MODEL_CANVAS", "gpt-oss:20b")
-QWEN_CHITCHAT_TIMEOUT = float(os.getenv("QWEN_CHITCHAT_TIMEOUT", "0.2"))
 ROUTER_TIMEOUT = float(os.getenv("ROUTER_TIMEOUT", "3"))
 
 # Memory and context management
@@ -42,16 +35,10 @@ PIPELINE_LOG_LEVEL = getattr(logging, _PIPELINE_LOG_LEVEL_NAME, logging.INFO)
 
 __all__ = [
     "MODEL_EMBED",
-    "MODEL_SMALL",
-    "MODEL_TOOL",
-    "MODEL_MAIN",
-    "MODEL_SUMMARY",
-    "MODEL_AUDIO",
+    "MODEL_RESPONSE",
     "FAQ_LLM",
     "FALLBACK_FAQ_LLM",
-    "MODEL_CHITCHAT_CLASSIFIER",
     "MODEL_ROUTER",
-    "QWEN_CHITCHAT_TIMEOUT",
     "ROUTER_TIMEOUT",
     "MAX_PROMPT_TOKENS",
     "SUMMARIZE_THRESHOLD_TOKENS",
