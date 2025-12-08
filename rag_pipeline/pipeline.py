@@ -20,11 +20,15 @@ from .llm import llm_generate
 from .cache import SemanticCache
 from .config import (
     MODEL_RESPONSE,
+    MODEL_RESPONSE_BASE_URL,
     FAQ_LLM,
+    FAQ_LLM_BASE_URL,
     FALLBACK_FAQ_LLM,
+    FALLBACK_FAQ_LLM_BASE_URL,
     TOPK_RETRIEVE,
     PIPELINE_LOG_LEVEL,
     MODEL_ROUTER,
+    MODEL_ROUTER_BASE_URL,
     ROUTER_TIMEOUT,
     HISTORY_QUEUE_LENGTH,
 )
@@ -33,7 +37,7 @@ from .index import EnhancedVectorIndex
 # LLM functions - direct OpenAI calls are used in handle_simple_parallel
 from .local_embeddings import embed_text
 from .memory import Memory
-from .providers import run_ollama_chat
+from .providers import get_openai_client
 from .faq_search import FaqSearchClient
 from .tools import tool_executor, tool_registry
 from .recommendation_system import ProductRecommendationSystem
@@ -302,17 +306,28 @@ class EnhancedPipeline:
 
         user_content = f"QUESTION: {cleaned}\nCONTEXT: {router_payload}"
 
-        raw = run_ollama_chat(
-            MODEL_ROUTER,
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user_content},
-            ],
-            temperature=0.0,
-            num_predict=200,
-            timeout=ROUTER_TIMEOUT,
-            format="json",
-        )
+        client = get_openai_client(MODEL_ROUTER_BASE_URL) or get_openai_client()
+        raw = ""
+        if client is None:
+            logger.warning("router_llm_missing_client")
+        else:
+            try:
+                resp = client.chat.completions.create(
+                    model=MODEL_ROUTER,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user_content},
+                    ],
+                    reasoning_effort = 'low',
+                    temperature=0.0,
+                    max_tokens=200,
+                    response_format={"type": "json_object"},
+                    timeout=ROUTER_TIMEOUT,
+                )
+                if resp and resp.choices:
+                    raw = resp.choices[0].message.content or ""
+            except Exception as exc:
+                logger.warning("router_llm_failed model=%s error=%s", MODEL_ROUTER, exc)
         elapsed_ms = (time.perf_counter() - start) * 1000
         if not raw:
             return default_payload["decision"], default_payload, elapsed_ms, "empty_response"
@@ -391,6 +406,7 @@ class EnhancedPipeline:
             chitchat_prompt,
             max_tokens=120,
             is_main_llm=False,
+            model_base_url=MODEL_RESPONSE_BASE_URL,
             stream_callback=emit_cc,
             request_id=request_id,
         )
@@ -577,7 +593,8 @@ class EnhancedPipeline:
             faq_system,
             faq_prompt,
             max_tokens=220,
-            is_main_llm=True,
+            # is_main_llm=True,
+            model_base_url=FAQ_LLM_BASE_URL,
             stream_callback=None,
             request_id=request_id,
         )
@@ -611,7 +628,8 @@ class EnhancedPipeline:
                 fallback_system,
                 fallback_prompt,
                 max_tokens=220,
-                is_main_llm=True,
+                # is_main_llm=True,
+                model_base_url=FALLBACK_FAQ_LLM_BASE_URL,
                 stream_callback=emit_fb,
                 request_id=request_id,
             )
@@ -1155,6 +1173,7 @@ class EnhancedPipeline:
             prompt,
             max_tokens=600,
             is_main_llm=True,
+            model_base_url=MODEL_RESPONSE_BASE_URL,
             stream_callback=emit,
             conversation_turns=None,
             request_id=request_id,

@@ -6,8 +6,8 @@ This module translates the logic from the TypeScript canvasAgent.ts file.
 import json
 from typing import Any, Dict, List, Optional
 
-from .providers import openai_client, run_ollama_chat
-from .config import MODEL_CANVAS
+from .providers import get_openai_client, openai_client
+from .config import MODEL_CANVAS, MODEL_CANVAS_BASE_URL
 from .prompts import build_canvas_prompt
 
 
@@ -24,9 +24,6 @@ def generate_canvas_spec(
     """
     Generates the canvas specification JSON by calling the LLM.
     """
-    if openai_client is None:
-        return None
-
     recent_messages = history[-5:]
     system_prompt = build_canvas_prompt(
         store_json,
@@ -50,24 +47,20 @@ def generate_canvas_spec(
         },
     ]
 
+    client = get_openai_client(MODEL_CANVAS_BASE_URL) or openai_client
+    if client is None:
+        return None
+
     try:
-        if MODEL_CANVAS.startswith("gpt-4") or MODEL_CANVAS.startswith("gpt-5"):
-            response = openai_client.chat.completions.create(
-                model=MODEL_CANVAS,
-                messages=messages,
-                max_completion_tokens=2000,
-                reasoning_effort="low",
-                response_format={"type": "json_object"},
-            )
-            content = response.choices[0].message.content
-        else:
-            content = run_ollama_chat(
-                model=MODEL_CANVAS,
-                messages=messages,
-                temperature=0.1,
-                num_predict=2000,
-                timeout=10.0,
-            )
+        response = client.chat.completions.create(
+            model=MODEL_CANVAS,
+            reasoning_effort="medium",
+            messages=messages,
+            max_tokens=2000,
+            response_format={"type": "json_object"},
+        )
+        content = response.choices[0].message.content if response and response.choices else ""
+        print(f"###Canvas Agent Response: {content}")
         if content:
             if content.strip().startswith("```json"):
                 content = content.strip()[7:-3]
