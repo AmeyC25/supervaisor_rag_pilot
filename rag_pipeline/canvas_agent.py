@@ -41,7 +41,7 @@ def generate_canvas_spec(
             "role": "user",
             "content": (
                 f"User query: '{user_query}'.\n"
-                f"Assistant spoken response: '{spoken_response or 'N/A'}'.\n"
+                # f"Assistant spoken response: '{spoken_response or 'N/A'}'.\n"
                 "Return ONLY the JSON per OUTPUT FORMAT (component + props only)."
             ),
         },

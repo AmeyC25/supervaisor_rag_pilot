@@ -189,6 +189,42 @@ class EnhancedPipeline:
             return normalized
         return lower.replace(" ", "_")
 
+    def _build_router_context_payload(
+        self,
+        tool_contexts: Sequence[Any],
+        rag_history: List[Dict[str, Any]],
+        recent_conversation_text: str,
+    ) -> Dict[str, Any]:
+        """Create the structured context payload shared with the router (and optionally the responder)."""
+        context_items: List[Dict[str, Any]] = []
+        for ctx in list(tool_contexts or [])[: self.history_queue_length]:
+            try:
+                top_products = []
+                for prod in (getattr(ctx, "recommendations", None) or [])[:3]:
+                    top_products.append(
+                        {
+                            "sku": prod.get("sku") or prod.get("id") or prod.get("product_id"),
+                            "title": prod.get("title") or prod.get("name"),
+                            "brand": prod.get("brand"),
+                            "category": prod.get("category"),
+                        }
+                    )
+                context_items.append(
+                    {
+                        "category": getattr(ctx, "category", None),
+                        "query": getattr(ctx, "query", None),
+                        "top_products": top_products,
+                    }
+                )
+            except Exception:
+                continue
+
+        return {
+            "recent_tool_contexts": context_items,
+            "rag_history": rag_history[-self.history_queue_length :],
+            "recent_conversation": recent_conversation_text,
+        }
+
     @staticmethod
     def _score_to_confidence(score: float) -> float:
         if score <= 0:
@@ -227,12 +263,14 @@ class EnhancedPipeline:
         tool_contexts: List[Any],
         recent_conversation_text: str,
         request_id: str,
+        router_context: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, Dict[str, Any], float, str]:
         """
         Decide whether to reuse history, chit-chat, call a tool, or combine history + tool.
         Returns (decision, payload, elapsed_ms, raw_response).
         decision: "use_history" | "call_tool" | "history_and_tool" | "chitchat"
         payload: {"tool": <name>, "parameters": {...}, "reason": "...", "history_skus": [...]} when applicable.
+        router_context: optional precomputed context payload; if omitted, it is built from history/tool contexts.
         """
         start = time.perf_counter()
         cleaned = (user_q or "").strip()
@@ -245,40 +283,15 @@ class EnhancedPipeline:
         if not cleaned:
             return "call_tool", default_payload, 0.0, "empty"
 
-        # Summarize prior tool contexts for the router
-        context_items: List[Dict[str, Any]] = []
-        for ctx in tool_contexts[: self.history_queue_length]:
-            try:
-                top_products = []
-                for prod in (getattr(ctx, "recommendations", None) or [])[:3]:
-                    top_products.append(
-                        {
-                            "sku": prod.get("sku") or prod.get("id") or prod.get("product_id"),
-                            "title": prod.get("title") or prod.get("name"),
-                            "brand": prod.get("brand"),
-                            "category": prod.get("category"),
-                        }
-                    )
-                context_items.append(
-                    {
-                        "category": getattr(ctx, "category", None),
-                        "query": getattr(ctx, "query", None),
-                        "top_products": top_products,
-                    }
-                )
-            except Exception:
-                continue
-
-        router_context = {
-            "recent_tool_contexts": context_items,
-            "rag_history": rag_history[-self.history_queue_length :],
-            "recent_conversation": recent_conversation_text,
-        }
+        router_context = router_context or self._build_router_context_payload(
+            tool_contexts, rag_history, recent_conversation_text
+        )
         print(f"[DEBUG] Router context: {router_context}")
 
-        system = system = (
+        system = (
             "You are the routing model for a beauty shopping assistant. "
             "Decide if the assistant can answer using RECENT TOOL CONTEXT alone, needs a RAG tool call, needs BOTH history + tool (e.g., compare old vs new), or is just chit-chat/smalltalk. "
+            "NOTE: User may mispronounce product names so please be a little lenient when matching product names with context. "
             "The user message will look like:"
             "QUESTION: <text>"
             "CONTEXT: <JSON>"
@@ -288,7 +301,7 @@ class EnhancedPipeline:
             "- \"recent_conversation\": recent chat history."
             "Each product has at least: \"sku\", \"features\" and \"title\"."
             "You MUST use this JSON as the source of truth for which products are already in context.\n\n"
-            "- If the message is greeting/smalltalk and does NOT need shopping help, set decision='chitchat'. "
+            "- If the message is greeting/smalltalk and does NOT need shopping, navigation or have any doubts to help with, set decision='chitchat'. "
             "- If the user asks an FAQ/policy/support/technical question (shipping, returns, payment issues, app/account/login, how recommendations work), call tool `faq_knowledge_base_retriever` with the user's wording as the query. "
             "- If the user references a previously shown product (match by SKU/title in CONTEXT), include those SKUs in `history_skus` and prefer tool `product_detail_refetch` for them. "
             "- If a new search is needed, use tool `product_knowledge_base_retriever` with `query` (string or array). "
@@ -595,7 +608,7 @@ class EnhancedPipeline:
             max_tokens=220,
             # is_main_llm=True,
             model_base_url=FAQ_LLM_BASE_URL,
-            stream_callback=None,
+            stream_callback=emit_faq,
             request_id=request_id,
         )
         print(f"[DEBUG] FAQ LLM raw answer: {answer}")
@@ -832,11 +845,19 @@ class EnhancedPipeline:
 
         base_category = self.memory.get_last_user_category() or "general"
         rag_history_context = rag_history_for_prompt(self.recent_rag_results)
-        recent_conv_text = recent_conversation(self.memory, self.history_queue_length, skip_latest_user=True)
+        recent_conv_text = recent_conversation(
+            self.memory,
+            self.history_queue_length,
+            truncate=0,
+            skip_latest_user=False,
+        )
         tool_contexts = self.memory.get_recent_tool_contexts(base_category) or self.memory.get_all_recent_tool_contexts()
+        router_context_payload = self._build_router_context_payload(
+            tool_contexts or [], rag_history_context, recent_conv_text
+        )
 
         decision, route_payload, router_ms, router_label = self._route_tool_or_history(
-            user_q, rag_history_context, tool_contexts, recent_conv_text, request_id
+            user_q, rag_history_context, tool_contexts, recent_conv_text, request_id, router_context_payload
         )
         timings["router_ms"] = router_ms
         logger.info(
@@ -868,6 +889,9 @@ class EnhancedPipeline:
         tool_results: List[Dict[str, Any]] = []
         context_source = "tool_call"
         cache_hit = False
+        refetched_skus: List[str] = []
+        knowledge_tool_used = False
+        detail_refetch_used = False
         category_hint_norm: Optional[str] = None
         category = base_category
 
@@ -936,35 +960,48 @@ class EnhancedPipeline:
 
             tool_exec_start = time.perf_counter()
 
-            refetched_skus: List[str] = []
-
             if tool_name == "product_detail_refetch":
-                sku_val = tool_params.get("sku") if isinstance(tool_params, dict) else None
-                if not sku_val and isinstance(tool_params, dict):
-                    for key in ("SKU", "id", "product_id"):
+                sku_values: List[str] = []
+                if isinstance(tool_params, dict):
+                    raw_skus: List[Any] = []
+                    for key in ("sku", "SKU", "id", "product_id"):
                         if key in tool_params:
-                            sku_val = tool_params.get(key)
-                            break
-                if not sku_val:
+                            raw_skus.append(tool_params.get(key))
+                    skus_param = tool_params.get("skus") or tool_params.get("SKUs") or tool_params.get("sku_list")
+                    if isinstance(skus_param, (list, tuple)):
+                        raw_skus.extend(skus_param)
+                    elif isinstance(skus_param, str) and skus_param.strip():
+                        raw_skus.append(skus_param)
+                    for sval in raw_skus:
+                        sval_str = str(sval).strip()
+                        if sval_str:
+                            sku_values.append(sval_str)
+                    sku_values = list(dict.fromkeys(sku_values))
+                if not sku_values:
                     tool_name = "product_knowledge_base_retriever"
                     tool_params = {"query": [user_q]}
                 else:
                     tool = tool_registry.get_tool("product_detail_refetch")
                     if tool:
-                        exec_result = tool_executor.execute_tool(tool, {"sku": str(sku_val)}, session_id=session_key)
-                        tool_results.append(exec_result)
-                        tools_used.append(tool.name)
-                        if exec_result.get("success"):
-                            payload = exec_result.get("result", {}) or {}
-                            recs = payload.get("recommendations", [])
-                            if isinstance(recs, list):
-                                recommendations.extend(recs)
-                            per_query_results.extend(payload.get("per_query_results") or [])
-                            queries_used = [f"sku:{sku_val}"]
-                            category = self._category_for_memory(
-                                (recs[0].get("category") if recs else None) or base_category
-                            ) or base_category
-                            refetched_skus.append(str(sku_val))
+                        for sku_val in sku_values:
+                            exec_result = tool_executor.execute_tool(
+                                tool, {"sku": str(sku_val)}, session_id=session_key
+                            )
+                            tool_results.append(exec_result)
+                            tools_used.append(tool.name)
+                            if exec_result.get("success"):
+                                payload = exec_result.get("result", {}) or {}
+                                recs = payload.get("recommendations", [])
+                                if isinstance(recs, list):
+                                    recommendations.extend(recs)
+                                per_query_results.extend(payload.get("per_query_results") or [])
+                                queries_used.append(f"sku:{sku_val}")
+                                if recs:
+                                    category = self._category_for_memory(
+                                        (recs[0].get("category") if recs else None) or base_category
+                                    ) or base_category
+                                detail_refetch_used = True
+                                refetched_skus.append(str(sku_val))
                     timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
             elif history_skus:
                 # If we have history SKUs and not explicitly calling detail refetch, refresh them
@@ -981,9 +1018,11 @@ class EnhancedPipeline:
                         if isinstance(recs, list):
                             recommendations.extend(recs)
                         per_query_results.extend(payload.get("per_query_results") or [])
+                        detail_refetch_used = True
                         refetched_skus.append(str(sku_val))
 
             if tool_name == "product_knowledge_base_retriever":
+                knowledge_tool_used = True
                 raw_query_val = tool_params.get("query") if isinstance(tool_params, dict) else None
                 category_hint = None
                 if isinstance(tool_params, dict):
@@ -1140,16 +1179,119 @@ class EnhancedPipeline:
                 logger.debug("req_id=%s store_tool_context_failed error=%s", request_id, exc)
 
         # Step 3: Final answer (no tool calls inside LLM)
-        product_context = ""
-        if recommendations:
-            product_list = []
-            for i, prod in enumerate(recommendations[:3], 1):
-                product_list.append(
-                    f"{i}. {prod.get('brand', '')} {prod.get('title', '')} ${prod.get('price', 'N/A')}"
-                )
-            product_context = "\n".join(product_list)
+        def _key_for_prod(prod: Dict[str, Any]) -> str:
+            sku_val = str(prod.get("sku") or prod.get("id") or prod.get("product_id") or "").strip().lower()
+            if sku_val:
+                return sku_val
+            brand = str(prod.get("brand") or "").strip().lower()
+            title = str(prod.get("title") or prod.get("name") or "").strip().lower()
+            return f"{brand}::{title}".strip(":")
 
-        system = product_system_prompt(len(recommendations), context_source)
+        def _clean_product(prod: Dict[str, Any], include_reviews: bool) -> Dict[str, Any]:
+            entry = copy.deepcopy(prod)
+            if not include_reviews:
+                entry.pop("reviews", None)
+            key = _key_for_prod(prod)
+            if refetched_skus and key and key in {s.lower() for s in refetched_skus}:
+                entry.setdefault("context_origin", "refetch")
+            elif knowledge_tool_used:
+                entry.setdefault("context_origin", "search")
+            elif context_source in {"history", "history_plus_tool"}:
+                entry.setdefault("context_origin", "history")
+            return entry
+
+        def _format_products_for_prompt(include_reviews: bool, limit: int) -> List[Dict[str, Any]]:
+            refetch_set = {str(sku).strip().lower() for sku in refetched_skus if str(sku).strip()}
+            ordered: List[Dict[str, Any]] = []
+            seen_keys: set[str] = set()
+            for prod in recommendations:
+                if not isinstance(prod, dict):
+                    continue
+                key = _key_for_prod(prod)
+                if refetch_set and key and key in refetch_set and key not in seen_keys:
+                    ordered.append(prod)
+                    if key:
+                        seen_keys.add(key)
+            for prod in recommendations:
+                if not isinstance(prod, dict):
+                    continue
+                key = _key_for_prod(prod)
+                if key and key in seen_keys:
+                    continue
+                ordered.append(prod)
+                if key:
+                    seen_keys.add(key)
+
+            formatted: List[Dict[str, Any]] = []
+            for prod in ordered:
+                if not isinstance(prod, dict):
+                    continue
+                formatted.append(_clean_product(prod, include_reviews))
+                if len(formatted) >= max(1, limit):
+                    break
+            return formatted
+
+        unique_refetched_skus = list(dict.fromkeys(refetched_skus))
+        has_refetch = detail_refetch_used or bool(unique_refetched_skus)
+        has_new_products = knowledge_tool_used and context_source != "history"
+        mixed_refetch_and_new = has_refetch and has_new_products
+
+        include_reviews = True
+        if mixed_refetch_and_new:
+            include_reviews = False
+        elif has_refetch and not has_new_products:
+            include_reviews = True
+        elif has_new_products:
+            include_reviews = False
+
+        # If multiple queries were executed, expand limit to cover top results per query (up to 5 each)
+        dynamic_limit = 5
+        if queries_used and len(queries_used) > 1 and knowledge_tool_used:
+            dynamic_limit = min(len(recommendations), 5 * len(queries_used))
+        elif has_refetch:
+            dynamic_limit = max(len(refetched_skus), 5)
+
+        products_for_prompt: List[Dict[str, Any]] = []
+        if recommendations:
+            products_for_prompt = _format_products_for_prompt(include_reviews, limit=dynamic_limit)
+
+        products_per_query: List[Dict[str, Any]] = []
+        if per_query_results:
+            for entry in per_query_results:
+                q = entry.get("query") or entry.get("sku") or ""
+                recs = entry.get("recommendations") or []
+                if not recs and entry.get("product"):
+                    recs = [entry.get("product")]
+                cleaned: List[Dict[str, Any]] = []
+                for prod in recs:
+                    if not isinstance(prod, dict):
+                        continue
+                    cleaned.append(_clean_product(prod, include_reviews))
+                    if len(cleaned) >= 5:
+                        break
+                if cleaned:
+                    products_per_query.append({"query": q, "products": cleaned})
+
+        context_payload: Dict[str, Any] = {
+            "context_source": context_source,
+            "products": products_for_prompt,
+            "include_reviews": include_reviews,
+        }
+        if router_reason:
+            context_payload["router_note"] = router_reason
+        if queries_used:
+            context_payload["queries"] = queries_used
+        if has_refetch:
+            context_payload["refetched_skus"] = unique_refetched_skus
+        if products_per_query and len(products_per_query) > 1:
+            context_payload["products_per_query"] = products_per_query
+        if context_source in {"history", "history_plus_tool"} and router_context_payload:
+            context_payload["routed_context"] = router_context_payload
+
+        product_context = json.dumps(context_payload, ensure_ascii=False, indent=2)
+
+        num_products_for_prompt = len(products_for_prompt) if products_for_prompt else len(recommendations)
+        system = product_system_prompt(num_products_for_prompt, context_source)
         prompt = build_product_prompt(
             user_q,
             recent_conv_text,
@@ -1166,12 +1308,16 @@ class EnhancedPipeline:
                 answer_tokens.append(evt)
             if stream_callback:
                 stream_callback(evt)
-
+        print("\n\n\n")
+        logger.info("req_id=%s event=llm_generate", request_id)
+        logger.info("req_id=%s system=%s", request_id, system)
+        logger.info("req_id=%s prompt=%s", request_id, prompt)
+        print("\n\n\n")
         answer, total_latency, first_latency = llm_generate(
             MODEL_RESPONSE,
             system,
             prompt,
-            max_tokens=600,
+            max_tokens=300,
             is_main_llm=True,
             model_base_url=MODEL_RESPONSE_BASE_URL,
             stream_callback=emit,

@@ -13,8 +13,11 @@ DEFAULT_OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v
 MODEL_EMBED = os.getenv("MODEL_EMBED", "text-embedding-3-small")
 MODEL_EMBED_BASE_URL = os.getenv("MODEL_EMBED_BASE_URL", DEFAULT_VLLM_BASE_URL)
 
-MODEL_RESPONSE = os.getenv("MODEL_RESPONSE", "Ministral-3-14B")
-MODEL_RESPONSE_BASE_URL = os.getenv("MODEL_RESPONSE_BASE_URL", 'http://127.0.0.1:8001/v1')
+# MODEL_RESPONSE = os.getenv("MODEL_RESPONSE", "qwen3-4b-instruct")
+# MODEL_RESPONSE_BASE_URL = os.getenv("MODEL_RESPONSE_BASE_URL", 'http://127.0.0.1:8001/v1')
+MODEL_RESPONSE = os.getenv("MODEL_RESPONSE", "gpt-oss-20b")
+MODEL_RESPONSE_BASE_URL = os.getenv("MODEL_RESPONSE_BASE_URL", 'http://127.0.0.1:8000/v1')
+
 
 FAQ_LLM = os.getenv("FAQ_LLM", MODEL_RESPONSE)
 FAQ_LLM_BASE_URL = os.getenv("FAQ_LLM_BASE_URL", MODEL_RESPONSE_BASE_URL)
@@ -28,7 +31,7 @@ MODEL_ROUTER_BASE_URL = os.getenv("MODEL_ROUTER_BASE_URL", DEFAULT_VLLM_BASE_URL
 # MODEL_CANVAS = os.getenv("MODEL_CANVAS", "gpt-5-nano")
 MODEL_CANVAS = os.getenv("MODEL_CANVAS", "gpt-oss-20b")
 MODEL_CANVAS_BASE_URL = os.getenv("MODEL_CANVAS_BASE_URL", DEFAULT_VLLM_BASE_URL)
-ROUTER_TIMEOUT = float(os.getenv("ROUTER_TIMEOUT", "3"))
+ROUTER_TIMEOUT = float(os.getenv("ROUTER_TIMEOUT", "6"))
 
 # Memory and context management
 MAX_PROMPT_TOKENS = 4096

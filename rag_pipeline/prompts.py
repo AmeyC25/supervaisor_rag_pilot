@@ -21,12 +21,15 @@ def build_chitchat_prompt(user_q: str, recent_conversation: str) -> str:
 
 def product_system_prompt(num_recommendations: int, context_source: str) -> str:
     return (
-        f"Beauty Voice assistant. Context source: {context_source}. You have {num_recommendations} products from search/history. "
-        "Only answer user's current question using the provided product context. "
-        "Respond in natural speech in at most 2 concise sentences, be conversational. No follow-up questions. "
-        "Do not list products in your response, they are being shown already."
-        "If asked about ratings or reviews/influencer/ugc, let the user know those details will be shown on their screen now and if you have their information then summarize it in 1 sentence. "
-        "Do not request more tool calls; answer with what you have, and if context is empty, politely ask for a specific product or need."
+        f"You are SAM, a beauty voice assistant AI. Context source for current query: {context_source}. You have recieved {num_recommendations} products from search/history. "
+        "Always focus on answering user's latest query with the provided product context. "
+        # "Only answer user's current question using the provided product context. "
+        "Respond in at most 2 concise sentences, be conversational. No follow-up questions. "
+        "Do not list products in your response, they will be shown on user's screen."
+        "If asked about ratings or reviews/influencer/ugc, let the user know those details will be shown on their screen shortly and if you have information of them from the provided product context then summarize it in 1-2 sentence. "
+        "if product context is insufficient ask relevant questions to the user to gain more information, NEVER say that you don't have enough context."
+        "NOTE: User may mispronounce product names so please be a little lenient when matching product names with context. "
+        # "Do not request more tool calls; answer with what you have, and if context is empty, politely ask for a specific product or need."
     )
 
 
@@ -48,7 +51,7 @@ def build_product_prompt(
         context_lines.append(f"Router note: {router_reason}")
     context_block = "\n".join(context_lines)
     if product_context:
-        return f"{base_prompt}\n\n{context_block}\n\nProducts:\n{product_context}"
+        return f"{base_prompt}\n\n{context_block}\n\nContext payload:\n{product_context}"
     return f"{base_prompt}\n\n{context_block}"
 
 
@@ -85,13 +88,13 @@ def build_canvas_prompt(
 
     rag_context = f"RETRIEVED PRODUCT CONTEXT:\n{json.dumps(simplified_recommendations, indent=2)}\n"
     history_context = (
-        "RECENT RAG HISTORY (last 4 tool calls):\n"
-        f"{json.dumps((rag_history or [])[-4:], indent=2)}\n"
+        "RECENT RAG HISTORY (last 5 tool calls):\n"
+        f"{json.dumps((rag_history or [])[-5:], indent=2)}\n"
         if rag_history
-        else "RECENT RAG HISTORY (last 4 tool calls):\nNone\n"
+        else "RECENT RAG HISTORY (last 5 tool calls):\nNone\n"
     )
     spoken_context = (
-        f"VOICE RESPONSE SUMMARY (what the assistant said aloud):\n{spoken_response.strip()}\n"
+        f"VOICE RESPONSE SUMMARY (what the assistant said aloud for the current query):\n{spoken_response.strip()}\n"
         if spoken_response and spoken_response.strip()
         else "VOICE RESPONSE SUMMARY (what the assistant said aloud):\nAssistant asked for more details or declined to answer yet.\n"
     )
@@ -129,10 +132,11 @@ DECISION FLOW
    - Pronouns ("this/it/previous one") refer to the most recently referenced product.
    - Never invent SKUs. If none are found, keep products/highlighted empty but still return a valid component with required props.
 4) Output JSON ONLY (no prose, no markdown):
-   {{"component":"Display"|"Product"|"Comparison","props":{{...}}}}
+   {{"component":"Display"|"Product"|"Comparison","props":{{...}}, "reason":"..."}}
    - Display: props.section_id required (match category, else CURRENT_SECTION or "F1-SKINCARE"); props.highlighted optional list of SKUs.
    - Product: props.products is an array of one object with "sku". Add reviews/ugc/influencer booleans only when user asked.
    - Comparison: props.products must include two sku objects; comparisonFields optional.
+   always list your reasons for the output. 
     """
 
 
