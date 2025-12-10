@@ -8,20 +8,15 @@ import uuid
 import json
 import functools  # For running sync code in executor
 
-import threading
 import contextlib
 from typing import Optional, Any, TypedDict
 from datetime import datetime
 import logging
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from collections import deque
 
-from io import BytesIO
-from elevenlabs.client import ElevenLabs  # NEW: ElevenLabs client
-
-# pip install soundfile
-from RealtimeSTT import AudioToTextRecorder  # still used for VAD/segmentation only
+import numpy as np
+from faster_whisper import WhisperModel
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -51,10 +46,10 @@ from tts_stt.kokoro_tts import KokoroStreamer
 
 from .helpers import kokoro_readiness_check, pcm16le_to_wav_bytes
 
-# ===== NEW: Parakeet / NeMo imports =====
-import torch
-import torchaudio
-import nemo.collections.asr as nemo_asr
+# ===== Whisper STT + semantic VAD =====
+WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL_NAME", "Systran/faster-whisper-large-v3")
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto")
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "float16")
 
 if not logging.getLogger().handlers:
     logging.basicConfig(level=logging.INFO)
@@ -70,77 +65,222 @@ if not _PRESERVE_LOGS_ON_START:
 else:
     logger.info("Preserving telemetry logs on startup (PRESERVE_LOGS_ON_START=true)")
 
-# ===== NEW: ElevenLabs client =====
-ELEVEN_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
-if not ELEVEN_API_KEY:
-    logger.warning("ELEVENLABS_API_KEY not set; STT will fail if 'elevenlabs' is selected.")
-eleven = ElevenLabs(api_key=ELEVEN_API_KEY) if ELEVEN_API_KEY else None
+DEFAULT_STT = "whisper_semantic"
 
-# ===== STT config =====
-SUPPORTED_STT = {"parakeet", "elevenlabs", "whisper"}
 
-_default_stt_env = os.getenv("DEFAULT_STT", "parakeet").lower()
-if _default_stt_env not in SUPPORTED_STT:
-    logger.warning("DEFAULT_STT '%s' not recognized; falling back to 'parakeet'", _default_stt_env)
-    DEFAULT_STT = "parakeet"
-else:
-    DEFAULT_STT = _default_stt_env
-logger.info(f"Default STT: {DEFAULT_STT}")
+class ExponentialMovingAverage:
+    """EMA with different attack/release speeds; lifted from Kyutai Unmute."""
 
-PARAKEET_MODEL_NAME = os.getenv("PARAKEET_MODEL_NAME", "nvidia/parakeet-tdt-0.6b-v2")
-logger.info(f"Will Use Parakeet model(if needed): {PARAKEET_MODEL_NAME}")
+    def __init__(self, attack_time: float, release_time: float, initial_value: float = 0.0):
+        self.attack_time = attack_time
+        self.release_time = release_time
+        self.value = initial_value
 
-# ===== NEW: Parakeet STT wrapper =====
-class ParakeetSTT:
-    """
-    Lazy-loading wrapper around NeMo Parakeet TDT model.
-    """
-    def __init__(self, model_name: str):
+    def update(self, *, dt: float, new_value: float) -> float:
+        assert dt > 0.0, f"dt must be positive, got {dt=}"
+        assert new_value >= 0.0, f"new_value must be non-negative, got {new_value=}"
+
+        if new_value > self.value:
+            alpha = 1 - np.exp(-dt / self.attack_time * np.log(2))
+        else:
+            alpha = 1 - np.exp(-dt / self.release_time * np.log(2))
+
+        self.value = float((1 - alpha) * self.value + alpha * new_value)
+        return self.value
+
+
+class WhisperSTT:
+    """Lazy-loaded Whisper STT wrapper."""
+
+    def __init__(self, model_name: str, device: str, compute_type: str):
         self.model_name = model_name
-        self.model: Optional[nemo_asr.models.ASRModel] = None
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = device
+        self.compute_type = compute_type
+        self.model: WhisperModel | None = None
         self._lock = asyncio.Lock()
 
-    async def ensure_loaded(self):
+    async def ensure_loaded(self) -> None:
         if self.model is not None:
             return
         async with self._lock:
             if self.model is not None:
                 return
-            logger.info(f"Loading Parakeet STT: {self.model_name} on {self.device} …")
-            mdl = nemo_asr.models.ASRModel.from_pretrained(self.model_name)
-            mdl.eval()
-            if self.device == "cuda":
-                mdl = mdl.to(self.device).to(torch.bfloat16)
-            self.model = mdl
-            logger.info("✅ Parakeet STT loaded")
+            logger.info("Loading Whisper model '%s' on %s", self.model_name, self.device)
+            loop = asyncio.get_running_loop()
+
+            def _load() -> WhisperModel:
+                return WhisperModel(
+                    self.model_name,
+                    device=self.device,
+                    compute_type=self.compute_type,
+                )
+
+            self.model = await loop.run_in_executor(None, _load)
+            logger.info("Whisper model loaded")
 
     async def transcribe_wav(self, wav_bytes: bytes) -> str:
         if not wav_bytes:
             return ""
-        # Decode WAV -> torch.tensor (mono, 16k)
-        with io.BytesIO(wav_bytes) as bio:
-            audio, sr = torchaudio.load(bio)  # [C,S], float32 in [-1,1]
-        if audio.dim() == 2:
-            audio = torch.mean(audio, dim=0)  # mono
-        if sr != 16000:
-            audio = torchaudio.functional.resample(audio, orig_freq=sr, new_freq=16000)
-        audio = audio.to(self.device)
-        with torch.no_grad():
-            out = self.model.transcribe([audio], timestamps=False)  # type: ignore[arg-type]
-        if isinstance(out, list) and out:
-            first = out[0]
-            if hasattr(first, "text"):
-                return (first.text or "").strip()  # type: ignore[attr-defined]
-            if isinstance(first, str):
-                return first.strip()
-        return ""
+        await self.ensure_loaded()
+        loop = asyncio.get_running_loop()
+
+        def _call() -> str:
+            assert self.model is not None
+            with io.BytesIO(wav_bytes) as bio:
+                segments, _ = self.model.transcribe(
+                    bio,
+                    language="en",
+                    beam_size=3,
+                    vad_filter=False,
+                    word_timestamps=False,
+                )
+            return "".join(seg.text for seg in segments).strip()
+
+        try:
+            return await loop.run_in_executor(None, _call)
+        except Exception:
+            logger.exception("Whisper transcription failed")
+            return ""
 
 
-# Global STT instances (lazy)
-PARAKEET = ParakeetSTT(PARAKEET_MODEL_NAME)
+WHISPER_STT = WhisperSTT(WHISPER_MODEL_NAME, WHISPER_DEVICE, WHISPER_COMPUTE_TYPE)
 
 
+class SemanticVAD:
+    """
+    Lightweight semantic VAD that blends energy + short Whisper transcriptions
+    to avoid cutting users off mid-sentence.
+    """
+
+    def __init__(
+        self,
+        stt: WhisperSTT,
+        sample_rate: int = 16000,
+        start_rms: float = 0.006,
+        silence_rms: float = 0.003,
+        base_pause_sec: float = 0.6,
+        semantic_pause_sec: float = 0.9,
+        max_utterance_sec: float = 12.0,
+        semantic_retry_sec: float = 0.75,
+        min_words: int = 3,
+    ):
+        self.stt = stt
+        self.sample_rate = sample_rate
+        self.start_rms = start_rms
+        self.silence_rms = silence_rms
+        self.base_pause_sec = base_pause_sec
+        self.semantic_pause_sec = semantic_pause_sec
+        self.max_utterance_sec = max_utterance_sec
+        self.semantic_retry_sec = semantic_retry_sec
+        self.min_words = min_words
+
+        self.energy_ema = ExponentialMovingAverage(attack_time=0.05, release_time=0.1, initial_value=0.0)
+        self.reset_state()
+
+    def reset_state(self) -> None:
+        self.active = False
+        self.buffer = bytearray()
+        self.started_at: float | None = None
+        self.last_voice_at: float | None = None
+        self.last_semantic_eval: float = 0.0
+        self.cached_partial: str = ""
+
+    def _chunk_dt(self, pcm_chunk: bytes) -> float:
+        # 2 bytes per sample for pcm16le
+        return max(1e-3, len(pcm_chunk) / (2 * self.sample_rate))
+
+    async def feed(self, pcm_chunk: bytes) -> list[dict[str, Any]]:
+        """Feed PCM16LE audio and return events."""
+        if not pcm_chunk:
+            return []
+
+        now = time.perf_counter()
+        samples = np.frombuffer(pcm_chunk, dtype=np.int16).astype(np.float32) / 32768.0
+        rms = float(np.sqrt(np.mean(samples ** 2))) if samples.size else 0.0
+        smooth_rms = self.energy_ema.update(dt=self._chunk_dt(pcm_chunk), new_value=rms)
+
+        events: list[dict[str, Any]] = []
+
+        if not self.active and smooth_rms >= self.start_rms:
+            self.active = True
+            self.started_at = now
+            self.last_voice_at = now
+            self.buffer.extend(pcm_chunk)
+            events.append({"type": "recording_start"})
+            return events
+
+        if not self.active:
+            return events
+
+        self.buffer.extend(pcm_chunk)
+        if smooth_rms >= self.silence_rms:
+            self.last_voice_at = now
+
+        silence_for = (now - (self.last_voice_at or self.started_at or now))
+        utterance_len = (now - (self.started_at or now))
+
+        # Opportunistic partial to drive UI
+        if utterance_len > 0.9 and (now - self.last_semantic_eval) > self.semantic_retry_sec:
+            partial = await self._transcribe_current()
+            if partial and partial != self.cached_partial:
+                self.cached_partial = partial
+                events.append({"type": "realtime_transcript", "data": partial})
+            self.last_semantic_eval = now
+
+        should_force = utterance_len >= self.max_utterance_sec
+        ready_for_stop = silence_for >= self.base_pause_sec or should_force
+        semantic_window = silence_for >= self.semantic_pause_sec or should_force
+
+        if ready_for_stop and semantic_window:
+            stop_events = await self._finalize(now, silence_for)
+            events.extend(stop_events)
+
+        return events
+
+    async def _transcribe_current(self) -> str:
+        wav_bytes = pcm16le_to_wav_bytes(bytes(self.buffer), sample_rate=self.sample_rate, channels=1)
+        return await self.stt.transcribe_wav(wav_bytes)
+
+    async def _finalize(self, now: float, silence_for: float) -> list[dict[str, Any]]:
+        if not self.buffer:
+            self.reset_state()
+            return []
+
+        wav_bytes = pcm16le_to_wav_bytes(bytes(self.buffer), sample_rate=self.sample_rate, channels=1)
+        transcription_start_at = self.started_at
+        transcript_text = await self.stt.transcribe_wav(wav_bytes)
+        transcription_done_at = time.perf_counter()
+
+        words = transcript_text.split()
+        ends_sentence = transcript_text.rstrip().endswith((".", "?", "!"))
+        utterance_len = (now - (self.started_at or now))
+
+        logger.info(
+            "semantic_vad.finalize len_ms=%d silence_ms=%d words=%d",
+            int(utterance_len * 1000),
+            int(silence_for * 1000),
+            len(words),
+        )
+
+        # Semantic guard: if utterance looks incomplete and silence is short, keep listening.
+        if (
+            not ends_sentence
+            and len(words) < max(self.min_words, 2)
+            and silence_for < self.semantic_pause_sec * 1.2
+            and utterance_len < self.max_utterance_sec
+        ):
+            return []
+
+        self.reset_state()
+        return [
+            {
+                "type": "recording_stop",
+                "wav_bytes": wav_bytes,
+                "text": transcript_text.strip(),
+                "transcription_done_at": transcription_done_at,
+                "transcription_start_at": transcription_start_at,
+            }
+        ]
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     # NEW: Load RAG index
@@ -152,10 +292,9 @@ async def lifespan(app: FastAPI):
     # Session store will now create sessions with BOTH pipelines
     state.session_store = SessionStore(shared_pipeline_factory=pipeline_factory)
 
-    # Optionally preload STT backend if default
+    # Optionally preload STT backend
     try:
-        if DEFAULT_STT == "parakeet":
-            await PARAKEET.ensure_loaded()
+        await WHISPER_STT.ensure_loaded()
     except Exception:
         logger.exception("STT preload failed; will lazy-load on first use.")
 
@@ -181,41 +320,6 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"]
 )
-
-# ===== ElevenLabs STT helper =====
-async def eleven_transcribe_wav(
-    wav_bytes: bytes,
-    *,
-    tag_audio_events: bool = True,
-    timeout: float = 30.0,
-) -> str:
-    """
-    Send a single WAV utterance to ElevenLabs STT and return plain text.
-    """
-    if not wav_bytes or not eleven:
-        return ""
-    loop = asyncio.get_running_loop()
-
-    def _call():
-        # Model: "scribe_v1". Accepts file-like object.
-        resp = eleven.speech_to_text.convert(
-            file=BytesIO(wav_bytes),
-            model_id="scribe_v1",
-            tag_audio_events=tag_audio_events,
-            language_code="en",
-        )
-        # SDK: either dict-like with ["text"] or object with .text
-        return getattr(resp, "text", None) or (resp.get("text") if isinstance(resp, dict) else "")
-
-    try:
-        text = await asyncio.wait_for(loop.run_in_executor(None, _call), timeout=timeout)
-    except asyncio.TimeoutError:
-        logger.warning("ElevenLabs STT timed out")
-        return ""
-    except Exception:
-        logger.exception("ElevenLabs STT failed")
-        return ""
-    return (text or "").strip()
 
 # ------------------------------------------------------------------
 # RAG pipeline bootstrap (NOW USED)
@@ -505,7 +609,7 @@ async def download_logs(
 @app.websocket("/ws/voice")
 async def websocket_endpoint(websocket: WebSocket):
     """
-    Unified voice+chat socket with switchable STT (parakeet|elevenlabs|whisper).
+    Unified voice+chat socket with semantic VAD + Whisper STT.
 
     Client can:
       1) Send BINARY audio frames
@@ -514,7 +618,6 @@ async def websocket_endpoint(websocket: WebSocket):
          - {"type":"text_query","text":"..."}        -> runs a normal turn with the given text
          - {"type":"context","text":"..."}           -> logs to memory only, sends NOTHING back
          - {"type":"cancel_tts"}                     -> barge-in: cancels current TTS/audio stream (if any)
-         - {"type":"stt_select","stt_to_use":"parakeet|elevenlabs|whisper"} -> switch STT backend live
 
     Outbound (normal turns only): "text_delta" (stream), "canvas_update", "text_chunk", "assistant_transcript", "turn_end".
     """
@@ -535,29 +638,18 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=1008)
         return
 
-    # ---- STT backend selection (query/header, default configurable) ----
-    stt_to_use = (
-        websocket.query_params.get("stt_to_use")
-        or websocket.headers.get("X-STT-To-Use")
-        or DEFAULT_STT
-    ).strip().lower()
-    if stt_to_use not in SUPPORTED_STT:
-        stt_to_use = DEFAULT_STT
-    if stt_to_use not in SUPPORTED_STT:
-        stt_to_use = "parakeet"
-
-    # Try to preload backend if chosen
-    if stt_to_use == "parakeet":
-        try:
-            await PARAKEET.ensure_loaded()
-        except Exception:
-            logger.exception("Parakeet ensure_loaded failed; continuing...")
+    # ---- Fixed STT backend (Whisper + semantic VAD) ----
+    stt_backend = DEFAULT_STT
+    try:
+        await WHISPER_STT.ensure_loaded()
+    except Exception:
+        logger.exception("Whisper ensure_loaded failed; continuing...")
 
     event_logger.log_event(
         session_id,
         "api_request",
         "voice_ws_connect",
-        payload={"stt_backend": stt_to_use},
+        payload={"stt_backend": stt_backend},
     )
 
     # ---- Per-connection state ----
@@ -570,8 +662,7 @@ async def websocket_endpoint(websocket: WebSocket):
     tts_active = asyncio.Event()
     current_ks: Optional[KokoroStreamer] = None
     last_transcription_start_ts: Optional[float] = None
-    rt_emitted_for_utterance = False  # did we see any realtime transcript for current utterance
-    last_rt_transcript: Optional[str] = None  # last stabilized realtime transcript for the current utterance
+    semantic_vad = SemanticVAD(WHISPER_STT)
 
     # Interruption generation token + lock + current turn task
     generation = 0
@@ -596,14 +687,7 @@ async def websocket_endpoint(websocket: WebSocket):
             await send_json_safe(websocket, {"type": "cancel_tts"}, ws_send_lock, logger)
             cancel_tts_event.clear()  # clear signal; next turn will set again if needed
 
-    recorder: Optional[AudioToTextRecorder] = None
-    recorder_ready = threading.Event()
-    recorder_stop = threading.Event()
-
     utterance_audio_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=4)
-    _pcm_chunks: deque[bytes] = deque()
-    _pcm_lock = asyncio.Lock()
-    _current_sample_rate = 16000
 
     rag_pipeline: EnhancedPipeline = session.pipeline["rag_pipeline"]
 
@@ -898,212 +982,22 @@ async def websocket_endpoint(websocket: WebSocket):
     # ---------- Worker 2: Event sender ----------
     async def event_sender():
         logger.info("event_sender.start")
-        nonlocal last_transcription_start_ts, rt_emitted_for_utterance, last_rt_transcript
         while not stop_event.is_set():
             evt = await events_q.get()
             if evt is None:
                 break
-            etype = evt.get("type")
-
-            if etype == "recording_start":
-                # barge-in at the first sign of new speech
-                await bump_generation("recording_start")
-                rt_emitted_for_utterance = False
-                last_rt_transcript = None
-                last_transcription_start_ts = time.perf_counter()
-
-                # reset per-utterance buffer
-                async with _pcm_lock:
-                    _pcm_chunks.clear()
-
-                await send_json_safe(websocket, {"type": "recording_start"}, ws_send_lock, logger)
-                continue
-
-            if etype == "realtime_transcript":
-                # Whisper realtime: store the latest stabilized transcript, but
-                # DO NOT trigger an LLM turn yet. We'll only use it on recording_stop.
-                if stt_to_use == "whisper":
-                    transcript_text = (evt.get("data") or "").strip()
-                    if transcript_text:
-                        last_rt_transcript = transcript_text
-                        rt_emitted_for_utterance = True
-                        # Optional: forward to client as incremental user transcript
-                        await send_json_safe(
-                            websocket,
-                            {"type": "realtime_transcript", "data": transcript_text},
-                            ws_send_lock,
-                            logger,
-                        )
-                continue
-
-            if etype == "recording_stop":
-                # utterance boundary (post-VAD): now we decide the *final* text
-                # and possibly start an LLM turn.
-                # Note: we still always assemble wav_bytes for logging/metrics.
-                last_transcription_start_ts = last_transcription_start_ts or time.perf_counter()
-                try:
-                    async with _pcm_lock:
-                        pcm_bytes = b"".join(_pcm_chunks)
-                        _pcm_chunks.clear()
-                    wav_bytes = (
-                        pcm16le_to_wav_bytes(pcm_bytes, sample_rate=_current_sample_rate, channels=1)
-                        if pcm_bytes
-                        else b""
-                    )
-                    await utterance_audio_q.put(wav_bytes)
-                except Exception:
-                    logger.exception("utterance_audio.finalize_failed")
-                    with contextlib.suppress(Exception):
-                        await utterance_audio_q.put(b"")
-
-                # ======= SWITCHABLE STT HERE =======
-                try:
-                    transcript_text = ""
-                    if wav_bytes:
-                        if stt_to_use == "parakeet":
-                            try:
-                                await PARAKEET.ensure_loaded()
-                            except Exception:
-                                logger.exception("Parakeet ensure_loaded failed")
-                            transcript_text = await PARAKEET.transcribe_wav(wav_bytes)
-
-                        elif stt_to_use == "whisper":
-                            # For Whisper, use the last stabilized realtime transcript
-                            # captured during this utterance. We *don't* call
-                            # perform_final_transcription() to avoid the
-                            # "No audio data available for transcription" issue
-                            # and to ensure we only trigger on utterance end.
-                            transcript_text = (last_rt_transcript or "").strip()
-
-                        else:
-                            # ElevenLabs STT
-                            transcript_text = await eleven_transcribe_wav(wav_bytes)
-
-                    if transcript_text:
-                        transcription_done_at = time.perf_counter()
-                        event_logger.log_transcription(
-                            session_id,
-                            transcript_text,
-                            {
-                                "input_type": "voice",
-                                "stt_backend": stt_to_use,
-                            },
-                        )
-                        await q_put_or_drop(
-                            transcripts_q,
-                            {
-                                "text": transcript_text,
-                                "transcription_done_at": transcription_done_at,
-                                "transcription_start_at": last_transcription_start_ts,
-                            },
-                            "transcripts",
-                            logger,
-                        )
-                        await q_put_or_drop(
-                            events_q,
-                            {"type": "fullSentence", "data": transcript_text},
-                            "events",
-                            logger,
-                        )
-                except Exception:
-                    logger.exception("switchable_stt.failed")
-                finally:
-                    if stt_to_use == "whisper":
-                        last_rt_transcript = None
-                        rt_emitted_for_utterance = False
-
-                # notify client that recording chunk ended
-                await send_json_safe(websocket, {"type": "recording_stop"}, ws_send_lock, logger)
-                continue
-
-            # forward other events
             if not await send_json_safe(websocket, evt, ws_send_lock, logger):
                 stop_event.set()
                 break
-
         logger.info("event_sender.stop")
-
-    # ---------- Recorder thread ----------
-    def recorder_worker(loop_):
-        nonlocal recorder
-        try:
-            enable_rt = stt_to_use == "whisper"
-
-            def _push_event(evt: dict[str, Any]) -> None:
-                asyncio.run_coroutine_threadsafe(
-                    q_put_or_drop(events_q, evt, "events", logger),
-                    loop_,
-                )
-
-            rec = AudioToTextRecorder(
-                model="Systran/faster-whisper-large-v3",
-                device="cuda",
-                realtime_model_type="Systran/faster-whisper-large-v3",
-                language="en",
-                enable_realtime_transcription=enable_rt,
-                use_main_model_for_realtime=True,
-                realtime_processing_pause=0.4,
-                init_realtime_after_seconds=0.3,
-                silero_sensitivity=0.4,
-                webrtc_sensitivity=1,
-                post_speech_silence_duration=0.8,
-                min_length_of_recording=1.2,
-                min_gap_between_recordings=0.4,
-                silero_deactivity_detection=True,
-                early_transcription_on_silence=0.25,
-                use_microphone=False,
-                spinner=False,
-                # realtime callbacks -> events_q
-                on_realtime_transcription_update=(
-                    (lambda text: _push_event({"type": "realtime_transcript_partial", "data": text}))
-                    if enable_rt else None
-                ),
-                on_realtime_transcription_stabilized=(
-                    (lambda text: _push_event({"type": "realtime_transcript", "data": text}))
-                    if enable_rt else None
-                ),
-                # VAD / recording callbacks -> events_q
-                on_recording_start=lambda: _push_event({"type": "recording_start"}),
-                on_recording_stop=lambda: _push_event({"type": "recording_stop"}),
-                on_vad_start=lambda: _push_event({"type": "vad_start"}),
-                on_vad_stop=lambda: _push_event({"type": "vad_stop"}),
-            )
-            recorder = rec
-            recorder_ready.set()
-
-            # Drive the internal pipeline; we don't read the returned text here.
-            while not recorder_stop.is_set():
-                try:
-                    rec.text(lambda _ignored: None)
-                except Exception as e:
-                    logger.error(f"Recorder error: {e}")
-                    time.sleep(0.1)
-        finally:
-            recorder_ready.set()
-            if recorder:
-                recorder.shutdown()
-                recorder = None
 
     # ---------- Main receive loop ----------
     try:
-        recorder_thread = threading.Thread(target=recorder_worker, args=(loop,), daemon=True)
-        recorder_thread.start()
-        if not recorder_ready.wait(timeout=20.0):
-            logger.error("Recorder failed to start within timeout")
-            stop_event.set()
-            await send_json_safe(
-                websocket,
-                {"type": "error", "data": "recorder_start_failed"},
-                ws_send_lock,
-                logger,
-            )
-            return
-
         llm_task = asyncio.create_task(llm_worker_main())
         event_task = asyncio.create_task(event_sender())
 
         # Initial notify of chosen STT
-        await send_json_safe(websocket, {"type": "stt_selected", "value": stt_to_use}, ws_send_lock, logger)
+        await send_json_safe(websocket, {"type": "stt_selected", "value": stt_backend}, ws_send_lock, logger)
 
         while not stop_event.is_set():
             try:
@@ -1171,23 +1065,6 @@ async def websocket_endpoint(websocket: WebSocket):
                         await bump_generation("client_cancel")
                         continue
 
-                    # ===== NEW: live STT switch from frontend =====
-                    if pkt_type == "stt_select":
-                        desired = (payload.get("stt_to_use") or "").strip().lower()
-                        if desired in SUPPORTED_STT:
-                            stt_to_use = desired
-                            if desired == "parakeet":
-                                with contextlib.suppress(Exception):
-                                    await PARAKEET.ensure_loaded()
-                            await send_json_safe(
-                                websocket,
-                                {"type": "stt_selected", "value": stt_to_use},
-                                ws_send_lock,
-                                logger,
-                            )
-                        continue
-                    # ==============================================
-
                     continue  # unknown text pkt
 
                 # BINARY audio
@@ -1219,38 +1096,85 @@ async def websocket_endpoint(websocket: WebSocket):
                     except Exception:
                         logger.exception("audio_resample_failed")
                         chunk = b""
-                _current_sample_rate = 16000
+                if not chunk:
+                    continue
 
-                if recorder and chunk:
-                    with contextlib.suppress(Exception):
-                        recorder.feed_audio(chunk, original_sample_rate=16000)
+                semantic_events = await semantic_vad.feed(chunk)
+                for evt in semantic_events:
+                    etype = evt.get("type")
 
-                if chunk:
-                    try:
-                        async with _pcm_lock:
-                            _pcm_chunks.append(chunk)
-                    except Exception as e:
-                        logger.warning(f"pcm_buffer.append_failed: {e}")
+                    if etype == "recording_start":
+                        await bump_generation("recording_start")
+                        last_transcription_start_ts = time.perf_counter()
+                        await q_put_or_drop(events_q, {"type": "recording_start"}, "events", logger)
+                        continue
+
+                    if etype == "realtime_transcript":
+                        await q_put_or_drop(
+                            events_q,
+                            {"type": "realtime_transcript", "data": (evt.get("data") or "").strip()},
+                            "events",
+                            logger,
+                        )
+                        continue
+
+                    if etype == "recording_stop":
+                        wav_bytes = evt.get("wav_bytes") or b""
+                        transcript_text = (evt.get("text") or "").strip()
+                        transcription_done_at = evt.get("transcription_done_at")
+                        transcription_start_at = evt.get("transcription_start_at") or last_transcription_start_ts
+
+                        await q_put_or_drop(
+                            events_q,
+                            {"type": "recording_stop", "transcript": transcript_text},
+                            "events",
+                            logger,
+                        )
+
+                        if wav_bytes:
+                            await q_put_or_drop(utterance_audio_q, wav_bytes, "utterance_audio", logger)
+
+                        if transcript_text:
+                            event_logger.log_transcription(
+                                session_id,
+                                transcript_text,
+                                {
+                                    "input_type": "voice",
+                                    "stt_backend": stt_backend,
+                                },
+                            )
+                            await q_put_or_drop(
+                                transcripts_q,
+                                {
+                                    "text": transcript_text,
+                                    "transcription_done_at": transcription_done_at,
+                                    "transcription_start_at": transcription_start_at,
+                                },
+                                "transcripts",
+                                logger,
+                            )
+                            await q_put_or_drop(
+                                events_q,
+                                {"type": "fullSentence", "data": transcript_text},
+                                "events",
+                                logger,
+                            )
+                        continue
+
+                    await q_put_or_drop(events_q, evt, "events", logger)
 
     finally:
         event_logger.log_event(
             session_id,
             "api_request",
             "voice_ws_disconnect",
-            payload={"stt_backend": stt_to_use},
+            payload={"stt_backend": stt_backend},
         )
         stop_event.set()
         cancel_tts_event.set()
         for q in (transcripts_q, events_q):
             with contextlib.suppress(Exception):
                 q.put_nowait(None)
-
-        recorder_stop.set()
-        if recorder:
-            with contextlib.suppress(Exception):
-                recorder.shutdown()
-        if "recorder_thread" in locals() and recorder_thread.is_alive():
-            recorder_thread.join(timeout=2.0)
 
         for t in [locals().get("llm_task"), locals().get("event_task")]:
             if t:
@@ -1264,4 +1188,4 @@ async def websocket_endpoint(websocket: WebSocket):
         if websocket.client_state == WebSocketState.CONNECTED:
             with contextlib.suppress(Exception):
                 await websocket.close(code=1000)
-        logger.info("voice_ws.cleaned_up")
+        logger.info("voice_ws.cleaned_up")  
