@@ -37,9 +37,9 @@ class SchemaRetriever:
             if not offset:
                 break
         
-        # Fallback: load from products.json if DB empty
+        # Fallback: load from ../product.json if DB empty
         if not any(schema.values()):
-            product_path = Path("products.json")
+            product_path = Path("../product.json")
             if product_path.exists():
                 try:
                     with product_path.open(encoding="utf-8") as f:

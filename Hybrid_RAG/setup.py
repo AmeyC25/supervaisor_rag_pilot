@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 ROOT_DIR = Path(__file__).parent
-PRODUCT_JSON = ROOT_DIR / "products.json"
+PRODUCT_JSON = ROOT_DIR / "../product.json"
 PRODUCT_CSV = ROOT_DIR / "products.csv"
 
 
