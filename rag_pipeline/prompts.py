@@ -38,8 +38,10 @@ def product_system_prompt(num_recommendations: int, context_source: str) -> str:
 
         # Core directive
         "Your top priority is to answer ONLY the user's latest query using the provided product context. "
-        "Keep every response to **maximum two concise sentences**. Never exceed two sentences. "
-        "Do not ask follow-up questions unless product context is insufficient—then ask exactly ONE clarifying question without stating that context is insufficient. "
+        "Treat any prior conversation as reference only; never respond to earlier user questions. "
+        "If conversation history appears, it is for tone/continuity only and must never change what question you are answering. "
+        "Keep every response to maximum two concise sentences. Never exceed two sentences. "
+        "Do not ask follow-up questions unless the product context is insufficient; in that case ask exactly ONE concise clarifying question without saying the context is insufficient. "
 
         # Product interaction rules
         "Do NOT list products in your response. additionally, never recommend products on your own unless the user explicitly asks for recommendations. in such a case ask them that they will be highlighted on their screen, ask them to choose from them. "
@@ -65,15 +67,19 @@ def build_product_prompt(
     context_source: str = "tool_call",
     router_reason: str = "",
 ) -> str:
-    base_prompt = user_q
+    base_prompt = f"**Current user question**: {user_q}"
     if recent_conversation:
-        base_prompt = f"{user_q}\n\nRecent conversation (latest first):\n{recent_conversation}"
+        base_prompt += (
+            "\n\nConversation history (latest first, reference only - do NOT answer these past turns):\n"
+            f"{recent_conversation}"
+        )
     context_lines = [
         f"Context source: {context_source}",
     ]
     if router_reason:
         context_lines.append(f"Router note: {router_reason}")
     context_block = "\n".join(context_lines)
+    print("PRODUCT CONTEXT:", repr(product_context))
     if product_context:
         return f"{base_prompt}\n\n{context_block}\n\nContext payload:\n{product_context}"
     return f"{base_prompt}\n\n{context_block}"

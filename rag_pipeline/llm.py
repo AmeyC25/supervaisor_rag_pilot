@@ -56,14 +56,24 @@ def llm_generate(
     messages = build_conversation_messages(system, prompt, conversation_turns)
 
     try:
-        stream = client.chat.completions.create(
-            model=target_model,
-            reasoning_effort = 'low',
-            messages=messages,
-            max_tokens=max_tokens,
-            temperature=0.2 if is_main_llm else 0.3,
-            stream=True,
-        )
+        if model.startswith("gpt-5"):
+            stream = client.chat.completions.create(
+                model=target_model,
+                reasoning_effort = 'low',
+                messages=messages,
+                # max_tokens=max_tokens,
+                # temperature=(0.2 if is_main_llm else 0.3) ,
+                stream=True,
+            )
+        else:
+            stream = client.chat.completions.create(
+                model=target_model,
+                reasoning_effort = 'low',
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=(0.2 if is_main_llm else 0.3) ,
+                stream=True,
+            )
 
         for chunk in stream:
             if not chunk.choices:
