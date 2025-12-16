@@ -57,7 +57,6 @@ from .pipeline_helpers import (
     recent_recommendations_fallback,
     slim_recommendations_for_history,
 )
-# Unified classifier no longer used in simple parallel architecture
 
 HYBRID_RAG_ENABLED = os.getenv("USE_HYBRID_RAG", "true").lower() in {"1", "true", "yes"}
 
@@ -264,13 +263,11 @@ class EnhancedPipeline:
         recent_conversation_text: str,
         request_id: str,
         router_context: Optional[Dict[str, Any]] = None,
+        session_key: Optional[str] = None,
     ) -> Tuple[str, Dict[str, Any], float, str]:
         """
         Decide whether to reuse history, chit-chat, call a tool, or combine history + tool.
         Returns (decision, payload, elapsed_ms, raw_response).
-        decision: "use_history" | "call_tool" | "history_and_tool" | "chitchat"
-        payload: {"tool": <name>, "parameters": {...}, "reason": "...", "history_skus": [...]} when applicable.
-        router_context: optional precomputed context payload; if omitted, it is built from history/tool contexts.
         """
         start = time.perf_counter()
         cleaned = (user_q or "").strip()
@@ -286,12 +283,13 @@ class EnhancedPipeline:
         router_context = router_context or self._build_router_context_payload(
             tool_contexts, rag_history, recent_conversation_text
         )
-        print(f"[DEBUG] Router context: {router_context}")
-
+        
+        if session_key:
+            self._log_stage(session_key, "router_context", payload=router_context)
+        
         system = (
             "You are the routing model for a beauty shopping assistant. "
             "Decide if the assistant can answer using RECENT TOOL CONTEXT alone, needs a RAG tool call, needs BOTH history + tool (e.g., compare old vs new), or is just chit-chat/smalltalk. "
-            "NOTE: User may mispronounce product names so please be a little lenient when matching product names with context. "
             "The user message will look like:"
             "QUESTION: <text>"
             "CONTEXT: <JSON>"
@@ -312,60 +310,6 @@ class EnhancedPipeline:
             "Return STRICT JSON: {\"decision\":\"use_history|call_tool|history_and_tool|chitchat\",\"tool\":\"product_detail_refetch|product_knowledge_base_retriever|faq_knowledge_base_retriever\",\"parameters\":{},\"history_skus\":[],\"reason\":\"short\"}. "
             "Do not ask clarifying questions."
         )
-
-        # system = """You are a routing model for a beauty e-commerce shopping assistant. Your task is to classify user messages into one of four routing decisions and identify the appropriate action.
-
-        # ## ROUTING DECISIONS
-
-        # 1. **chitchat**: Greeting, smalltalk, or general conversation that does NOT require shopping assistance
-        # - Examples: "Good afternoon", "What is your name?", "Can you help me?", "Bye"
-        # - Do NOT classify as chitchat if the user is asking about products, comparisons, or shopping
-
-        # 2. **call_tool**: User needs a tool to answer their question
-        # - **faq_knowledge_base_retriever**: FAQ/policy/support/technical questions (loyalty program, store locations, gift wrapping, shipping, returns, payment, app/account/login)
-        # - **product_knowledge_base_retriever**: New product search/recommendations (by category, brand, features, or specific product names)
-        # - **product_detail_refetch**: Follow-up questions about a product already shown (benefits, usage, vegan status, sizes, colors)
-
-        # 3. **history_and_tool**: User wants to compare/choose between old and new items
-        # - Examples: "Which is better, X or Y?" - requires retrieving both old context and new search results
-        # - Decision: history_and_tool, tool: product_knowledge_base_retriever
-
-        # 4. **use_history**: User references something already shown; context alone can answer
-        # - Examples: "What was the first one?", "Show me that again", "Back to the previous item", "I like that one", "No, the other one"
-        # - No tool needed; use existing context
-
-        # ## CLASSIFICATION RULES (in order of precedence)
-
-        # 1. If message is pure greeting/smalltalk → **chitchat**
-        # 2. If message asks FAQ/policy/support/technical questions → **call_tool** with **faq_knowledge_base_retriever**
-        # 3. If message contains "Which is better", "compare", or asks to choose between products → **history_and_tool** with **product_knowledge_base_retriever**
-        # 4. If message asks for product details about something already shown ("What are the benefits?", "How do I use this?", "Is it vegan?", "What sizes?", "What colors?") → **call_tool** with **product_detail_refetch**
-        # 5. If message references previous items ("the first one", "that again", "the previous item", "that one", "the other one") → **use_history**
-        # 6. If message asks for new product search/recommendations/categories/brands → **call_tool** with **product_knowledge_base_retriever**
-        # 7. If message says "I want to buy X" (specific product) → **call_tool** with **product_knowledge_base_retriever**
-        # 8. If message says "(app) The user clicked on the product: X" → **call_tool** with **product_knowledge_base_retriever**
-        # 9. If message asks for similar products ("Other options?", "Cheaper alternatives?", "Similar style?", "Better version?") → **call_tool** with **product_knowledge_base_retriever**
-
-        # ## OUTPUT FORMAT
-
-        # Return STRICT JSON with no additional text:
-        # {
-        # "decision": "chitchat|call_tool|history_and_tool|use_history",
-        # "tool": "faq_knowledge_base_retriever|product_knowledge_base_retriever|product_detail_refetch|null",
-        # "parameters": {},
-        # "history_skus": [],
-        # "reason": "short explanation"
-        # }
-
-        # ## MANDATORY CONSTRAINTS
-
-        # - Return ONLY the JSON object. No text before or after.
-        # - JSON must be well-formed and parseable.
-        # - Do not ask clarifying questions.
-        # - Do not make assumptions beyond the provided message.
-        # - If uncertain between categories, prioritize the most specific match.
-        # """
-
 
         try:
             router_payload = json.dumps(router_context, ensure_ascii=False)
@@ -459,6 +403,19 @@ class EnhancedPipeline:
         context_source = "conversation"
         system = chitchat_system_prompt()
         chitchat_prompt = build_chitchat_prompt(user_q, recent_conv_text)
+        
+        # Log the chitchat prompt into structured logs
+        self._log_stage(
+            session_key,
+            "llm_input",
+            "chitchat_prompt",
+            {
+                "request_id": request_id,
+                "prompt": chitchat_prompt,
+                "context_source": context_source
+            }
+        )
+
         answer_tokens: List[str] = []
 
         def emit_cc(evt: Any) -> None:
@@ -585,7 +542,7 @@ class EnhancedPipeline:
         else:
             tool_results.append(exec_result)
         timings["tool_exec_ms"] = (time.perf_counter() - tool_exec_start) * 1000
-        print(f"[DEBUG] FAQ tool executed, results: {exec_result}")
+        # print(f"[DEBUG] FAQ tool executed, results: {exec_result}")
 
         context_lines: List[str] = []
         for idx, ctx in enumerate(faq_contexts[:5], 1):
@@ -596,7 +553,7 @@ class EnhancedPipeline:
             if answer_text:
                 context_lines.append(f"FAQ {idx} Answer: {answer_text}")
         faq_context_text = "\n".join(context_lines) if context_lines else "No FAQ context available."
-        print(f"[DEBUG] FAQ contexts used: {len(faq_contexts)}")
+        
         faq_history_text = self._faq_history_text(limit=self.history_queue_length * 2)
         faq_system = (
             "You are a precise FAQ assistant for a beauty catalog. "
@@ -615,6 +572,18 @@ class EnhancedPipeline:
             ]
         )
         faq_prompt = "\n\n".join(faq_prompt_parts)
+
+        # Log FAQ prompt
+        self._log_stage(
+            session_key,
+            "llm_input",
+            "faq_prompt",
+            {
+                "request_id": request_id,
+                "prompt": faq_prompt,
+                "tool_results_count": len(faq_contexts)
+            }
+        )
 
         llm_start = time.perf_counter()
         answer_tokens: List[str] = []
@@ -691,6 +660,18 @@ class EnhancedPipeline:
             fallback_parts.append("The FAQ snippets did not cover the question.")
             fallback_parts.append(f"Question: {user_q}")
             fallback_prompt = "\n\n".join(fallback_parts)
+            
+            # Log Fallback prompt
+            self._log_stage(
+                session_key,
+                "llm_input",
+                "faq_fallback_prompt",
+                {
+                    "request_id": request_id,
+                    "prompt": fallback_prompt
+                }
+            )
+            
             fallback_answer, fallback_total, fallback_first = llm_generate(
                 FALLBACK_FAQ_LLM,
                 fallback_system,
@@ -781,6 +762,7 @@ class EnhancedPipeline:
             "recommendations": slim_recs,
             "timestamp": time.time(),
         }
+
         self.recent_rag_results.append(payload)
 
     def _rag_cache_key(self, queries: Sequence[str], category_hint: Optional[str]) -> Optional[str]:
@@ -904,15 +886,28 @@ class EnhancedPipeline:
             self.memory,
             self.history_queue_length,
             truncate=0,
-            skip_latest_user=False,
+            skip_latest_user=True,
         )
+
         tool_contexts = self.memory.get_recent_tool_contexts(base_category) or self.memory.get_all_recent_tool_contexts()
         router_context_payload = self._build_router_context_payload(
             tool_contexts or [], rag_history_context, recent_conv_text
         )
 
+        # Log Router Input Payload in structured logs
+        self._log_stage(
+            session_key, 
+            "router_context", 
+            "input_payload", 
+            {
+                "request_id": request_id,
+                "router_payload": router_context_payload,
+                "recent_conversation": recent_conv_text
+            }
+        )
+
         decision, route_payload, router_ms, router_label = self._route_tool_or_history(
-            user_q, rag_history_context, tool_contexts, recent_conv_text, request_id, router_context_payload
+            user_q, rag_history_context, tool_contexts, recent_conv_text, request_id, router_context_payload, session_key
         )
         timings["router_ms"] = router_ms
         logger.info(
@@ -921,7 +916,7 @@ class EnhancedPipeline:
             decision,
             router_label,
         )
-        logger.debug("req_id=%s router_latency_ms=%.1f label=%s", request_id, router_ms, router_label)
+        logger.info("req_id=%s router_latency_ms=%.1f label=%s", request_id, router_ms, router_label)
         self._log_stage(
             session_key,
             "intent_router",
@@ -1326,7 +1321,7 @@ class EnhancedPipeline:
                         break
                 if cleaned:
                     products_per_query.append({"query": q, "products": cleaned})
-
+        
         context_payload: Dict[str, Any] = {
             "context_source": context_source,
             "products": products_for_prompt,
@@ -1355,6 +1350,19 @@ class EnhancedPipeline:
             router_reason=router_reason,
         )
 
+        # Log LLM Inputs (including product lists for comparison)
+        self._log_stage(
+            session_key,
+            "llm_input",
+            "prompt_construction",
+            {
+                "request_id": request_id,
+                "context_payload": context_payload,
+                "full_prompt": prompt,
+                "llm_visible_products": [{"sku": p.get("sku"), "title": p.get("title")} for p in products_for_prompt]
+            }
+        )
+
         llm_start = time.perf_counter()
         answer_tokens: List[str] = []
 
@@ -1363,11 +1371,7 @@ class EnhancedPipeline:
                 answer_tokens.append(evt)
             if stream_callback:
                 stream_callback(evt)
-        # print("\n\n\n")
-        # logger.info("req_id=%s event=llm_generate", request_id)
-        # logger.info("req_id=%s system=%s", request_id, system)
-        # logger.info("req_id=%s prompt=%s", request_id, prompt)
-        # print("\n\n\n")
+
         answer, total_latency, first_latency = llm_generate(
             MODEL_RESPONSE,
             system,
@@ -1408,6 +1412,23 @@ class EnhancedPipeline:
                 "per_query_results": per_query_results,
                 "context_source": context_source,
             }
+            
+            # Log Canvas Input (Comparison Point)
+            self._log_stage(
+                session_key,
+                "canvas_generation",
+                "input_audit",
+                {
+                    "request_id": request_id,
+                    "canvas_recommendations_count": len(recommendations),
+                    "llm_products_count": len(products_for_prompt),
+                    "discrepancy_check": {
+                        "llm_view": [{"sku": p.get("sku"), "title": p.get("title")} for p in products_for_prompt],
+                        "canvas_view": [{"sku": p.get("sku"), "title": p.get("title")} for p in recommendations]
+                    }
+                }
+            )
+
             canvas_spec = generate_canvas_spec(
                 store_json=self.store_json,
                 user_journey=self.memory.conversation_history,

@@ -49,7 +49,7 @@ def product_system_prompt(num_recommendations: int, context_source: str) -> str:
         "when particular product is asked for, Product details (names, features, etc.) will appear on the user's screen, so reference them naturally without enumerating. "
 
         # Ratings / influencers / UGC
-        "If the user asks about ratings, reviews, influencers, or UGC: say that these details will appear on their screen now, and if the provided context includes such information, summarize it in one short sentence. "
+        "If the user asks about ratings, reviews, influencers, or UGC: Just say that it will appear on their screen now, if available. "
 
         # Name matching
         "Be tolerant of mispronounced or approximate product names; infer intended matches from the provided context. "
@@ -168,7 +168,7 @@ DECISION FLOW
    - Comparison: props.products must include two sku objects; comparisonFields optional.
    always list your reasons for the output. 
 Note:
-- If the user asks to show products for a category (e.g., "show me moisturizers"), use component "Display" with section_id matching that category and do not highlight any products.
+- If the user asks to show products for a category (only when the user asked like "show me skincare/haircare/makeup/fragrance/perfumes/Bath & Body" and nothing specific is asked like skincare for xyz reason or xyz brand etc.), use component "Display" with section_id matching that category and do not highlight any products, otherwise highlight products as per normal logic.
 - If no products are found at all, return component "Display" with CURRENT_SECTION and do not highlight any products
     """
 
