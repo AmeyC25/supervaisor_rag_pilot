@@ -983,6 +983,20 @@ async def websocket_endpoint(websocket: WebSocket):
                     },
                 )
 
+            # --- PRE-CALCULATE VOCAB PROMPT FROM PRODUCT JSON ---
+            vocab_prompt = None
+            if state.store_json and "products" in state.store_json:
+                p_names = []
+                for p in state.store_json["products"]:
+                    if isinstance(p, dict):
+                        n = p.get("name")
+                        if n:
+                            p_names.append(str(n))
+                if p_names:
+                    # Construct prompt similar to compare_stt.py
+                    vocab_prompt = "Vocabulary: " + ", ".join(p_names) + "."
+                    logger.info("Initialized STT with vocabulary prompt for %d products", len(p_names))
+
             rec = AudioToTextRecorder(
                 model="Systran/faster-whisper-large-v3",
                 device="cuda",
@@ -1001,6 +1015,8 @@ async def websocket_endpoint(websocket: WebSocket):
                 early_transcription_on_silence=0.25,
                 use_microphone=False,
                 spinner=False,
+                # Pass the product names as vocabulary to the model
+                initial_prompt=vocab_prompt,
                 # realtime callbacks -> events_q
                 on_realtime_transcription_update=(
                     (lambda text: _push_event({"type": "realtime_transcript_partial", "data": text}))
