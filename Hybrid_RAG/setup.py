@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import csv
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -80,6 +81,37 @@ def _build_sparse_text(product: Dict[str, Any], tags: str, features: str) -> str
     return " | ".join(t for t in tokens if t)
 
 
+def _get_spec_value(product: Dict[str, Any], label: str) -> Any:
+    """Return the first specification item value that matches the label (case-insensitive)."""
+    for section in product.get("specification") or []:
+        for item in section.get("items", []):
+            if (item.get("label") or "").strip().lower() == label.lower():
+                return item.get("value")
+    return None
+
+
+def _split_features(value: str) -> List[str]:
+    raw_parts = re.split(r"[,/|;]+", value)
+    cleaned = [part.strip() for part in raw_parts if part and part.strip()]
+    return list(dict.fromkeys(cleaned))
+
+
+def _extract_features(product: Dict[str, Any]) -> List[str]:
+    """Use explicit features if present, otherwise derive from specification 'Features' value."""
+    explicit = product.get("features")
+    if explicit:
+        if isinstance(explicit, list):
+            return list(dict.fromkeys(explicit))
+        if isinstance(explicit, str):
+            return _split_features(explicit)
+
+    spec_value = _get_spec_value(product, "features")
+    if not spec_value:
+        return []
+
+    return _split_features(str(spec_value))
+
+
 def convert_products_json_to_csv(json_path: Path, csv_path: Path) -> List[Dict[str, Any]]:
     if not json_path.exists():
         raise FileNotFoundError(f"Missing product JSON at {json_path}")
@@ -96,7 +128,7 @@ def convert_products_json_to_csv(json_path: Path, csv_path: Path) -> List[Dict[s
             continue
 
         raw_tags = product.get("tags", [])
-        raw_features = product.get("features", [])
+        raw_features = _extract_features(product)
         tags = _join(raw_tags)
         features_text = _join(raw_features)
         description = _truncate(product.get("description"), 800)
