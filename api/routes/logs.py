@@ -50,7 +50,7 @@ def _stringify(val: Any) -> str:
         return str(val)
 
 
-def _compact_text(val: Any, limit: int = 160) -> str:
+def _compact_text(val: Any, limit: int = 120) -> str:
     text = _stringify(val).strip()
     if len(text) <= limit:
         return text
@@ -507,7 +507,8 @@ LOGS_VISUAL_HTML = """
     :root {
       --bg: #0a0f1a;
       --panel: #0f172a;
-      --muted: #a3b3d9;
+      --panel-2: #0b1222;
+      --muted: #9fb1d9;
       --text: #e4ecff;
       --accent: #22d3ee;
       --router: #60a5fa;
@@ -521,36 +522,71 @@ LOGS_VISUAL_HTML = """
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      background: radial-gradient(circle at 20% 20%, rgba(96,165,250,0.08), transparent 35%),
-                  radial-gradient(circle at 80% 0%, rgba(52,211,153,0.08), transparent 30%),
-                  var(--bg);
+      background:
+        radial-gradient(circle at 20% 20%, rgba(96,165,250,0.10), transparent 35%),
+        radial-gradient(circle at 80% 0%, rgba(52,211,153,0.12), transparent 30%),
+        linear-gradient(to right, rgba(255,255,255,0.03) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255,255,255,0.03) 1px, transparent 1px),
+        var(--bg);
+      background-size: auto, auto, 80px 80px, 80px 80px, auto;
       color: var(--text);
       font-family: 'Space Grotesk', 'DM Mono', system-ui, -apple-system, sans-serif;
       padding: 24px;
     }
-    .page { max-width: 1280px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+    .page { max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
     header {
-      display: flex; justify-content: space-between; align-items: flex-end;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 20px;
+      flex-wrap: wrap;
       background: linear-gradient(120deg, rgba(34,211,238,0.18), rgba(79,70,229,0.12), rgba(52,211,153,0.12));
-      border: 1px solid rgba(255,255,255,0.07);
-      border-radius: 16px; padding: 16px 18px;
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 18px;
+      padding: 16px 18px;
       box-shadow: 0 24px 80px rgba(0,0,0,0.25);
     }
     header h1 { margin: 0; font-size: 24px; letter-spacing: 0.4px; }
     header p { margin: 6px 0 0; color: var(--muted); font-size: 14px; }
+    .legend { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: rgba(11,18,34,0.8);
+      border: 1px solid rgba(255,255,255,0.08);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .chip-shape {
+      width: 14px;
+      height: 14px;
+      display: inline-block;
+      box-shadow: 0 0 10px rgba(0,0,0,0.25);
+    }
     .controls {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
       gap: 12px;
     }
     .panel {
-      background: var(--panel);
-      border: 1px solid rgba(255,255,255,0.06);
-      border-radius: 14px;
+      background: rgba(15,23,42,0.88);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 16px;
       padding: 14px;
       box-shadow: 0 20px 40px rgba(0,0,0,0.28);
+      backdrop-filter: blur(6px);
     }
-    label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.04em;}
+    label {
+      font-size: 12px;
+      color: var(--muted);
+      display: block;
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
     select, button {
       width: 100%;
       background: #111827;
@@ -575,20 +611,81 @@ LOGS_VISUAL_HTML = """
     th { color: var(--muted); font-weight: 600; }
     tr { border-bottom: 1px solid rgba(255,255,255,0.05); }
     tr:hover td { background: rgba(255,255,255,0.02); }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 360px;
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 1100px) {
+      .layout { grid-template-columns: 1fr; }
+      .detail { position: relative; top: 0; }
+    }
     .timeline { display: flex; flex-direction: column; gap: 14px; }
     .turn {
-      background: var(--panel);
       border: 1px solid rgba(255,255,255,0.08);
-      border-radius: 16px;
-      padding: 12px 12px 14px;
-      box-shadow: 0 14px 36px rgba(0,0,0,0.24);
+      border-radius: 18px;
+      padding: 14px;
+      background: rgba(8,14,28,0.7);
+      box-shadow: inset 0 0 0 1px rgba(255,255,255,0.02), 0 14px 36px rgba(0,0,0,0.24);
     }
-    .turn-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
-    .turn-header .meta { color: var(--muted); font-size: 12px; }
-    .nodes { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .turn-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .turn-title { font-size: 16px; font-weight: 600; }
+    .turn-meta { color: var(--muted); font-size: 12px; }
+    .flow {
+      position: relative;
+      display: flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: 18px;
+      overflow-x: auto;
+      padding: 14px 8px 10px;
+      scroll-snap-type: x proximity;
+    }
+    .flow::before {
+      content: '';
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 50%;
+      height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(255,255,255,0.08), transparent);
+      pointer-events: none;
+    }
+    .flow::-webkit-scrollbar { height: 6px; }
+    .flow::-webkit-scrollbar-thumb {
+      background: rgba(148,163,184,0.35);
+      border-radius: 999px;
+    }
+    .edge {
+      width: 54px;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, var(--line), rgba(255,255,255,0.1));
+      position: relative;
+      flex: 0 0 auto;
+    }
+    .edge::after {
+      content: '';
+      position: absolute;
+      right: -6px;
+      top: -4px;
+      border-top: 6px solid transparent;
+      border-bottom: 6px solid transparent;
+      border-left: 8px solid var(--line);
+    }
     .node {
-      min-width: 120px;
-      padding: 12px 12px;
+      flex: 0 0 auto;
+      min-width: 170px;
+      max-width: 240px;
+      min-height: 90px;
+      padding: 12px 14px;
       position: relative;
       color: #0b0f1b;
       font-weight: 600;
@@ -596,57 +693,99 @@ LOGS_VISUAL_HTML = """
       cursor: pointer;
       transition: transform 120ms ease, box-shadow 120ms ease;
       text-align: center;
+      border: 1px solid rgba(0,0,0,0.15);
+      box-shadow: 0 14px 30px rgba(0,0,0,0.28);
+      scroll-snap-align: start;
+      overflow: hidden;
     }
-    .node:hover { transform: translateY(-2px); box-shadow: 0 10px 26px rgba(0,0,0,0.26); }
-    .node .sub { display: block; color: rgba(0,0,0,0.62); font-weight: 500; font-size: 12px; margin-top: 4px; line-height: 1.2; }
-    .connector {
-      width: 46px; height: 2px;
-      background: linear-gradient(90deg, transparent, var(--line), transparent);
-      position: relative;
+    .node:hover { transform: translateY(-2px); box-shadow: 0 16px 34px rgba(0,0,0,0.32); }
+    .node.selected { outline: 2px solid rgba(34,211,238,0.6); box-shadow: 0 0 0 2px rgba(34,211,238,0.25), 0 16px 34px rgba(0,0,0,0.35); }
+    .node::after {
+      content: attr(data-time);
+      position: absolute;
+      bottom: calc(100% + 8px);
+      left: 50%;
+      transform: translateX(-50%) translateY(6px);
+      padding: 6px 10px;
+      background: rgba(10,15,26,0.95);
+      border: 1px solid rgba(255,255,255,0.1);
+      color: var(--text);
+      font-size: 11px;
+      border-radius: 8px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 120ms ease, transform 120ms ease;
+      white-space: nowrap;
+      z-index: 4;
     }
-    .connector::after {
-      content: '';
-      position: absolute; right: -6px; top: -4px;
-      border-top: 6px solid transparent;
-      border-bottom: 6px solid transparent;
-      border-left: 8px solid var(--line);
+    .node:hover::after { opacity: 1; transform: translateX(-50%) translateY(0); }
+    .label {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: rgba(5,10,20,0.6);
+      margin-bottom: 6px;
     }
-    .shape-square { border-radius: 12px; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2px 6px;
+      border-radius: 999px;
+      border: 1px solid rgba(0,0,0,0.2);
+      background: rgba(255,255,255,0.35);
+      font-size: 10px;
+    }
+    .summary {
+      color: rgba(5,10,20,0.75);
+      font-weight: 500;
+      font-size: 12px;
+      line-height: 1.3;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .shape-square { border-radius: 14px; }
     .shape-circle { border-radius: 999px; }
     .shape-rect { border-radius: 10px; }
     .shape-hex { clip-path: polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%); }
     .shape-diamond { clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%); }
     .shape-parallelogram { transform: skew(-12deg); }
-    .shape-parallelogram .sub, .shape-parallelogram span { transform: skew(12deg); display: block; }
-    .kind-user { background: linear-gradient(135deg, #22d3ee, #0ea5e9); }
-    .kind-transcription { background: linear-gradient(135deg, #34d399, #059669); }
-    .kind-router { background: linear-gradient(135deg, #93c5fd, #60a5fa); }
-    .kind-tool { background: linear-gradient(135deg, #fbbf24, #f97316); color: #1f1300; }
-    .kind-prompt { background: linear-gradient(135deg, #c084fc, #8b5cf6); }
-    .kind-llm { background: linear-gradient(135deg, #f9a8d4, #f472b6); }
-    .kind-kokoro { background: linear-gradient(135deg, #6ee7b7, #34d399); }
-    .kind-canvas { background: linear-gradient(135deg, #fde68a, #fbbf24); color: #1f1300; }
-    .kind-complete { background: linear-gradient(135deg, #c7d2fe, #818cf8); }
-    .kind-api { background: linear-gradient(135deg, #67e8f9, #22d3ee); }
+    .shape-parallelogram .label, .shape-parallelogram .summary { transform: skew(12deg); }
+    .kind-user { background: linear-gradient(135deg, #22d3ee, #0ea5e9); box-shadow: 0 0 24px rgba(34,211,238,0.35); }
+    .kind-transcription { background: linear-gradient(135deg, #34d399, #059669); box-shadow: 0 0 24px rgba(52,211,153,0.35); }
+    .kind-router { background: linear-gradient(135deg, #93c5fd, #60a5fa); box-shadow: 0 0 24px rgba(96,165,250,0.35); }
+    .kind-tool { background: linear-gradient(135deg, #fbbf24, #f97316); color: #1f1300; box-shadow: 0 0 24px rgba(249,115,22,0.35); }
+    .kind-prompt { background: linear-gradient(135deg, #c084fc, #8b5cf6); box-shadow: 0 0 24px rgba(139,92,246,0.35); }
+    .kind-llm { background: linear-gradient(135deg, #f9a8d4, #f472b6); box-shadow: 0 0 24px rgba(244,114,182,0.35); }
+    .kind-kokoro { background: linear-gradient(135deg, #6ee7b7, #34d399); box-shadow: 0 0 24px rgba(52,211,153,0.35); }
+    .kind-canvas { background: linear-gradient(135deg, #fde68a, #fbbf24); color: #1f1300; box-shadow: 0 0 24px rgba(251,191,36,0.35); }
+    .kind-complete { background: linear-gradient(135deg, #c7d2fe, #818cf8); box-shadow: 0 0 24px rgba(129,140,248,0.35); }
+    .kind-api { background: linear-gradient(135deg, #67e8f9, #22d3ee); box-shadow: 0 0 24px rgba(34,211,238,0.35); }
     .detail {
       position: sticky;
-      bottom: 0;
-      background: rgba(15,23,42,0.9);
+      top: 16px;
+      background: rgba(15,23,42,0.92);
       border: 1px solid rgba(255,255,255,0.08);
-      border-radius: 14px;
-      padding: 12px;
-      backdrop-filter: blur(10px);
+      border-radius: 16px;
+      padding: 14px;
     }
     .detail pre {
-      max-height: 200px;
+      max-height: 320px;
       overflow: auto;
       background: #0b1222;
       border-radius: 10px;
-      padding: 10px;
+      padding: 12px;
       border: 1px solid rgba(255,255,255,0.06);
       color: #cbd5f5;
       font-family: 'DM Mono', monospace;
       font-size: 12px;
+      white-space: pre-wrap;
     }
     .empty { color: var(--muted); font-size: 14px; padding: 8px 0; }
   </style>
@@ -656,9 +795,18 @@ LOGS_VISUAL_HTML = """
     <header>
       <div>
         <h1>Session Log Visualizer</h1>
-        <p>Navigate sessions, filter by time, and inspect every RAG turn as connected shapes.</p>
+        <p>Directed graph timeline with hover timestamps and click-to-focus details.</p>
       </div>
-      <div class="meta">Bubbles: squares=user, circles=transcription/kokoro, hex=LLMs, rectangles=prompts, diamonds=tools.</div>
+      <div class="legend">
+        <div class="chip"><span class="chip-shape shape-square kind-user"></span>User</div>
+        <div class="chip"><span class="chip-shape shape-circle kind-transcription"></span>Transcription</div>
+        <div class="chip"><span class="chip-shape shape-rect kind-router"></span>Router</div>
+        <div class="chip"><span class="chip-shape shape-diamond kind-tool"></span>Tool</div>
+        <div class="chip"><span class="chip-shape shape-rect kind-prompt"></span>Prompt</div>
+        <div class="chip"><span class="chip-shape shape-hex kind-llm"></span>LLM</div>
+        <div class="chip"><span class="chip-shape shape-circle kind-kokoro"></span>Kokoro</div>
+        <div class="chip"><span class="chip-shape shape-parallelogram kind-canvas"></span>Canvas</div>
+      </div>
     </header>
 
     <div class="controls">
@@ -692,14 +840,15 @@ LOGS_VISUAL_HTML = """
       </div>
     </div>
 
-    <div class="panel">
-      <label>Timeline</label>
-      <div id="timeline" class="timeline"></div>
-    </div>
-
-    <div class="detail" id="detailPanel">
-      <strong>Hover or click a bubble to inspect payloads.</strong>
-      <pre id="detailContent">Select a node to see its content and metadata.</pre>
+    <div class="layout">
+      <div class="panel">
+        <label>Timeline</label>
+        <div id="timeline" class="timeline"></div>
+      </div>
+      <aside class="detail panel" id="detailPanel">
+        <label>Selected Node</label>
+        <pre id="detailContent">Select a node to see its content and metadata.</pre>
+      </aside>
     </div>
   </div>
 
@@ -707,22 +856,22 @@ LOGS_VISUAL_HTML = """
     const state = {
       selectedSession: null,
       minutes: 720,
-      data: null,
+      selectedNode: null,
     };
 
-    const KIND_STYLES = {
-      user_query: { shape: 'shape-square', color: 'kind-user' },
-      transcription: { shape: 'shape-circle', color: 'kind-transcription' },
-      router_context: { shape: 'shape-rect', color: 'kind-router' },
-      router_prompt: { shape: 'shape-rect', color: 'kind-router' },
-      router_decision: { shape: 'shape-hex', color: 'kind-router' },
-      tool: { shape: 'shape-diamond', color: 'kind-tool' },
-      llm_prompt: { shape: 'shape-rect', color: 'kind-prompt' },
-      llm_output: { shape: 'shape-hex', color: 'kind-llm' },
-      kokoro: { shape: 'shape-circle', color: 'kind-kokoro' },
-      canvas: { shape: 'shape-parallelogram', color: 'kind-canvas' },
-      pipeline_complete: { shape: 'shape-hex', color: 'kind-complete' },
-      api_response: { shape: 'shape-circle', color: 'kind-api' },
+    const KIND_META = {
+      user_query: { shape: 'shape-square', color: 'kind-user', icon: 'Q' },
+      transcription: { shape: 'shape-circle', color: 'kind-transcription', icon: 'STT' },
+      router_context: { shape: 'shape-rect', color: 'kind-router', icon: 'RC' },
+      router_prompt: { shape: 'shape-rect', color: 'kind-router', icon: 'RP' },
+      router_decision: { shape: 'shape-hex', color: 'kind-router', icon: 'RO' },
+      tool: { shape: 'shape-diamond', color: 'kind-tool', icon: 'T' },
+      llm_prompt: { shape: 'shape-rect', color: 'kind-prompt', icon: 'P' },
+      llm_output: { shape: 'shape-hex', color: 'kind-llm', icon: 'LLM' },
+      kokoro: { shape: 'shape-circle', color: 'kind-kokoro', icon: 'K' },
+      canvas: { shape: 'shape-parallelogram', color: 'kind-canvas', icon: 'C' },
+      pipeline_complete: { shape: 'shape-hex', color: 'kind-complete', icon: 'OK' },
+      api_response: { shape: 'shape-circle', color: 'kind-api', icon: 'API' },
     };
 
     const sessionSelect = document.getElementById('sessionSelect');
@@ -740,7 +889,7 @@ LOGS_VISUAL_HTML = """
     function renderSessions(sessions) {
       sessionTable.innerHTML = '';
       if (!sessions || !sessions.length) {
-        sessionTable.innerHTML = '<tr><td colspan=\"3\" class=\"empty\">No sessions yet.</td></tr>';
+        sessionTable.innerHTML = '<tr><td colspan="3" class="empty">No sessions yet.</td></tr>';
         return;
       }
       sessions.forEach((s) => {
@@ -770,22 +919,30 @@ LOGS_VISUAL_HTML = """
     }
 
     function buildNodeEl(node) {
-      const style = KIND_STYLES[node.kind] || { shape: 'shape-rect', color: 'kind-api' };
+      const meta = KIND_META[node.kind] || { shape: 'shape-rect', color: 'kind-api', icon: 'N' };
       const el = document.createElement('div');
-      el.className = `node ${style.shape} ${style.color}`;
-      el.title = `${node.label} @ ${toIST(node.ts)} IST`;
-      const label = document.createElement('span');
-      label.textContent = node.label || node.kind;
-      const sub = document.createElement('span');
-      sub.className = 'sub';
-      sub.textContent = node.text || '';
+      el.className = `node ${meta.shape} ${meta.color}`;
+      el.setAttribute('data-time', `${toIST(node.ts)} IST`);
+      const label = document.createElement('div');
+      label.className = 'label';
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = meta.icon;
+      label.appendChild(badge);
+      label.appendChild(document.createTextNode(node.label || node.kind));
+      const summary = document.createElement('div');
+      summary.className = 'summary';
+      summary.textContent = node.text || '';
       el.appendChild(label);
-      el.appendChild(sub);
+      el.appendChild(summary);
       el.dataset.full = node.full || node.text || '';
       el.dataset.meta = JSON.stringify(node.meta || {}, null, 2);
       el.dataset.label = node.label || node.kind;
       el.dataset.ts = node.ts || '';
       el.addEventListener('click', () => {
+        if (state.selectedNode) state.selectedNode.classList.remove('selected');
+        state.selectedNode = el;
+        el.classList.add('selected');
         const metaBlock = el.dataset.meta && el.dataset.meta !== '{}' ? `\\n\\nMetadata:\\n${el.dataset.meta}` : '';
         detailContent.textContent = `${el.dataset.label} (${toIST(el.dataset.ts)} IST)\\n\\n${el.dataset.full}${metaBlock}`;
       });
@@ -795,7 +952,7 @@ LOGS_VISUAL_HTML = """
     function renderTurns(turns) {
       timelineEl.innerHTML = '';
       if (!turns || !turns.length) {
-        timelineEl.innerHTML = '<div class=\"empty\">No events found for this window.</div>';
+        timelineEl.innerHTML = '<div class="empty">No events found for this window.</div>';
         return;
       }
       turns.forEach((turn) => {
@@ -803,19 +960,20 @@ LOGS_VISUAL_HTML = """
         turnEl.className = 'turn';
         const head = document.createElement('div');
         head.className = 'turn-header';
-        head.innerHTML = `<strong>${turn.request_id || 'turn'}</strong><div class=\"meta\">${toIST(turn.started_at)} IST${turn.query ? ' | ' + turn.query : ''}</div>`;
+        const queryText = turn.query ? (turn.query.length > 90 ? turn.query.slice(0, 90) + '...' : turn.query) : '';
+        head.innerHTML = `<div class="turn-title">${turn.request_id || 'turn'}</div><div class="turn-meta">${toIST(turn.started_at)} IST${queryText ? ' | ' + queryText : ''}</div>`;
         turnEl.appendChild(head);
-        const nodesRow = document.createElement('div');
-        nodesRow.className = 'nodes';
+        const flow = document.createElement('div');
+        flow.className = 'flow';
         (turn.nodes || []).forEach((node, idx) => {
           if (idx > 0) {
-            const conn = document.createElement('div');
-            conn.className = 'connector';
-            nodesRow.appendChild(conn);
+            const edge = document.createElement('div');
+            edge.className = 'edge';
+            flow.appendChild(edge);
           }
-          nodesRow.appendChild(buildNodeEl(node));
+          flow.appendChild(buildNodeEl(node));
         });
-        turnEl.appendChild(nodesRow);
+        turnEl.appendChild(flow);
         timelineEl.appendChild(turnEl);
       });
     }
