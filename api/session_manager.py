@@ -41,6 +41,7 @@ class SessionStore:
         Creates a new session with a new EnhancedPipeline.
         """
         session_id = str(uuid.uuid4())
+        welcome_text = "Hi I am Sam, your beauty voice assistant AI"
         
         # The factory now creates the EnhancedPipeline, which gets
         # its store_json from the AppState in main.py
@@ -49,6 +50,18 @@ class SessionStore:
             rag_pipeline = pipeline.get("rag_pipeline") if isinstance(pipeline, dict) else None
             if rag_pipeline and hasattr(rag_pipeline, "set_hybrid_session"):
                 rag_pipeline.set_hybrid_session(session_id)  # type: ignore[attr-defined]
+            if rag_pipeline and hasattr(rag_pipeline, "memory"):
+                try:
+                    category = rag_pipeline._category_for_memory(None)  # type: ignore[attr-defined]
+                except Exception:
+                    category = "general"
+                rag_pipeline.memory.append_assistant(category, welcome_text)
+                event_logger.log_event(
+                    session_id,
+                    "assistant",
+                    "session_welcome",
+                    payload={"text": welcome_text, "category": category},
+                )
 
         session = Session(session_id, pipeline)
         async with self._lock:

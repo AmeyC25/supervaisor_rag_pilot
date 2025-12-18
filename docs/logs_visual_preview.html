@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Session Log Visualizer - Preview</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #0a0f1a;
+      --panel: #0f172a;
+      --panel-2: #0b1222;
+      --muted: #9fb1d9;
+      --text: #e4ecff;
+      --accent: #22d3ee;
+      --router: #60a5fa;
+      --tool: #f97316;
+      --prompt: #8b5cf6;
+      --llm: #f472b6;
+      --kokoro: #34d399;
+      --canvas: #fbbf24;
+      --line: #1f2a44;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(circle at 20% 20%, rgba(96,165,250,0.10), transparent 35%),
+        radial-gradient(circle at 80% 0%, rgba(52,211,153,0.12), transparent 30%),
+        linear-gradient(to right, rgba(255,255,255,0.03) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255,255,255,0.03) 1px, transparent 1px),
+        var(--bg);
+      background-size: auto, auto, 80px 80px, 80px 80px, auto;
+      color: var(--text);
+      font-family: 'Space Grotesk', 'DM Mono', system-ui, -apple-system, sans-serif;
+      padding: 24px;
+    }
+    .page { max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 20px;
+      flex-wrap: wrap;
+      background: linear-gradient(120deg, rgba(34,211,238,0.18), rgba(79,70,229,0.12), rgba(52,211,153,0.12));
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 18px;
+      padding: 16px 18px;
+      box-shadow: 0 24px 80px rgba(0,0,0,0.25);
+    }
+    header h1 { margin: 0; font-size: 24px; letter-spacing: 0.4px; }
+    header p { margin: 6px 0 0; color: var(--muted); font-size: 14px; }
+    .legend { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: rgba(11,18,34,0.8);
+      border: 1px solid rgba(255,255,255,0.08);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .chip-shape {
+      width: 14px;
+      height: 14px;
+      display: inline-block;
+      box-shadow: 0 0 10px rgba(0,0,0,0.25);
+    }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .panel {
+      background: rgba(15,23,42,0.88);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 16px;
+      padding: 14px;
+      box-shadow: 0 20px 40px rgba(0,0,0,0.28);
+      backdrop-filter: blur(6px);
+    }
+    label {
+      font-size: 12px;
+      color: var(--muted);
+      display: block;
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+    select, button {
+      width: 100%;
+      background: #111827;
+      color: var(--text);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 14px;
+      font-family: 'Space Grotesk', sans-serif;
+    }
+    button {
+      background: linear-gradient(135deg, #22d3ee, #0ea5e9);
+      color: #041019;
+      font-weight: 600;
+      cursor: pointer;
+      border: none;
+      transition: transform 120ms ease, box-shadow 120ms ease;
+    }
+    button:hover { transform: translateY(-1px); box-shadow: 0 12px 30px rgba(34,211,238,0.24); }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 10px; text-align: left; font-size: 13px; }
+    th { color: var(--muted); font-weight: 600; }
+    tr { border-bottom: 1px solid rgba(255,255,255,0.05); }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 360px;
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 1100px) {
+      .layout { grid-template-columns: 1fr; }
+      .detail { position: relative; top: 0; }
+    }
+    .timeline { display: flex; flex-direction: column; gap: 14px; }
+    .turn {
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 18px;
+      padding: 14px;
+      background: rgba(8,14,28,0.7);
+      box-shadow: inset 0 0 0 1px rgba(255,255,255,0.02), 0 14px 36px rgba(0,0,0,0.24);
+    }
+    .turn-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .turn-title { font-size: 16px; font-weight: 600; }
+    .turn-meta { color: var(--muted); font-size: 12px; }
+    .flow {
+      position: relative;
+      display: flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: 18px;
+      overflow-x: auto;
+      padding: 14px 8px 10px;
+      scroll-snap-type: x proximity;
+    }
+    .flow::before {
+      content: '';
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 50%;
+      height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(255,255,255,0.08), transparent);
+      pointer-events: none;
+    }
+    .flow::-webkit-scrollbar { height: 6px; }
+    .flow::-webkit-scrollbar-thumb {
+      background: rgba(148,163,184,0.35);
+      border-radius: 999px;
+    }
+    .edge {
+      width: 54px;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, var(--line), rgba(255,255,255,0.1));
+      position: relative;
+      flex: 0 0 auto;
+    }
+    .edge::after {
+      content: '';
+      position: absolute;
+      right: -6px;
+      top: -4px;
+      border-top: 6px solid transparent;
+      border-bottom: 6px solid transparent;
+      border-left: 8px solid var(--line);
+    }
+    .node {
+      flex: 0 0 auto;
+      min-width: 170px;
+      max-width: 240px;
+      min-height: 90px;
+      padding: 12px 14px;
+      position: relative;
+      color: #0b0f1b;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+      transition: transform 120ms ease, box-shadow 120ms ease;
+      text-align: center;
+      border: 1px solid rgba(0,0,0,0.15);
+      box-shadow: 0 14px 30px rgba(0,0,0,0.28);
+      scroll-snap-align: start;
+      overflow: hidden;
+    }
+    .node:hover { transform: translateY(-2px); box-shadow: 0 16px 34px rgba(0,0,0,0.32); }
+    .node.selected { outline: 2px solid rgba(34,211,238,0.6); box-shadow: 0 0 0 2px rgba(34,211,238,0.25), 0 16px 34px rgba(0,0,0,0.35); }
+    .node::after {
+      content: attr(data-time);
+      position: absolute;
+      bottom: calc(100% + 8px);
+      left: 50%;
+      transform: translateX(-50%) translateY(6px);
+      padding: 6px 10px;
+      background: rgba(10,15,26,0.95);
+      border: 1px solid rgba(255,255,255,0.1);
+      color: var(--text);
+      font-size: 11px;
+      border-radius: 8px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 120ms ease, transform 120ms ease;
+      white-space: nowrap;
+      z-index: 4;
+    }
+    .node:hover::after { opacity: 1; transform: translateX(-50%) translateY(0); }
+    .label {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: rgba(5,10,20,0.6);
+      margin-bottom: 6px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2px 6px;
+      border-radius: 999px;
+      border: 1px solid rgba(0,0,0,0.2);
+      background: rgba(255,255,255,0.35);
+      font-size: 10px;
+    }
+    .summary {
+      color: rgba(5,10,20,0.75);
+      font-weight: 500;
+      font-size: 12px;
+      line-height: 1.3;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .shape-square { border-radius: 14px; }
+    .shape-circle { border-radius: 999px; }
+    .shape-rect { border-radius: 10px; }
+    .shape-hex { clip-path: polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%); }
+    .shape-diamond { clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%); }
+    .shape-parallelogram { transform: skew(-12deg); }
+    .shape-parallelogram .label, .shape-parallelogram .summary { transform: skew(12deg); }
+    .kind-user { background: linear-gradient(135deg, #22d3ee, #0ea5e9); box-shadow: 0 0 24px rgba(34,211,238,0.35); }
+    .kind-transcription { background: linear-gradient(135deg, #34d399, #059669); box-shadow: 0 0 24px rgba(52,211,153,0.35); }
+    .kind-router { background: linear-gradient(135deg, #93c5fd, #60a5fa); box-shadow: 0 0 24px rgba(96,165,250,0.35); }
+    .kind-tool { background: linear-gradient(135deg, #fbbf24, #f97316); color: #1f1300; box-shadow: 0 0 24px rgba(249,115,22,0.35); }
+    .kind-prompt { background: linear-gradient(135deg, #c084fc, #8b5cf6); box-shadow: 0 0 24px rgba(139,92,246,0.35); }
+    .kind-llm { background: linear-gradient(135deg, #f9a8d4, #f472b6); box-shadow: 0 0 24px rgba(244,114,182,0.35); }
+    .kind-kokoro { background: linear-gradient(135deg, #6ee7b7, #34d399); box-shadow: 0 0 24px rgba(52,211,153,0.35); }
+    .kind-canvas { background: linear-gradient(135deg, #fde68a, #fbbf24); color: #1f1300; box-shadow: 0 0 24px rgba(251,191,36,0.35); }
+    .kind-complete { background: linear-gradient(135deg, #c7d2fe, #818cf8); box-shadow: 0 0 24px rgba(129,140,248,0.35); }
+    .kind-api { background: linear-gradient(135deg, #67e8f9, #22d3ee); box-shadow: 0 0 24px rgba(34,211,238,0.35); }
+    .detail {
+      position: sticky;
+      top: 16px;
+      background: rgba(15,23,42,0.92);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 16px;
+      padding: 14px;
+    }
+    .detail pre {
+      max-height: 320px;
+      overflow: auto;
+      background: #0b1222;
+      border-radius: 10px;
+      padding: 12px;
+      border: 1px solid rgba(255,255,255,0.06);
+      color: #cbd5f5;
+      font-family: 'DM Mono', monospace;
+      font-size: 12px;
+      white-space: pre-wrap;
+    }
+    .empty { color: var(--muted); font-size: 14px; padding: 8px 0; }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <div>
+        <h1>Session Log Visualizer</h1>
+        <p>Static preview with mock sessions. No backend required.</p>
+      </div>
+      <div class="legend">
+        <div class="chip"><span class="chip-shape shape-square kind-user"></span>User</div>
+        <div class="chip"><span class="chip-shape shape-circle kind-transcription"></span>Transcription</div>
+        <div class="chip"><span class="chip-shape shape-rect kind-router"></span>Router</div>
+        <div class="chip"><span class="chip-shape shape-diamond kind-tool"></span>Tool</div>
+        <div class="chip"><span class="chip-shape shape-rect kind-prompt"></span>Prompt</div>
+        <div class="chip"><span class="chip-shape shape-hex kind-llm"></span>LLM</div>
+        <div class="chip"><span class="chip-shape shape-circle kind-kokoro"></span>Kokoro</div>
+        <div class="chip"><span class="chip-shape shape-parallelogram kind-canvas"></span>Canvas</div>
+      </div>
+    </header>
+
+    <div class="controls">
+      <div class="panel">
+        <label for="sessionSelect">Session ID</label>
+        <select id="sessionSelect"></select>
+      </div>
+      <div class="panel">
+        <label for="timeSelect">Window</label>
+        <select id="timeSelect">
+          <option value="30">Last 30 minutes</option>
+          <option value="180">Last 3 hours</option>
+          <option value="720" selected>Last 12 hours</option>
+          <option value="1440">Last 24 hours</option>
+          <option value="0">All time</option>
+        </select>
+      </div>
+      <div class="panel">
+        <label>&nbsp;</label>
+        <button id="refreshBtn">Refresh</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <label>Latest Sessions</label>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Session</th><th>Latest (IST)</th><th>Events</th></tr></thead>
+          <tbody id="sessionTable"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="layout">
+      <div class="panel">
+        <label>Timeline</label>
+        <div id="timeline" class="timeline"></div>
+      </div>
+      <aside class="detail panel" id="detailPanel">
+        <label>Selected Node</label>
+        <pre id="detailContent">Select a node to see its content and metadata.</pre>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      selectedSession: null,
+      minutes: 720,
+      selectedNode: null,
+    };
+
+    const KIND_META = {
+      user_query: { shape: 'shape-square', color: 'kind-user', icon: 'Q' },
+      transcription: { shape: 'shape-circle', color: 'kind-transcription', icon: 'STT' },
+      router_context: { shape: 'shape-rect', color: 'kind-router', icon: 'RC' },
+      router_prompt: { shape: 'shape-rect', color: 'kind-router', icon: 'RP' },
+      router_decision: { shape: 'shape-hex', color: 'kind-router', icon: 'RO' },
+      tool: { shape: 'shape-diamond', color: 'kind-tool', icon: 'T' },
+      llm_prompt: { shape: 'shape-rect', color: 'kind-prompt', icon: 'P' },
+      llm_output: { shape: 'shape-hex', color: 'kind-llm', icon: 'LLM' },
+      kokoro: { shape: 'shape-circle', color: 'kind-kokoro', icon: 'K' },
+      canvas: { shape: 'shape-parallelogram', color: 'kind-canvas', icon: 'C' },
+      pipeline_complete: { shape: 'shape-hex', color: 'kind-complete', icon: 'OK' },
+      api_response: { shape: 'shape-circle', color: 'kind-api', icon: 'API' },
+    };
+
+    const sessionSelect = document.getElementById('sessionSelect');
+    const timeSelect = document.getElementById('timeSelect');
+    const refreshBtn = document.getElementById('refreshBtn');
+    const sessionTable = document.getElementById('sessionTable');
+    const timelineEl = document.getElementById('timeline');
+    const detailContent = document.getElementById('detailContent');
+
+    function toIST(ts) {
+      if (!ts) return '-';
+      return new Date(ts).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false });
+    }
+
+    function iso(ms) {
+      return new Date(ms).toISOString();
+    }
+
+    function makeNode(kind, label, ts, text, full, meta) {
+      return { kind, label, ts, text, full, meta };
+    }
+
+    function makeTurn(request_id, started_at, query, nodes) {
+      return { request_id, started_at, query, nodes };
+    }
+
+    function buildMockSessions() {
+      const now = Date.now();
+      const t0 = now - 6 * 60 * 1000;
+      const t1 = now - 20 * 60 * 1000;
+      const t2 = now - 2 * 60 * 60 * 1000;
+      const t3 = now - 26 * 60 * 60 * 1000;
+
+      const turnA = makeTurn(
+        'req-13621520',
+        iso(t0),
+        'How do I apply this product?',
+        [
+          makeNode('transcription', 'Transcription', iso(t0 + 0), 'How do I apply this product?', 'How do I apply this product?', { input_type: 'voice' }),
+          makeNode('user_query', 'User Query', iso(t0 + 200), 'How do I apply this product?', 'How do I apply this product?', {}),
+          makeNode('router_context', 'Router Context', iso(t0 + 600), 'Recent tool context, history, conversation', 'Router context payload with recent products and history', { context_source: 'recent_tool_contexts' }),
+          makeNode('router_prompt', 'Router Prompt', iso(t0 + 900), 'QUESTION: How do I apply this product?', 'QUESTION: How do I apply this product?\nCONTEXT: {...}', { system_prompt: 'You are the routing model...' }),
+          makeNode('router_decision', 'Router Output', iso(t0 + 1100), 'tool: product_detail_refetch', '{"decision":"call_tool","tool":"product_detail_refetch","parameters":{"sku":"2844975"}}', {}),
+          makeNode('tool', 'product_detail_refetch', iso(t0 + 1500), 'Fetched SKU 2844975', 'Tool output: success, returned product detail', { cached: true, sku: '2844975' }),
+          makeNode('llm_prompt', 'Response Prompt', iso(t0 + 2000), 'Prompt with product detail and usage steps', 'System: You are a beauty assistant...\nUser: How do I apply this product?\nContext: product usage instructions...', {}),
+          makeNode('llm_output', 'LLM Output', iso(t0 + 2400), 'Apply after cleansing, use AM and PM...', 'Step-by-step usage with dosage and timing', { tokens: 210 }),
+          makeNode('kokoro', 'Kokoro Stream', iso(t0 + 2600), 'Streaming response to client', 'Audio streaming started', { voice: 'af_heart' }),
+          makeNode('canvas', 'Canvas LLM', iso(t0 + 2800), 'Canvas UI spec generated', 'Canvas component: ProductDetailCard', { component: 'ProductDetailCard' }),
+          makeNode('pipeline_complete', 'Pipeline Complete', iso(t0 + 3000), 'Turn complete', 'Timings: router=128ms, llm=940ms', {}),
+          makeNode('api_response', 'API Response', iso(t0 + 3200), 'Response delivered', 'HTTP response sent', {}),
+        ]
+      );
+
+      const turnB = makeTurn(
+        'req-13621521',
+        iso(t1),
+        'Is it safe for sensitive skin?',
+        [
+          makeNode('transcription', 'Transcription', iso(t1 + 0), 'Is it safe for sensitive skin?', 'Is it safe for sensitive skin?', { input_type: 'voice' }),
+          makeNode('user_query', 'User Query', iso(t1 + 180), 'Is it safe for sensitive skin?', 'Is it safe for sensitive skin?', {}),
+          makeNode('router_context', 'Router Context', iso(t1 + 480), 'Context from last product detail', 'Router context with product ingredients', {}),
+          makeNode('router_prompt', 'Router Prompt', iso(t1 + 680), 'QUESTION: Is it safe for sensitive skin?', 'QUESTION: Is it safe for sensitive skin?\nCONTEXT: {...}', {}),
+          makeNode('router_decision', 'Router Output', iso(t1 + 900), 'decision: use_history', '{"decision":"use_history"}', {}),
+          makeNode('llm_prompt', 'Response Prompt', iso(t1 + 1300), 'Prompt with ingredient list', 'System: Provide gentle guidance...\nContext: ingredients and warnings', {}),
+          makeNode('llm_output', 'LLM Output', iso(t1 + 1700), 'Generally safe, patch test recommended', 'Answer with safety tips and patch test guidance', { tokens: 140 }),
+          makeNode('kokoro', 'Kokoro Stream', iso(t1 + 1850), 'Streaming response to client', 'Audio streaming started', { voice: 'af_heart' }),
+          makeNode('pipeline_complete', 'Pipeline Complete', iso(t1 + 2100), 'Turn complete', 'Timings: router=102ms, llm=720ms', {}),
+        ]
+      );
+
+      const turnC = makeTurn(
+        'req-98112005',
+        iso(t2),
+        'Show a moisturizer under $30',
+        [
+          makeNode('transcription', 'Transcription', iso(t2 + 0), 'Show a moisturizer under $30', 'Show a moisturizer under $30', { input_type: 'voice' }),
+          makeNode('user_query', 'User Query', iso(t2 + 140), 'Show a moisturizer under $30', 'Show a moisturizer under $30', {}),
+          makeNode('router_context', 'Router Context', iso(t2 + 400), 'Recent conversation empty, tool needed', 'Router context payload with empty history', {}),
+          makeNode('router_prompt', 'Router Prompt', iso(t2 + 620), 'QUESTION: Show a moisturizer under $30', 'QUESTION: Show a moisturizer under $30\nCONTEXT: {...}', {}),
+          makeNode('router_decision', 'Router Output', iso(t2 + 860), 'tool: product_knowledge_base_retriever', '{"decision":"call_tool","tool":"product_knowledge_base_retriever"}', {}),
+          makeNode('tool', 'product_knowledge_base_retriever', iso(t2 + 1200), 'Retrieved 5 products', 'Tool output: list of 5 moisturizers', { cached: false }),
+          makeNode('llm_prompt', 'Response Prompt', iso(t2 + 1500), 'Prompt with top 5 products', 'System: Recommend moisturizers...\nContext: products under $30', {}),
+          makeNode('llm_output', 'LLM Output', iso(t2 + 1850), 'Top picks with price and texture notes', 'Answer with 3 best options and prices', { tokens: 180 }),
+          makeNode('canvas', 'Canvas LLM', iso(t2 + 2100), 'Canvas spec for product grid', 'Canvas component: ProductGrid', { component: 'ProductGrid' }),
+          makeNode('pipeline_complete', 'Pipeline Complete', iso(t2 + 2300), 'Turn complete', 'Timings: router=144ms, llm=820ms', {}),
+        ]
+      );
+
+      const turnD = makeTurn(
+        'req-98112006',
+        iso(t3),
+        'What is the return policy?',
+        [
+          makeNode('transcription', 'Transcription', iso(t3 + 0), 'What is the return policy?', 'What is the return policy?', { input_type: 'voice' }),
+          makeNode('user_query', 'User Query', iso(t3 + 120), 'What is the return policy?', 'What is the return policy?', {}),
+          makeNode('router_decision', 'Router Output', iso(t3 + 420), 'tool: faq_knowledge_base_retriever', '{"decision":"call_tool","tool":"faq_knowledge_base_retriever"}', {}),
+          makeNode('tool', 'faq_knowledge_base_retriever', iso(t3 + 750), 'Fetched FAQ entries', 'Tool output: return policy FAQ', {}),
+          makeNode('llm_prompt', 'FAQ Prompt', iso(t3 + 1000), 'FAQ prompt with policy snippets', 'System: Answer using FAQ context only', {}),
+          makeNode('llm_output', 'FAQ Answer', iso(t3 + 1300), 'Returns accepted within 30 days', 'Answer: 30-day return policy with conditions', {}),
+          makeNode('pipeline_complete', 'Pipeline Complete', iso(t3 + 1600), 'Turn complete', 'Timings: router=88ms, llm=620ms', {}),
+        ]
+      );
+
+      return {
+        'sess-visual-001': { session_id: 'sess-visual-001', turns: [turnA, turnB] },
+        'sess-visual-002': { session_id: 'sess-visual-002', turns: [turnC, turnD] },
+      };
+    }
+
+    const mockSessions = buildMockSessions();
+
+    function filterTurnsByMinutes(turns, minutes) {
+      if (!minutes) return turns;
+      const cutoff = Date.now() - minutes * 60 * 1000;
+      return turns
+        .map((turn) => {
+          const nodes = (turn.nodes || []).filter((node) => new Date(node.ts).getTime() >= cutoff);
+          if (!nodes.length) return null;
+          return { ...turn, nodes };
+        })
+        .filter(Boolean);
+    }
+
+    function summarizeSessions(minutes) {
+      const sessions = [];
+      Object.values(mockSessions).forEach((session) => {
+        const filteredTurns = filterTurnsByMinutes(session.turns, minutes);
+        if (!filteredTurns.length) return;
+        let latest = 0;
+        let count = 0;
+        filteredTurns.forEach((turn) => {
+          const ts = new Date(turn.started_at).getTime();
+          if (ts > latest) latest = ts;
+          count += (turn.nodes || []).length;
+        });
+        sessions.push({
+          session_id: session.session_id,
+          latest: latest ? new Date(latest).toISOString() : null,
+          count,
+        });
+      });
+      sessions.sort((a, b) => new Date(b.latest).getTime() - new Date(a.latest).getTime());
+      return sessions;
+    }
+
+    function renderSessions(sessions) {
+      sessionTable.innerHTML = '';
+      if (!sessions || !sessions.length) {
+        sessionTable.innerHTML = '<tr><td colspan="3" class="empty">No sessions yet.</td></tr>';
+        return;
+      }
+      sessions.forEach((s) => {
+        const row = document.createElement('tr');
+        row.innerHTML = `<td>${s.session_id || 'unknown'}</td><td>${toIST(s.latest)}</td><td>${s.count ?? '-'}</td>`;
+        sessionTable.appendChild(row);
+      });
+    }
+
+    function renderSessionDropdown(sessions) {
+      sessionSelect.innerHTML = '';
+      if (!sessions || !sessions.length) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No sessions';
+        sessionSelect.appendChild(opt);
+        return;
+      }
+      sessions.forEach((s, idx) => {
+        const opt = document.createElement('option');
+        opt.value = s.session_id;
+        opt.textContent = s.session_id;
+        if (!state.selectedSession && idx === 0) state.selectedSession = s.session_id;
+        if (state.selectedSession === s.session_id) opt.selected = true;
+        sessionSelect.appendChild(opt);
+      });
+    }
+
+    function buildNodeEl(node) {
+      const meta = KIND_META[node.kind] || { shape: 'shape-rect', color: 'kind-api', icon: 'N' };
+      const el = document.createElement('div');
+      el.className = `node ${meta.shape} ${meta.color}`;
+      el.setAttribute('data-time', `${toIST(node.ts)} IST`);
+      const label = document.createElement('div');
+      label.className = 'label';
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = meta.icon;
+      label.appendChild(badge);
+      label.appendChild(document.createTextNode(node.label || node.kind));
+      const summary = document.createElement('div');
+      summary.className = 'summary';
+      summary.textContent = node.text || '';
+      el.appendChild(label);
+      el.appendChild(summary);
+      el.dataset.full = node.full || node.text || '';
+      el.dataset.meta = JSON.stringify(node.meta || {}, null, 2);
+      el.dataset.label = node.label || node.kind;
+      el.dataset.ts = node.ts || '';
+      el.addEventListener('click', () => {
+        if (state.selectedNode) state.selectedNode.classList.remove('selected');
+        state.selectedNode = el;
+        el.classList.add('selected');
+        const metaBlock = el.dataset.meta && el.dataset.meta !== '{}' ? `\n\nMetadata:\n${el.dataset.meta}` : '';
+        detailContent.textContent = `${el.dataset.label} (${toIST(el.dataset.ts)} IST)\n\n${el.dataset.full}${metaBlock}`;
+      });
+      return el;
+    }
+
+    function renderTurns(turns) {
+      timelineEl.innerHTML = '';
+      if (!turns || !turns.length) {
+        timelineEl.innerHTML = '<div class="empty">No events found for this window.</div>';
+        return;
+      }
+      turns.forEach((turn) => {
+        const turnEl = document.createElement('div');
+        turnEl.className = 'turn';
+        const head = document.createElement('div');
+        head.className = 'turn-header';
+        const queryText = turn.query ? (turn.query.length > 90 ? turn.query.slice(0, 90) + '...' : turn.query) : '';
+        head.innerHTML = `<div class="turn-title">${turn.request_id || 'turn'}</div><div class="turn-meta">${toIST(turn.started_at)} IST${queryText ? ' | ' + queryText : ''}</div>`;
+        turnEl.appendChild(head);
+        const flow = document.createElement('div');
+        flow.className = 'flow';
+        (turn.nodes || []).forEach((node, idx) => {
+          if (idx > 0) {
+            const edge = document.createElement('div');
+            edge.className = 'edge';
+            flow.appendChild(edge);
+          }
+          flow.appendChild(buildNodeEl(node));
+        });
+        turnEl.appendChild(flow);
+        timelineEl.appendChild(turnEl);
+      });
+    }
+
+    function loadMockData() {
+      const sessions = summarizeSessions(state.minutes);
+      if (!sessions.length) {
+        renderSessions([]);
+        renderSessionDropdown([]);
+        renderTurns([]);
+        return;
+      }
+      if (!state.selectedSession || !mockSessions[state.selectedSession]) {
+        state.selectedSession = sessions[0].session_id;
+      }
+      renderSessions(sessions);
+      renderSessionDropdown(sessions);
+      const session = mockSessions[state.selectedSession];
+      const turns = filterTurnsByMinutes(session.turns, state.minutes);
+      renderTurns(turns);
+    }
+
+    sessionSelect.addEventListener('change', (e) => {
+      state.selectedSession = e.target.value || null;
+      loadMockData();
+    });
+    timeSelect.addEventListener('change', (e) => {
+      state.minutes = Number(e.target.value);
+      loadMockData();
+    });
+    refreshBtn.addEventListener('click', loadMockData);
+    loadMockData();
+  </script>
+</body>
+</html>

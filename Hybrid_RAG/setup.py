@@ -2,11 +2,12 @@ import argparse
 import asyncio
 import csv
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List
 
 ROOT_DIR = Path(__file__).parent
-PRODUCT_JSON = ROOT_DIR / "products.json"
+PRODUCT_JSON = ROOT_DIR / "../product.json"
 PRODUCT_CSV = ROOT_DIR / "products.csv"
 
 
@@ -80,6 +81,37 @@ def _build_sparse_text(product: Dict[str, Any], tags: str, features: str) -> str
     return " | ".join(t for t in tokens if t)
 
 
+def _get_spec_value(product: Dict[str, Any], label: str) -> Any:
+    """Return the first specification item value that matches the label (case-insensitive)."""
+    for section in product.get("specification") or []:
+        for item in section.get("items", []):
+            if (item.get("label") or "").strip().lower() == label.lower():
+                return item.get("value")
+    return None
+
+
+def _split_features(value: str) -> List[str]:
+    raw_parts = re.split(r"[,/|;]+", value)
+    cleaned = [part.strip() for part in raw_parts if part and part.strip()]
+    return list(dict.fromkeys(cleaned))
+
+
+def _extract_features(product: Dict[str, Any]) -> List[str]:
+    """Use explicit features if present, otherwise derive from specification 'Features' value."""
+    explicit = product.get("features")
+    if explicit:
+        if isinstance(explicit, list):
+            return list(dict.fromkeys(explicit))
+        if isinstance(explicit, str):
+            return _split_features(explicit)
+
+    spec_value = _get_spec_value(product, "features")
+    if not spec_value:
+        return []
+
+    return _split_features(str(spec_value))
+
+
 def convert_products_json_to_csv(json_path: Path, csv_path: Path) -> List[Dict[str, Any]]:
     if not json_path.exists():
         raise FileNotFoundError(f"Missing product JSON at {json_path}")
@@ -96,7 +128,9 @@ def convert_products_json_to_csv(json_path: Path, csv_path: Path) -> List[Dict[s
             continue
 
         raw_tags = product.get("tags", [])
-        raw_features = product.get("features", [])
+        raw_features = _extract_features(product)
+        raw_reviews = product.get("reviews") or []
+        raw_specification = product.get("specification") or []
         tags = _join(raw_tags)
         features_text = _join(raw_features)
         description = _truncate(product.get("description"), 800)
@@ -119,6 +153,8 @@ def convert_products_json_to_csv(json_path: Path, csv_path: Path) -> List[Dict[s
                 "tags": raw_tags,
                 "features": raw_features,
                 "features_text": features_text,
+                "reviews": raw_reviews,
+                "specification": raw_specification,
                 "description": description,
                 "dense_text": dense_text,
                 "sparse_text": sparse_text,
@@ -142,6 +178,8 @@ def convert_products_json_to_csv(json_path: Path, csv_path: Path) -> List[Dict[s
         "tags",
         "features",
         "features_text",
+        "reviews",
+        "specification",
         "description",
         "dense_text",
         "sparse_text",
@@ -161,6 +199,8 @@ def convert_products_json_to_csv(json_path: Path, csv_path: Path) -> List[Dict[s
                     **row,
                     "tags": json.dumps(row["tags"], ensure_ascii=False),
                     "features": json.dumps(row["features"], ensure_ascii=False),
+                    "reviews": json.dumps(row["reviews"], ensure_ascii=False),
+                    "specification": json.dumps(row["specification"], ensure_ascii=False),
                 }
             )
         writer.writerows(serializable_rows)
@@ -226,6 +266,8 @@ async def setup_database(force: bool = False):
             "rating_count": int(row["rating_count"]) if row["rating_count"] is not None else None,
             "tags": row["tags"] if row["tags"] else [],
             "features": row["features"] if row["features"] else [],
+            "reviews": row.get("reviews") or [],
+            "specification": row.get("specification") or [],
             "buy_link": row["buy_link"],
             "image": row["image"],
         }

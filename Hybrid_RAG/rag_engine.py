@@ -39,20 +39,16 @@ class RAGEngine:
         """Main search pipeline with optional conversation history"""
         start_time = time.perf_counter()
         
-        # Stateless: no history or persisted filters
-        # previous_filters = FilterState()
-        # history: List[str] = []
+
 
         # Extract filters without history
-        new_conditions, filter_latency = await self.filter_extractor.extract_filters(
-            query=request.query,
-            # previous_filters=previous_filters,
-            # conversation_history=history
-        )
+        # new_conditions, filter_latency = await self.filter_extractor.extract_filters(
+        #     query=request.query
+        # )
 
         updated_filters = FilterState()
-        if new_conditions:
-            updated_filters.update(new_conditions)
+        # if new_conditions:
+        #     updated_filters.update(new_conditions)
 
         # Generate embeddings
         dense_vector = self.dense_encoder.encode(request.query).tolist()
