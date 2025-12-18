@@ -339,34 +339,9 @@ class EnhancedPipeline:
         max_len = self.recent_cached_products.maxlen or len(combined)
         self.recent_cached_products = deque(combined[:max_len], maxlen=max_len)
 
-    def _build_router_context_payload(
-        self,
-        cached_products: Sequence[Dict[str, Any]],
-        recent_conversation_text: str,
-    ) -> Dict[str, Any]:
+    def _build_router_context_payload(self, recent_conversation_text: str) -> Dict[str, Any]:
         """Create the structured context payload shared with the router (and optionally the responder)."""
-        flattened_products: List[Dict[str, Any]] = []
-        seen_keys: set[str] = set()
-        for prod in cached_products or []:
-            if not isinstance(prod, dict):
-                continue
-            cleaned = self._clean_cached_product(prod)
-            key = self._sku_key(cleaned)
-            if not key:
-                brand = str(cleaned.get("brand") or "").strip()
-                title = str(cleaned.get("title") or "").strip()
-                if not brand and not title:
-                    continue
-                key = f"{brand}::{title}"
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            flattened_products.append(cleaned)
-
-        return {
-            "recent_cached_products": flattened_products,
-            "recent_conversation": recent_conversation_text,
-        }
+        return {"recent_conversation": recent_conversation_text}
 
     @staticmethod
     def _score_to_confidence(score: float) -> float:
@@ -402,7 +377,6 @@ class EnhancedPipeline:
     def _route_tool_or_history(
         self,
         user_q: str,
-        cached_products: List[Dict[str, Any]],
         recent_conversation_text: str,
         request_id: str,
         router_context: Optional[Dict[str, Any]] = None,
@@ -423,37 +397,130 @@ class EnhancedPipeline:
         if not cleaned:
             return "call_tool", default_payload, 0.0, "empty"
 
-        router_context = router_context or self._build_router_context_payload(
-            cached_products, recent_conversation_text
-        )
+        router_context = router_context or self._build_router_context_payload(recent_conversation_text)
         
         if session_key:
             self._log_stage(session_key, "router_context", payload=router_context)
-        # print("****__________________________****")
-        # print("Router context:", router_context)
-        # print("****__________________________****")
+        
         system = (
             "You are the routing model for a beauty shopping assistant. "
-            "Decide if the assistant can answer using RECENT CACHED PRODUCTS alone, needs a RAG tool call, needs BOTH history + tool (e.g., compare old vs new), or is just chit-chat/smalltalk. "
+            "Decide if the assistant can answer using RECENT CONVERSATION context alone, needs a RAG tool call, needs BOTH history + tool (e.g., compare old vs new), or is just chit-chat/smalltalk. "
             "The user message will look like:"
             "QUESTION: <text>"
-            "CONTEXT: <JSON>"
-            "The JSON in CONTEXT has:"
-            "- \"recent_cached_products\": a flat list of products the user has recently seen (latest first)."
-            "- \"recent_conversation\": recent chat history."
+            "CONTEXT: <JSON>"            
+            "The JSON in CONTEXT contains:"
+            "- 'recent_conversation': recent chat history, formatted as"
+            "'RECENT_TURNS (latest first, user/assistant pairs with timestamps):'"
+            "Product context is embedded inline under assistant turns as:"
+            "'Product Shown on Screen (assistant @ <timestamp>): {<product JSON>}'"
+
+                "Each product JSON includes at least:"
+                "- 'sku'"
+                "- 'title'"
+                "- 'features'"
+
             "Each product has at least: \"sku\", \"features\" and \"title\"."
             "You MUST use this JSON as the source of truth for which products are already in context.\n\n"
+            "If the user refers implicitly (‘reviews now', ‘this product', etc.), use the most recent Product Shown on this turn"
             "- If the message is greeting/smalltalk and does NOT need shopping, navigation or have any doubts to help with, set decision='chitchat'. "
             "- If the user asks an FAQ/policy/support/technical question (shipping, returns, payment issues, app/account/login, how recommendations work), call tool `faq_knowledge_base_retriever` with the user's wording as the query. "
-            "- If the user references a previously shown product (match by SKU/title in CONTEXT), include those SKUs in `history_skus` and prefer tool `product_detail_refetch` for them. "
+            "- If the user references a previously shown product (match by SKU/title in CONTEXT), use tool `product_detail_refetch` for them with the `SKU`(string) as the parameter. "
             "- If a new search is needed, use tool `product_knowledge_base_retriever` with `query` (string or array). "
-            "- If you get query like \"(app) The user clicked on the product: X\", treat that as a new request for details on product X using tool `product_knowledge_base_retriever`, unless and until product X SKU exists in RECENT CACHED PRODUCTS, in which case use `product_detail_refetch`. "
-            "- If the user asks for similar products to X and X exists in RECENT CACHED PRODUCTS, build the tool query from X's FEATURES/attributes or if X is not found, use the literal product name X as the query, for tool `product_knowledge_base_retriever`. "
+            "- If you get query like \"(app) The user clicked on the product: X\", treat that as a new request for details on product X using tool `product_knowledge_base_retriever`, unless and until product X SKU exists in the embedded product context, in which case use `product_detail_refetch`. "
+            "- If the user asks for similar products to X and X exists in the embedded product context, build the tool query from X's FEATURES/attributes or if X is not found, use the literal product name X as the query, for tool `product_knowledge_base_retriever`. "
             "- If context already covers the follow-up, return decision `use_history` and no tool. "
             "- If user wants old + new (e.g., compare), return decision `history_and_tool` and provide tool params for the NEW search; include history_skus for the old items. "
             "Return STRICT JSON: {\"decision\":\"use_history|call_tool|history_and_tool|chitchat\",\"tool\":\"product_detail_refetch|product_knowledge_base_retriever|faq_knowledge_base_retriever\",\"parameters\":{},\"history_skus\":[],\"reason\":\"short\"}. "
             "Do not ask clarifying questions."
         )
+#         system = """You are the routing model for a beauty shopping assistant.
+
+# Your job is to decide whether the assistant can answer using RECENT CONVERSATION
+# context alone, needs a RAG tool call, needs BOTH history + tool (e.g., compare old vs new),
+# or is just chit-chat/smalltalk.
+
+# The user message will look like:
+# QUESTION: <text>
+# CONTEXT: <JSON>
+
+# The JSON in CONTEXT contains:
+# - "recent_conversation": recent chat history, formatted as
+#   "RECENT_TURNS (latest first, user/assistant pairs with timestamps):".
+
+#   Product context is embedded inline under assistant turns as:
+#   "Product Shown on Screen (assistant @ <timestamp>): {<product JSON>}"
+
+# Each product JSON includes at least:
+# - "sku"
+# - "title"
+# - "features"
+
+# You MUST use this JSON as the source of truth for which products are already in context.
+
+# IMPORTANT RESOLUTION RULES (MUST FOLLOW):
+
+# 1. MULTIPLE PRODUCTS ACROSS TURNS
+#    - When more than one assistant turn includes "Product Shown on Screen":
+#      • For implicit follow-ups (e.g., "reviews", "ingredients", "details", "this", "now"),
+#        ALWAYS resolve the request to the MOST RECENT Product Shown on Screen.
+#      • Do NOT select an older product unless the user explicitly names a different
+#        product title or SKU.
+
+# 2. EXPLICIT VS IMPLICIT REFERENCES
+#    - Explicit reference = user names a product title or SKU.
+#    - Implicit reference = user says "this", "that", "now", "reviews", etc.
+#    - Implicit references MUST resolve to the most recent Product Shown on Screen.
+
+# 3. TITLE / SKU MISMATCH HANDLING
+#    - If the user explicitly names a product, but the Product Shown on Screen
+#      does NOT match that title or SKU:
+#        • Prefer the explicitly named product IF it exists elsewhere in CONTEXT.
+#        • Otherwise, treat it as a new search using product_knowledge_base_retriever
+#          with the literal product name.
+
+# 4. OLDER CONTEXT
+#    - Any OLDER_CONTEXT_SUMMARY is background only.
+#    - It MUST NOT override "Product Shown on Screen" from recent_conversation.
+
+# DECISION RULES:
+
+# - If the message is greeting/smalltalk and does NOT require shopping or assistance,
+#   set decision = "chitchat".
+
+# - If the user asks an FAQ/policy/support/technical question
+#   (shipping, returns, payments, app/account/login, how recommendations work),
+#   call tool "faq_knowledge_base_retriever" using the user's wording as the query.
+
+# - If the user references a product that already exists in CONTEXT
+#   (resolved using the rules above), call tool "product_detail_refetch"
+#   with parameters: { "SKU": "<sku>" }.
+
+# - If a new product search is required, call tool
+#   "product_knowledge_base_retriever" with "query" (string or array).
+
+# - If the user asks for similar products to X:
+#     • If X exists in CONTEXT, build the query from X's FEATURES.
+#     • Otherwise, use the literal product name X as the query.
+
+# - If the context already fully answers the user's follow-up,
+#   return decision = "use_history" and do NOT call any tool.
+
+# - If the user wants old + new information (e.g., comparisons),
+#   return decision = "history_and_tool", include history_skus for old items,
+#   and provide tool parameters for the new search.
+
+# OUTPUT FORMAT (STRICT — NO EXTRA TEXT):
+
+# {
+#   "decision": "use_history | call_tool | history_and_tool | chitchat",
+#   "tool": "product_detail_refetch | product_knowledge_base_retriever | faq_knowledge_base_retriever",
+#   "parameters": {},
+#   "history_skus": [],
+#   "reason": "short"
+# }
+
+# Do NOT ask clarifying questions.
+# """
 
         try:
             router_payload = json.dumps(router_context, ensure_ascii=False)
@@ -474,7 +541,10 @@ class EnhancedPipeline:
                     "user_prompt": user_content,
                 },
             )
-
+        print("****__________________________****")
+        print("Router system:", system)
+        print("Router user_content:", user_content)
+        print("****__________________________****")
         client = get_openai_client(MODEL_ROUTER_BASE_URL) or get_openai_client()
         raw = ""
         if client is None:
@@ -1049,9 +1119,14 @@ class EnhancedPipeline:
         )
 
         cached_products = list(self.recent_cached_products)
-        router_context_payload = self._build_router_context_payload(
-            cached_products, recent_conv_text
+        router_conv_text = recent_conversation(
+            self.memory,
+            self.history_queue_length,
+            truncate=0,
+            skip_latest_user=False,
+            product_queue=cached_products,
         )
+        router_context_payload = self._build_router_context_payload(router_conv_text)
 
         # Log Router Input Payload in structured logs
         self._log_stage(
@@ -1061,12 +1136,12 @@ class EnhancedPipeline:
             {
                 "request_id": request_id,
                 "router_payload": router_context_payload,
-                "recent_conversation": recent_conv_text
+                "recent_conversation": router_conv_text,
             }
         )
 
         decision, route_payload, router_ms, router_label = self._route_tool_or_history(
-            user_q, cached_products, recent_conv_text, request_id, router_context_payload, session_key
+            user_q, router_conv_text, request_id, router_context_payload, session_key
         )
         timings["router_ms"] = router_ms
         logger.info(

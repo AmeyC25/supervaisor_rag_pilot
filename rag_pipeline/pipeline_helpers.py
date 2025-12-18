@@ -265,7 +265,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from typing import Any, Dict, List, Optional, Sequence, Set
 
 from .memory import Memory
@@ -492,6 +494,7 @@ def recent_conversation(
     max_turns: int,
     truncate: int = 160,
     skip_latest_user: bool = False,
+    product_queue: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> str:
     """
     Build recent conversation text for the LLM.
@@ -507,9 +510,12 @@ def recent_conversation(
       - Then buffer grows again (3, 4, ... 16), summarize again, and so on.
 
     Summary is appended after the recent turns so the freshest dialogue stays first.
+    Recent turns are grouped into user/assistant pairs for easier reading.
+    If product_queue is provided, one product is attached to each assistant turn
+    (latest first); leftover products are listed under older context.
     """
 
-    summary_line: Optional[str] = None
+    summary_text: Optional[str] = None
 
     # 1) Inject global summary (if available)
     try:
@@ -519,14 +525,16 @@ def recent_conversation(
                 s = summary.strip()
                 if truncate and len(s) > truncate:
                     s = s[:truncate] + "..."
-                summary_line = f"older conversation turn's summary: {s}"
+                summary_text = s
     except Exception:
         # Never kill prompt on summary failure
         pass
 
     # If caller explicitly passes <= 0, just return summary
     if max_turns <= 0:
-        return summary_line or ""
+        if not summary_text:
+            return ""
+        return "OLDER_CONTEXT_SUMMARY (background only):\n" + summary_text
 
     # 2) Use the summary buffer as the raw recent turns
     try:
@@ -538,7 +546,7 @@ def recent_conversation(
     except Exception:
         turns_source = memory.conversation_history
 
-    lines: List[str] = []
+    recent_turns: List[Dict[str, Any]] = []
     skipped_user = False
     count = 0
 
@@ -562,13 +570,103 @@ def recent_conversation(
         if truncate and len(text) > truncate:
             text = text[:truncate] + "..."
 
-        lines.append(f"{role}: {text}")
+        recent_turns.append({"role": role, "text": text, "timestamp": turn.get("timestamp")})
         count += 1
 
-    if summary_line:
-        lines.append(summary_line)
+    recent_turns = list(reversed(recent_turns))
+    pairs: List[Dict[str, Any]] = []
+    current_pair: Dict[str, Any] = {
+        "user": None,
+        "assistant": None,
+        "user_ts": None,
+        "assistant_ts": None,
+    }
 
-    return "\n".join(lines)
+    for turn in recent_turns:
+        role = turn.get("role")
+        text = turn.get("text") or ""
+        if role == "user":
+            if current_pair.get("user") or current_pair.get("assistant"):
+                pairs.append(current_pair)
+                current_pair = {
+                    "user": None,
+                    "assistant": None,
+                    "user_ts": None,
+                    "assistant_ts": None,
+                }
+            current_pair["user"] = text
+            current_pair["user_ts"] = turn.get("timestamp")
+        elif role == "assistant":
+            if current_pair.get("assistant"):
+                pairs.append(current_pair)
+                current_pair = {
+                    "user": None,
+                    "assistant": None,
+                    "user_ts": None,
+                    "assistant_ts": None,
+                }
+            current_pair["assistant"] = text
+            current_pair["assistant_ts"] = turn.get("timestamp")
+
+    if current_pair.get("user") or current_pair.get("assistant"):
+        pairs.append(current_pair)
+
+    def _format_timestamp(value: Any) -> str:
+        try:
+            if value is None:
+                return ""
+            return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(value)))
+        except Exception:
+            return ""
+
+    products_remaining: List[Dict[str, Any]] = []
+    if product_queue:
+        try:
+            products_remaining = [p for p in product_queue if isinstance(p, dict)]
+        except Exception:
+            products_remaining = []
+
+    sections: List[str] = []
+    if pairs:
+        sections.append("RECENT_TURNS (latest first, user/assistant pairs with timestamps):")
+        for idx, pair in enumerate(reversed(pairs), 1):
+            user_text = pair.get("user")
+            assistant_text = pair.get("assistant")
+            user_ts = _format_timestamp(pair.get("user_ts"))
+            assistant_ts = _format_timestamp(pair.get("assistant_ts"))
+            if user_text:
+                if user_ts:
+                    sections.append(f"{idx}. [{user_ts}] user: {user_text}")
+                else:
+                    sections.append(f"{idx}. user: {user_text}")
+            if assistant_text:
+                prefix = "   " if user_text else f"{idx}. "
+                if assistant_ts:
+                    sections.append(f"{prefix}[{assistant_ts}] assistant: {assistant_text}")
+                else:
+                    sections.append(f"{prefix}assistant: {assistant_text}")
+                if products_remaining:
+                    product = products_remaining.pop(0)
+                    if assistant_ts:
+                        sections.append(
+                            f"{prefix}Product Shown on Screen (assistant @ {assistant_ts}): "
+                            f"{json.dumps(product, ensure_ascii=False)}"
+                        )
+                    else:
+                        sections.append(
+                            f"{prefix}Product Shown on Screen: {json.dumps(product, ensure_ascii=False)}"
+                        )
+    if summary_text:
+        sections.append("OLDER_CONTEXT_SUMMARY (background only):")
+        sections.append(summary_text)
+    if products_remaining:
+        if summary_text:
+            sections.append("Older products from cache (not in recent turns):")
+        else:
+            sections.append("OLDER_CONTEXT_PRODUCTS (background only):")
+        sections.append(json.dumps(products_remaining, ensure_ascii=False, indent=2))
+
+    return "\n".join(sections)
 
 
 

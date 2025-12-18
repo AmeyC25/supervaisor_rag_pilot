@@ -17,7 +17,7 @@ def chitchat_system_prompt() -> str:
 
 def build_chitchat_prompt(user_q: str, recent_conversation: str) -> str:
     if recent_conversation:
-        return f"{user_q}\n\nRecent conversation (latest first):\n{recent_conversation}"
+        return f"{user_q}\n\nRecent conversation (reference only):\n{recent_conversation}"
     return user_q
 
 
@@ -80,7 +80,7 @@ def build_product_prompt(
     base_prompt = f"**Current query**: {user_q}"
     if recent_conversation:
         base_prompt += (
-            "\n\nConversation history (latest first, reference only):\n"
+            "\n\nConversation history (reference only):\n"
             f"{recent_conversation}"
         )
     context_lines = [
@@ -106,7 +106,7 @@ def build_canvas_prompt(
     canvas_history: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     journey_context = f"USER JOURNEY CACHE (USER'S PROGRESS):\n{json.dumps(user_journey, indent=2)}\n"
-    recent_context = "CONVERSATION HISTORY (latest first, reference only):\n"
+    recent_context = "CONVERSATION HISTORY (reference only):\n"
     if recent_conversation:
         recent_context += recent_conversation
     else:
