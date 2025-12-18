@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional
 
+from .config import CANVAS_HISTORY_LENGTH
+
 
 def chitchat_system_prompt() -> str:
     return (
@@ -141,10 +143,14 @@ def build_canvas_prompt(
     # )
 
     rag_context = f"RETRIEVED PRODUCT CONTEXT:\n{json.dumps(simplified_recommendations, indent=2)}\n"
+    canvas_history_limit = max(1, int(CANVAS_HISTORY_LENGTH))
+    recent_canvas_history = []
+    if canvas_history:
+        recent_canvas_history = list(reversed(list(canvas_history)))[:canvas_history_limit]
     canvas_history_context = (
-        "RECENT CANVAS HISTORY (last 5 renders):\n"
-        f"{json.dumps((canvas_history or [])[-5:], indent=2)}\n"
-        if canvas_history
+        f"RECENT CANVAS HISTORY (last {canvas_history_limit} renders, latest first):\n"
+        f"{json.dumps(recent_canvas_history, indent=2)}\n"
+        if recent_canvas_history
         else "RECENT CANVAS HISTORY: none\n"
     )
     spoken_context = (

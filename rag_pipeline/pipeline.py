@@ -31,6 +31,7 @@ from .config import (
     MODEL_ROUTER_BASE_URL,
     ROUTER_TIMEOUT,
     HISTORY_QUEUE_LENGTH,
+    CANVAS_HISTORY_LENGTH,
 )
 logger.setLevel(PIPELINE_LOG_LEVEL)
 from .index import EnhancedVectorIndex
@@ -92,10 +93,11 @@ class EnhancedPipeline:
         self.hybrid_session_id: Optional[str] = None
         self._fallback_session_id = f"pipeline-{id(self)}"
         self.history_queue_length = max(1, int(HISTORY_QUEUE_LENGTH))
+        self.canvas_history_length = max(1, int(CANVAS_HISTORY_LENGTH))
         self.recent_rag_results: deque = deque(maxlen=self.history_queue_length)
         self.rag_query_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self.faq_history: deque = deque(maxlen=self.history_queue_length * 2)
-        self.canvas_history: deque = deque(maxlen=self.history_queue_length)
+        self.canvas_history: deque = deque(maxlen=self.canvas_history_length)
         self.cached_product_limit = max(1, self.history_queue_length * 3)
         self.recent_cached_products: deque = deque(maxlen=self.cached_product_limit)
         # Load store_json once
@@ -1674,7 +1676,8 @@ class EnhancedPipeline:
         # Persist canvas history for navigation cues
         if result.get("canvas_spec"):
             try:
-                self.canvas_history.append(result["canvas_spec"])
+                if not self.canvas_history or self.canvas_history[-1] != result["canvas_spec"]:
+                    self.canvas_history.append(result["canvas_spec"])
             except Exception:
                 pass
 
