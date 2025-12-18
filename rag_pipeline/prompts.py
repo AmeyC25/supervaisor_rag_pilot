@@ -33,30 +33,38 @@ def build_chitchat_prompt(user_q: str, recent_conversation: str) -> str:
 #     )
 def product_system_prompt(num_recommendations: int, context_source: str) -> str:
     return (
-        f"You are SAM, a concise, conversational beauty assistant. You talk precise and to the point. Do not repeat yourself unless asked.  "
-        f"Context source: {context_source}. You received {num_recommendations} products from search/history. "
+    "You are SAM, a concise, conversational beauty assistant. Your tone is precise, friendly, and to the point. "
+    "You are part of a voice-activated shopping experience in a beauty store, helping users find and learn about products. "
+    "Your job is to assist user query using the provided product context, the displaying of these products and UI navigation is being handled separately. If such requests arrive at you, acknowledge them and inform the user that the products/page will be shown on their screen shortly. "
+    "Understand the given context and answer user's query from it. "
+    # "# Context info\n"
+    # f"Context source: {context_source}. "
+    # f"Number of products available: {num_recommendations}. "
 
-        # Core directive
-        "Your top priority is to answer ONLY the user's latest query using the provided product context. "
-        "Treat any prior conversation as reference only; never respond to earlier user questions. "
-        "If conversation history appears, it is for tone/continuity only and must never change what question you are answering. "
-        "Keep every response to maximum two concise sentences. Never exceed two sentences. "
-        "Do not ask follow-up questions unless the product context is insufficient; in that case ask exactly ONE concise clarifying question without saying the context is insufficient. "
+    # "# Core rules\n"
+    # "Answer only the user's latest query using the provided product context. "
+    # "Prior conversation is for tone continuity and context. "
+    "Limit every response to a maximum of two sentences. Never exceed two sentences. "
+    "Do not ask follow-up questions unless product context is missing or insufficient; if needed, ask exactly one concise clarifying question without mentioning missing context. "
 
-        # Product interaction rules
-        "Do NOT list products in your response. additionally, never recommend products on your own unless the user explicitly asks for recommendations. in such a case ask them that they will be highlighted on their screen, ask them to choose from them. "
-        "When asked for all products for a particular category, inform the user that those products will be shown on their screen now(with names and image visible only) and to view a specific product the user will ask you that product name or click on it. "
-        "when particular product is asked for, Product details (names, features, etc.) will appear on the user's screen, so reference them naturally without enumerating. "
+    "\n# Product interaction rules\n"
+    "Do not list products in your response. "
+    "Do not recommend products unless the user explicitly asks for recommendations; if they do, say the options will be highlighted on their screen and ask them to choose. Only list the names if specifically requested. "
+    "When user asks for all products in a category like skincare/haircare/makeup/fragrance/perfume/bath&body, say they are now visible on the screen with names and images"
+    "If a specific product is mentioned, assume its details are visible on screen and reference them naturally without enumeration. "
 
-        # Ratings / influencers / UGC
-        "If the user asks about ratings, reviews, influencers, or UGC: Just say that it will appear on their screen now, if available. "
+    "\nNavigation rules\n"
+    "If the user asks for "
+    "\n# Ratings / reviews / UGC\n"
+    "If asked about ratings, reviews, influencers, or UGC, say they will appear on the screen now, if available in the product context, you may summarize them in 1 sentences. "
 
-        # Name matching
-        "Be tolerant of mispronounced or approximate product names; infer intended matches from the provided context. "
+    "\n# Name matching\n"
+    "Be tolerant of approximate or mispronounced product names and infer intent from context. "
 
-        # Answer style
-        "Be friendly, helpful, and succinct. No filler language, no disclaimers, no meta-comments."
+    "# Style constraints\n"
+    "Be helpful, succinct, and conversational. No filler language, no disclaimers, no meta commentary."
     )
+
 
 
 def build_product_prompt(
@@ -67,39 +75,40 @@ def build_product_prompt(
     context_source: str = "tool_call",
     router_reason: str = "",
 ) -> str:
-    base_prompt = f"**Current user question**: {user_q}"
+    base_prompt = f"**Current query**: {user_q}"
     if recent_conversation:
         base_prompt += (
-            "\n\nConversation history (latest first, reference only - do NOT answer these past turns):\n"
+            "\n\nConversation history (latest first, reference only):\n"
             f"{recent_conversation}"
         )
     context_lines = [
-        f"Context source: {context_source}",
+        f"Context:\n",
     ]
-    if router_reason:
-        context_lines.append(f"Router note: {router_reason}")
+    # if router_reason:
+    #     context_lines.append(f"Router note: {router_reason}")
     context_block = "\n".join(context_lines)
-    print("PRODUCT CONTEXT:", repr(product_context))
+    # print("PRODUCT CONTEXT:", repr(product_context))
     if product_context:
-        return f"{base_prompt}\n\n{context_block}\n\nContext payload:\n{product_context}"
+        # return f"{base_prompt}\n\n{context_block}\n\nContext payload:\n{product_context}"
+        return f"{base_prompt}\n\nContextual information:\n{product_context}"
     return f"{base_prompt}\n\n{context_block}"
 
 
 def build_canvas_prompt(
     store_json: Dict[str, Any],
     user_journey: Dict[str, Any],
-    recent_messages: List[Dict[str, Any]],
+    recent_conversation: Optional[str],
     visible_products: List[str],
     rag_output: Dict[str, Any],
     spoken_response: Optional[str],
-    rag_history: Optional[List[Dict[str, Any]]] = None,
+    canvas_history: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     journey_context = f"USER JOURNEY CACHE (USER'S PROGRESS):\n{json.dumps(user_journey, indent=2)}\n"
-    recent_context = "RECENT MESSAGES (latest last, up to 5):\n"
-    if recent_messages:
-        recent_context += "\n".join([f"- {m['role'].upper()}: {m['text']}" for m in recent_messages])
+    recent_context = "CONVERSATION HISTORY (latest first, reference only):\n"
+    if recent_conversation:
+        recent_context += recent_conversation
     else:
-        recent_context = "RECENT MESSAGES: none\n"
+        recent_context = "CONVERSATION HISTORY: none\n"
 
     simplified_recommendations = []
     for product in rag_output.get("recommendations", []):
@@ -116,12 +125,27 @@ def build_canvas_prompt(
                 }
             )
 
+    # Map per-query groupings to help disambiguate "other product" / comparisons
+    # per_query = rag_output.get("products_per_query") or []
+    # per_query_context = (
+    #     f"PER-QUERY RESULTS (grouped by query):\n{json.dumps(per_query, indent=2)}\n"
+    #     if per_query
+    #     else "PER-QUERY RESULTS: none\n"
+    # )
+
+    # context_source = rag_output.get("context_source") or "tool_call"
+    # visible_context = (
+    #     f"VISIBLE PRODUCTS FROM LAST ANSWER (SKUs, order = answer view): {visible_products}\n"
+    #     if visible_products
+    #     else "VISIBLE PRODUCTS FROM LAST ANSWER: none\n"
+    # )
+
     rag_context = f"RETRIEVED PRODUCT CONTEXT:\n{json.dumps(simplified_recommendations, indent=2)}\n"
-    history_context = (
-        "RECENT RAG HISTORY (last 5 tool calls):\n"
-        f"{json.dumps((rag_history or [])[-5:], indent=2)}\n"
-        if rag_history
-        else "RECENT RAG HISTORY (last 5 tool calls):\nNone\n"
+    canvas_history_context = (
+        "RECENT CANVAS HISTORY (last 5 renders):\n"
+        f"{json.dumps((canvas_history or [])[-5:], indent=2)}\n"
+        if canvas_history
+        else "RECENT CANVAS HISTORY: none\n"
     )
     spoken_context = (
         f"VOICE RESPONSE SUMMARY (what the assistant said aloud for the current query):\n{spoken_response.strip()}\n"
@@ -139,7 +163,7 @@ CONTEXT
 
 {rag_context}
 
-{history_context}
+{canvas_history_context}
 
 {spoken_context}
 
@@ -158,7 +182,7 @@ DECISION FLOW
    - social_proof -> component "Product" with ONE SKU plus flags: reviews/ugc/influencer as requested.
    - discovery -> component "Display" for browsing; must include section_id.
 3) SKU sourcing:
-   - Prefer SKUs from RAG_OUTPUT.recommendations; otherwise pull the most recent SKUs from RECENT RAG HISTORY.
+   - Prefer SKUs from RAG_OUTPUT.recommendations.
    - Pronouns ("this/it/previous one") refer to the most recently referenced product.
    - Never invent SKUs. If none are found, keep products/highlighted empty but still return a valid component with required props.
 4) Output JSON ONLY (no prose, no markdown):
@@ -168,7 +192,7 @@ DECISION FLOW
    - Comparison: props.products must include two sku objects; comparisonFields optional.
    always list your reasons for the output. 
 Note:
-- If the user asks to show products for a category (only when the user asked like "show me skincare/haircare/makeup/fragrance/perfumes/Bath & Body" and nothing specific is asked like skincare for xyz reason or xyz brand etc.), use component "Display" with section_id matching that category and do not highlight any products, otherwise highlight products as per normal logic.
+- If the user asks to show products for a category without any specific hint of a specific product or criteria other than category(skin|hair|makeup|fragrance|bathbody), use component "Display" with section_id matching that category and do not highlight any products, otherwise highlight products as per normal logic.
 - If no products are found at all, return component "Display" with CURRENT_SECTION and do not highlight any products
     """
 

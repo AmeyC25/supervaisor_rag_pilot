@@ -20,7 +20,7 @@ class RAGEngine:
         self.vector_store = VectorStore()
         self.schema_retriever = SchemaRetriever(self.vector_store.client)
         self.filter_extractor = FilterExtractor(
-            model="qwen3-beauty-Q4:latest",  # Use your model
+            model="qwen3-beauty:latest",  # Use your model
             schema_retriever=self.schema_retriever
         )
         
@@ -42,13 +42,13 @@ class RAGEngine:
 
 
         # Extract filters without history
-        new_conditions, filter_latency = await self.filter_extractor.extract_filters(
-            query=request.query
-        )
+        # new_conditions, filter_latency = await self.filter_extractor.extract_filters(
+        #     query=request.query
+        # )
 
         updated_filters = FilterState()
-        if new_conditions:
-            updated_filters.update(new_conditions)
+        # if new_conditions:
+        #     updated_filters.update(new_conditions)
 
         # Generate embeddings
         dense_vector = self.dense_encoder.encode(request.query).tolist()

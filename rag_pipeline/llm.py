@@ -18,8 +18,12 @@ def build_conversation_messages(
     system: str,
     prompt: str,
     conversation_turns: Optional[List[Any]] = None,
+    is_summary: bool = False,
 ) -> List[Dict[str, Any]]:
     messages: List[Dict[str, Any]] = [{"role": "system", "content": system}]
+    if is_summary:
+        messages.append({"role": "user", "content": prompt})
+        return messages
     if conversation_turns:
         for turn in conversation_turns[:-1]:
             if getattr(turn, "role", None) in ("user", "assistant"):
@@ -34,11 +38,14 @@ def llm_generate(
     prompt: str,
     max_tokens: int = 256,
     *,
+
     is_main_llm: bool = False,
     model_base_url: Optional[str] = None,
     stream_callback: Optional[Callable[[Any], None]] = None,
     conversation_turns: Optional[List[Any]] = None,
     request_id: Optional[str] = None,
+    is_summary: bool = False,
+    reasoning_effort="low"
 ) -> Tuple[str, float, float]:
     """Simple streaming generation (text+audio when supported)."""
     t0 = time.perf_counter()
@@ -53,13 +60,26 @@ def llm_generate(
         logger.warning("req_id=%s openai_client unavailable", request_id)
         return "", 0.0, 0.0
 
-    messages = build_conversation_messages(system, prompt, conversation_turns)
+    if is_summary:
+        # For summaries, we want more concise and focused output
+        system += "\nProvide a concise summary without extra commentary."
+        messages = build_conversation_messages(system, prompt, conversation_turns, is_summary=True)
+    else:
+        messages = build_conversation_messages(system, prompt, conversation_turns)
 
+    if is_summary:
+        for i in range(3):
+            # Retry logic for transient errors
+            print(';;;;;'*5)
+        print('messages:', messages)
+        for i in range(3):
+            # Retry logic for transient errors
+            print(';;;;;'*5)
     try:
         if model.startswith("gpt-5"):
             stream = client.chat.completions.create(
                 model=target_model,
-                reasoning_effort = 'low',
+                reasoning_effort = reasoning_effort,
                 messages=messages,
                 # max_tokens=max_tokens,
                 # temperature=(0.2 if is_main_llm else 0.3) ,
@@ -68,7 +88,7 @@ def llm_generate(
         else:
             stream = client.chat.completions.create(
                 model=target_model,
-                reasoning_effort = 'low',
+                reasoning_effort = reasoning_effort,
                 messages=messages,
                 max_tokens=max_tokens,
                 temperature=(0.2 if is_main_llm else 0.3) ,

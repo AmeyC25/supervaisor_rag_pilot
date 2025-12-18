@@ -52,7 +52,6 @@ from .prompts import (
 from telemetry.event_logger import event_logger
 from .pipeline_constants import DIRECT_MATCH_HIGH_SCORE, PRODUCTS_FILE
 from .pipeline_helpers import (
-    rag_history_for_prompt,
     recent_conversation,
     recent_recommendations_fallback,
     slim_recommendations_for_history,
@@ -96,6 +95,9 @@ class EnhancedPipeline:
         self.recent_rag_results: deque = deque(maxlen=self.history_queue_length)
         self.rag_query_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self.faq_history: deque = deque(maxlen=self.history_queue_length * 2)
+        self.canvas_history: deque = deque(maxlen=self.history_queue_length)
+        self.cached_product_limit = max(1, self.history_queue_length * 3)
+        self.recent_cached_products: deque = deque(maxlen=self.cached_product_limit)
         # Load store_json once
         try:
             with open(os.path.join(os.path.dirname(__file__), "..", "product.json"), "r", encoding="utf-8") as f:
@@ -188,39 +190,179 @@ class EnhancedPipeline:
             return normalized
         return lower.replace(" ", "_")
 
+    @staticmethod
+    def _normalize_sku_value(value: Any) -> str:
+        if value is None:
+            return ""
+        text = str(value).strip()
+        return text.lower() if text else ""
+
+    @staticmethod
+    def _sku_key(prod: Dict[str, Any]) -> str:
+        return EnhancedPipeline._normalize_sku_value(
+            prod.get("sku") or prod.get("id") or prod.get("product_id")
+        )
+
+    @staticmethod
+    def _clean_cached_product(prod: Dict[str, Any]) -> Dict[str, Any]:
+        features = prod.get("features") or []
+        if isinstance(features, str):
+            features = [features]
+        return {
+            "sku": prod.get("sku") or prod.get("id") or prod.get("product_id"),
+            "title": prod.get("title") or prod.get("name"),
+            "brand": prod.get("brand"),
+            "category": prod.get("category"),
+            "features": features,
+        }
+
+    @staticmethod
+    def _extract_canvas_skus(canvas_spec: Optional[Dict[str, Any]]) -> List[str]:
+        if not isinstance(canvas_spec, dict):
+            return []
+        props = canvas_spec.get("props") or {}
+        skus: List[str] = []
+
+        def _add_sku(value: Any) -> None:
+            if value is None:
+                return
+            text = str(value).strip()
+            if text:
+                skus.append(text)
+
+        products = props.get("products")
+        if isinstance(products, list):
+            for item in products:
+                if isinstance(item, dict):
+                    _add_sku(item.get("sku") or item.get("id") or item.get("product_id"))
+                else:
+                    _add_sku(item)
+
+        highlighted = props.get("highlighted") or props.get("highlighted_products")
+        if isinstance(highlighted, list):
+            for item in highlighted:
+                if isinstance(item, dict):
+                    _add_sku(item.get("sku") or item.get("id") or item.get("product_id"))
+                else:
+                    _add_sku(item)
+
+        if "sku" in props:
+            _add_sku(props.get("sku"))
+
+        seen: set[str] = set()
+        ordered: List[str] = []
+        for sku in skus:
+            if sku in seen:
+                continue
+            seen.add(sku)
+            ordered.append(sku)
+        return ordered
+
+    def _update_recent_cached_products(
+        self,
+        recommendations: Sequence[Dict[str, Any]],
+        canvas_spec: Optional[Dict[str, Any]],
+        refetched_skus: Sequence[str],
+        *,
+        allow_new_products: bool,
+    ) -> None:
+        canvas_skus = self._extract_canvas_skus(canvas_spec)
+        if not canvas_skus and not refetched_skus:
+            return
+
+        rec_sku_map: Dict[str, Dict[str, Any]] = {}
+        for prod in recommendations:
+            if not isinstance(prod, dict):
+                continue
+            cleaned = self._clean_cached_product(prod)
+            key = self._sku_key(cleaned)
+            if key and key not in rec_sku_map:
+                rec_sku_map[key] = cleaned
+
+        existing_list = [
+            self._clean_cached_product(prod)
+            for prod in self.recent_cached_products
+            if isinstance(prod, dict)
+        ]
+        existing_map: Dict[str, Dict[str, Any]] = {}
+        for prod in existing_list:
+            key = self._sku_key(prod)
+            if key and key not in existing_map:
+                existing_map[key] = prod
+
+        ordered_keys: List[str] = []
+        for sku in refetched_skus:
+            key = self._normalize_sku_value(sku)
+            if key:
+                ordered_keys.append(key)
+        for sku in canvas_skus:
+            key = self._normalize_sku_value(sku)
+            if key:
+                ordered_keys.append(key)
+
+        seen: set[str] = set()
+        unique_keys: List[str] = []
+        for key in ordered_keys:
+            if key in seen:
+                continue
+            seen.add(key)
+            unique_keys.append(key)
+
+        if not unique_keys:
+            return
+
+        refetch_set = {
+            self._normalize_sku_value(sku) for sku in refetched_skus if self._normalize_sku_value(sku)
+        }
+        promoted: List[Dict[str, Any]] = []
+        for key in unique_keys:
+            prod = rec_sku_map.get(key) or existing_map.get(key)
+            if not prod:
+                continue
+            if key in refetch_set:
+                promoted.append(prod)
+                continue
+            if key in existing_map:
+                promoted.append(prod)
+                continue
+            if allow_new_products:
+                promoted.append(prod)
+
+        if not promoted:
+            return
+
+        promoted_keys = {self._sku_key(prod) for prod in promoted if self._sku_key(prod)}
+        remaining = [prod for prod in existing_list if self._sku_key(prod) not in promoted_keys]
+        combined = promoted + remaining
+        max_len = self.recent_cached_products.maxlen or len(combined)
+        self.recent_cached_products = deque(combined[:max_len], maxlen=max_len)
+
     def _build_router_context_payload(
         self,
-        tool_contexts: Sequence[Any],
-        rag_history: List[Dict[str, Any]],
+        cached_products: Sequence[Dict[str, Any]],
         recent_conversation_text: str,
     ) -> Dict[str, Any]:
         """Create the structured context payload shared with the router (and optionally the responder)."""
-        context_items: List[Dict[str, Any]] = []
-        for ctx in list(tool_contexts or [])[: self.history_queue_length]:
-            try:
-                top_products = []
-                for prod in (getattr(ctx, "recommendations", None) or [])[:3]:
-                    top_products.append(
-                        {
-                            "sku": prod.get("sku") or prod.get("id") or prod.get("product_id"),
-                            "title": prod.get("title") or prod.get("name"),
-                            "brand": prod.get("brand"),
-                            "category": prod.get("category"),
-                        }
-                    )
-                context_items.append(
-                    {
-                        "category": getattr(ctx, "category", None),
-                        "query": getattr(ctx, "query", None),
-                        "top_products": top_products,
-                    }
-                )
-            except Exception:
+        flattened_products: List[Dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for prod in cached_products or []:
+            if not isinstance(prod, dict):
                 continue
+            cleaned = self._clean_cached_product(prod)
+            key = self._sku_key(cleaned)
+            if not key:
+                brand = str(cleaned.get("brand") or "").strip()
+                title = str(cleaned.get("title") or "").strip()
+                if not brand and not title:
+                    continue
+                key = f"{brand}::{title}"
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            flattened_products.append(cleaned)
 
         return {
-            "recent_tool_contexts": context_items,
-            "rag_history": rag_history[-self.history_queue_length :],
+            "recent_cached_products": flattened_products,
             "recent_conversation": recent_conversation_text,
         }
 
@@ -258,8 +400,7 @@ class EnhancedPipeline:
     def _route_tool_or_history(
         self,
         user_q: str,
-        rag_history: List[Dict[str, Any]],
-        tool_contexts: List[Any],
+        cached_products: List[Dict[str, Any]],
         recent_conversation_text: str,
         request_id: str,
         router_context: Optional[Dict[str, Any]] = None,
@@ -281,21 +422,22 @@ class EnhancedPipeline:
             return "call_tool", default_payload, 0.0, "empty"
 
         router_context = router_context or self._build_router_context_payload(
-            tool_contexts, rag_history, recent_conversation_text
+            cached_products, recent_conversation_text
         )
         
         if session_key:
             self._log_stage(session_key, "router_context", payload=router_context)
-        
+        # print("****__________________________****")
+        # print("Router context:", router_context)
+        # print("****__________________________****")
         system = (
             "You are the routing model for a beauty shopping assistant. "
-            "Decide if the assistant can answer using RECENT TOOL CONTEXT alone, needs a RAG tool call, needs BOTH history + tool (e.g., compare old vs new), or is just chit-chat/smalltalk. "
+            "Decide if the assistant can answer using RECENT CACHED PRODUCTS alone, needs a RAG tool call, needs BOTH history + tool (e.g., compare old vs new), or is just chit-chat/smalltalk. "
             "The user message will look like:"
             "QUESTION: <text>"
             "CONTEXT: <JSON>"
             "The JSON in CONTEXT has:"
-            "- \"recent_tool_context_products\": list of products the user has just seen."
-            "- \"rag_history\": list of older products."
+            "- \"recent_cached_products\": a flat list of products the user has recently seen (latest first)."
             "- \"recent_conversation\": recent chat history."
             "Each product has at least: \"sku\", \"features\" and \"title\"."
             "You MUST use this JSON as the source of truth for which products are already in context.\n\n"
@@ -303,8 +445,8 @@ class EnhancedPipeline:
             "- If the user asks an FAQ/policy/support/technical question (shipping, returns, payment issues, app/account/login, how recommendations work), call tool `faq_knowledge_base_retriever` with the user's wording as the query. "
             "- If the user references a previously shown product (match by SKU/title in CONTEXT), include those SKUs in `history_skus` and prefer tool `product_detail_refetch` for them. "
             "- If a new search is needed, use tool `product_knowledge_base_retriever` with `query` (string or array). "
-            "- If you get query like \"(app) The user clicked on the product: X\", treat that as a new request for details on product X using tool `product_knowledge_base_retriever`, unless and until product X SKU exists in RECENT TOOL CONTEXT/RAG_HISTORY, in which case use `product_detail_refetch`. "
-            "- If the user asks for similar products to X and X exists in RECENT TOOL CONTEXT/RAG_HISTORY, build the tool query from X's FEATURES/attributes or if X is not found, use the literal product name X as the query, for tool `product_knowledge_base_retriever`. "
+            "- If you get query like \"(app) The user clicked on the product: X\", treat that as a new request for details on product X using tool `product_knowledge_base_retriever`, unless and until product X SKU exists in RECENT CACHED PRODUCTS, in which case use `product_detail_refetch`. "
+            "- If the user asks for similar products to X and X exists in RECENT CACHED PRODUCTS, build the tool query from X's FEATURES/attributes or if X is not found, use the literal product name X as the query, for tool `product_knowledge_base_retriever`. "
             "- If context already covers the follow-up, return decision `use_history` and no tool. "
             "- If user wants old + new (e.g., compare), return decision `history_and_tool` and provide tool params for the NEW search; include history_skus for the old items. "
             "Return STRICT JSON: {\"decision\":\"use_history|call_tool|history_and_tool|chitchat\",\"tool\":\"product_detail_refetch|product_knowledge_base_retriever|faq_knowledge_base_retriever\",\"parameters\":{},\"history_skus\":[],\"reason\":\"short\"}. "
@@ -317,6 +459,19 @@ class EnhancedPipeline:
             router_payload = "{}"
 
         user_content = f"QUESTION: {cleaned}\nCONTEXT: {router_payload}"
+
+        if session_key:
+            # Capture router prompts for visualization/debugging.
+            self._log_stage(
+                session_key,
+                "intent_router",
+                "router_prompt",
+                {
+                    "request_id": request_id,
+                    "system_prompt": system,
+                    "user_prompt": user_content,
+                },
+            )
 
         client = get_openai_client(MODEL_ROUTER_BASE_URL) or get_openai_client()
         raw = ""
@@ -332,7 +487,7 @@ class EnhancedPipeline:
                     ],
                     reasoning_effort = 'low',
                     temperature=0.0,
-                    max_tokens=200,
+                    max_tokens=500,
                     response_format={"type": "json_object"},
                     timeout=ROUTER_TIMEOUT,
                 )
@@ -412,7 +567,8 @@ class EnhancedPipeline:
             {
                 "request_id": request_id,
                 "prompt": chitchat_prompt,
-                "context_source": context_source
+                "context_source": context_source,
+                "system_prompt": system,
             }
         )
 
@@ -581,7 +737,8 @@ class EnhancedPipeline:
             {
                 "request_id": request_id,
                 "prompt": faq_prompt,
-                "tool_results_count": len(faq_contexts)
+                "tool_results_count": len(faq_contexts),
+                "system_prompt": faq_system,
             }
         )
 
@@ -668,7 +825,8 @@ class EnhancedPipeline:
                 "faq_fallback_prompt",
                 {
                     "request_id": request_id,
-                    "prompt": fallback_prompt
+                    "prompt": fallback_prompt,
+                    "system_prompt": fallback_system,
                 }
             )
             
@@ -881,17 +1039,16 @@ class EnhancedPipeline:
         )
 
         base_category = self.memory.get_last_user_category() or "general"
-        rag_history_context = rag_history_for_prompt(self.recent_rag_results)
         recent_conv_text = recent_conversation(
             self.memory,
             self.history_queue_length,
             truncate=0,
-            skip_latest_user=True,
+            skip_latest_user=False,
         )
 
-        tool_contexts = self.memory.get_recent_tool_contexts(base_category) or self.memory.get_all_recent_tool_contexts()
+        cached_products = list(self.recent_cached_products)
         router_context_payload = self._build_router_context_payload(
-            tool_contexts or [], rag_history_context, recent_conv_text
+            cached_products, recent_conv_text
         )
 
         # Log Router Input Payload in structured logs
@@ -907,7 +1064,7 @@ class EnhancedPipeline:
         )
 
         decision, route_payload, router_ms, router_label = self._route_tool_or_history(
-            user_q, rag_history_context, tool_contexts, recent_conv_text, request_id, router_context_payload, session_key
+            user_q, cached_products, recent_conv_text, request_id, router_context_payload, session_key
         )
         timings["router_ms"] = router_ms
         logger.info(
@@ -1349,7 +1506,10 @@ class EnhancedPipeline:
             context_source=context_source,
             router_reason=router_reason,
         )
-
+        print("_________________________________________________")
+        print("SYSTEM ===", system)
+        print("PROMPT ===", prompt)
+        print("_________________________________________________")
         # Log LLM Inputs (including product lists for comparison)
         self._log_stage(
             session_key,
@@ -1359,6 +1519,7 @@ class EnhancedPipeline:
                 "request_id": request_id,
                 "context_payload": context_payload,
                 "full_prompt": prompt,
+                "system_prompt": system,
                 "llm_visible_products": [{"sku": p.get("sku"), "title": p.get("title")} for p in products_for_prompt]
             }
         )
@@ -1382,6 +1543,7 @@ class EnhancedPipeline:
             stream_callback=emit,
             conversation_turns=None,
             request_id=request_id,
+            reasoning_effort="low"
         )
         timings["llm_first_token_ms"] = (first_latency or 0.0) * 1000
         timings["llm_total_ms"] = (total_latency or 0.0) * 1000
@@ -1407,10 +1569,13 @@ class EnhancedPipeline:
         try:
             canvas_input = {
                 "recommendations": recommendations,
+                "llm_products": products_for_prompt,
                 "category": category,
                 "intent": "product_inquiry",
                 "per_query_results": per_query_results,
                 "context_source": context_source,
+                # "include_reviews": include_reviews,
+                "products_per_query": products_per_query,
             }
             
             # Log Canvas Input (Comparison Point)
@@ -1432,12 +1597,12 @@ class EnhancedPipeline:
             canvas_spec = generate_canvas_spec(
                 store_json=self.store_json,
                 user_journey=self.memory.conversation_history,
-                history=self.memory.conversation_history,
+                recent_conversation=recent_conv_text,
                 visible_products=[],
                 rag_output=canvas_input,
                 user_query=user_q,
                 spoken_response=answer,
-                rag_history=rag_history_for_prompt(self.recent_rag_results),
+                canvas_history=list(self.canvas_history),
             )
             timings["canvas_ms"] = (time.perf_counter() - canvas_start) * 1000
             self._log_stage(
@@ -1455,6 +1620,13 @@ class EnhancedPipeline:
                 "canvas_failed",
                 {"request_id": request_id, "error": str(exc)},
             )
+
+        self._update_recent_cached_products(
+            recommendations,
+            canvas_spec,
+            refetched_skus,
+            allow_new_products=knowledge_tool_used,
+        )
 
         timings["e2e_ms"] = (time.perf_counter() - t_start) * 1000
 
@@ -1498,6 +1670,13 @@ class EnhancedPipeline:
             "simple_parallel_complete",
             {"request_id": request_id, "timings_ms": timings},
         )
+
+        # Persist canvas history for navigation cues
+        if result.get("canvas_spec"):
+            try:
+                self.canvas_history.append(result["canvas_spec"])
+            except Exception:
+                pass
 
         logger.info(
             "req_id=%s simple_parallel_complete: e2e_ms=%.1f first_token_ms=%.1f tool_calls=%d",

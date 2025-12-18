@@ -274,6 +274,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from .config import SUMMARY_BUFFER_TURNS
+
 logger = logging.getLogger(__name__)
 
 
@@ -329,10 +331,10 @@ class Memory:
             - previous global summary (if any)
             - these 16 turns
         2. Store it as the updated global summary.
-        3. Reset the buffer to ONLY the last 3 turns of this window
-           (bridge context).
-    - Then buffer grows again: 3, 4, 5, ... up to 16 → summarize again
-      using (previous summary + these 16), and again keep only last 3.
+        3. Reset the buffer to ONLY the trailing bridge turns from this window
+           (default configured to 3).
+    - Then buffer grows again from that bridge: 4, 5, ... up to 16; summarize
+      using (previous summary + these 16), and keep only the trailing bridge turns.
     """
 
     def __init__(self):
@@ -346,9 +348,9 @@ class Memory:
         self._summary_text: Optional[str] = None
         # Unsummarized raw turns since the last summary reset (plus bridge)
         self._summary_buffer: List[Dict[str, Any]] = []
-        # 16-window size and trailing 3 bridge turns
+        # 16-window size and trailing bridge turns (configurable)
         self._summary_window_size: int = 16
-        self._summary_trailing_turns: int = 3
+        self._summary_trailing_turns: int = SUMMARY_BUFFER_TURNS
         # -----------------------------------------
 
     def get(self, cat: str) -> CatState:
@@ -364,7 +366,8 @@ class Memory:
         Before the first summary:
             buffer == full conversation (user+assistant turns).
         After each summary:
-            buffer == last 3 turns from that window + any newer turns.
+            buffer == last N bridge turns (configured via SUMMARY_BUFFER_TURNS)
+            from that window + any newer turns.
         """
         return list(self._summary_buffer)
     # ------------------------------------------------------------------
@@ -389,7 +392,7 @@ class Memory:
     def _summarize_buffer(self) -> None:
         """
         Summarize the current buffer of turns + previous summary into
-        an updated global summary, then reset buffer to the last 3 turns.
+        an updated global summary, then reset buffer to the trailing bridge turns.
         """
         if not self._summary_buffer:
             return
@@ -412,9 +415,10 @@ class Memory:
             "You are a system that maintains a concise running summary of a chat "
             "between a user and a shopping assistant.\n"
             "- Keep only important user goals, preferences, constraints, and decisions.\n"
-            "- Note any unresolved questions or next steps.\n"
+            # "- Note any unresolved questions or next steps.\n"
             "- Ignore small-talk and filler.\n"
             "- The summary should be short, factual, and suitable as context for future turns."
+            "- Make it in past tense so it is usable along with recent turns.\n"
         )
 
         parts: List[str] = []
@@ -451,7 +455,7 @@ class Memory:
             # Update global summary
             self._summary_text = new_summary
 
-            # Keep only the last 3 turns as bridge for next window
+            # Keep only the configured bridge turns for the next window
             trailing = max(0, min(self._summary_trailing_turns, len(self._summary_buffer)))
             if trailing:
                 self._summary_buffer = self._summary_buffer[-trailing:]
@@ -531,6 +535,17 @@ class Memory:
         for state in self.by_cat.values():
             contexts.extend(state.recent_tool_contexts)
         return contexts
+
+    def get_all_recent_tool_contexts_sorted(self) -> List[CachedToolContext]:
+        """
+        Return all cached tool contexts sorted by most recent timestamp first.
+        Helps the router prioritize the latest visible products regardless of category.
+        """
+        all_ctx = self.get_all_recent_tool_contexts()
+        try:
+            return sorted(all_ctx, key=lambda c: getattr(c, "timestamp", 0.0), reverse=True)
+        except Exception:
+            return all_ctx
 
     def get_latest_tool_context(self, cat: Optional[str]) -> Optional[CachedToolContext]:
         if not cat:

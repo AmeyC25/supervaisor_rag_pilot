@@ -129,6 +129,8 @@ def convert_products_json_to_csv(json_path: Path, csv_path: Path) -> List[Dict[s
 
         raw_tags = product.get("tags", [])
         raw_features = _extract_features(product)
+        raw_reviews = product.get("reviews") or []
+        raw_specification = product.get("specification") or []
         tags = _join(raw_tags)
         features_text = _join(raw_features)
         description = _truncate(product.get("description"), 800)
@@ -151,6 +153,8 @@ def convert_products_json_to_csv(json_path: Path, csv_path: Path) -> List[Dict[s
                 "tags": raw_tags,
                 "features": raw_features,
                 "features_text": features_text,
+                "reviews": raw_reviews,
+                "specification": raw_specification,
                 "description": description,
                 "dense_text": dense_text,
                 "sparse_text": sparse_text,
@@ -174,6 +178,8 @@ def convert_products_json_to_csv(json_path: Path, csv_path: Path) -> List[Dict[s
         "tags",
         "features",
         "features_text",
+        "reviews",
+        "specification",
         "description",
         "dense_text",
         "sparse_text",
@@ -193,6 +199,8 @@ def convert_products_json_to_csv(json_path: Path, csv_path: Path) -> List[Dict[s
                     **row,
                     "tags": json.dumps(row["tags"], ensure_ascii=False),
                     "features": json.dumps(row["features"], ensure_ascii=False),
+                    "reviews": json.dumps(row["reviews"], ensure_ascii=False),
+                    "specification": json.dumps(row["specification"], ensure_ascii=False),
                 }
             )
         writer.writerows(serializable_rows)
@@ -258,6 +266,8 @@ async def setup_database(force: bool = False):
             "rating_count": int(row["rating_count"]) if row["rating_count"] is not None else None,
             "tags": row["tags"] if row["tags"] else [],
             "features": row["features"] if row["features"] else [],
+            "reviews": row.get("reviews") or [],
+            "specification": row.get("specification") or [],
             "buy_link": row["buy_link"],
             "image": row["image"],
         }

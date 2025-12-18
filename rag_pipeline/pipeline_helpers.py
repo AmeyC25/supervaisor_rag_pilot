@@ -485,6 +485,8 @@ def recent_user_queries(memory: Memory, limit: int) -> List[str]:
         if len(queries) >= limit:
             break
     return list(reversed(queries))
+
+
 def recent_conversation(
     memory: Memory,
     max_turns: int,
@@ -501,11 +503,13 @@ def recent_conversation(
     Memory side:
       - Before first summary: buffer contains all turns.
       - After summary at 16 turns: summary is updated, buffer is reduced to
-        last 3 turns from that window.
-      - Then buffer grows again (3 → … → 16), summarize again, and so on.
+        the configured bridge turns from that window (default 3).
+      - Then buffer grows again (3, 4, ... 16), summarize again, and so on.
+
+    Summary is appended after the recent turns so the freshest dialogue stays first.
     """
 
-    lines: List[str] = []
+    summary_line: Optional[str] = None
 
     # 1) Inject global summary (if available)
     try:
@@ -515,14 +519,14 @@ def recent_conversation(
                 s = summary.strip()
                 if truncate and len(s) > truncate:
                     s = s[:truncate] + "..."
-                lines.append(f"summary: {s}")
+                summary_line = f"older conversation turn's summary: {s}"
     except Exception:
         # Never kill prompt on summary failure
         pass
 
     # If caller explicitly passes <= 0, just return summary
     if max_turns <= 0:
-        return "\n".join(lines)
+        return summary_line or ""
 
     # 2) Use the summary buffer as the raw recent turns
     try:
@@ -534,10 +538,11 @@ def recent_conversation(
     except Exception:
         turns_source = memory.conversation_history
 
+    lines: List[str] = []
     skipped_user = False
     count = 0
 
-    # Iterate newest → oldest, but cap at max_turns without slicing
+    # Iterate newest -> oldest, but cap at max_turns without slicing
     for turn in reversed(turns_source):
         if count >= max_turns:
             break
@@ -559,6 +564,9 @@ def recent_conversation(
 
         lines.append(f"{role}: {text}")
         count += 1
+
+    if summary_line:
+        lines.append(summary_line)
 
     return "\n".join(lines)
 
